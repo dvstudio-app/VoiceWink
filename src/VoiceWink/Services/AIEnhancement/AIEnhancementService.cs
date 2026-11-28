@@ -1500,11 +1500,14 @@ public sealed class AIEnhancementService
             {
                 try
                 {
-                    if (ActiveOnThisPcPrompt() is { } active)
+                    // LAI-40: a model that is not installed cannot be prepared, so it counts as unused and the loaded one is released.
+                    (CustomPrompt Prompt, string Model)? Wanted()
+                        => ActiveOnThisPcPrompt() is { } a && onThisPc.CanPrepare(a.Model) ? a : null;
+                    if (Wanted() is { } active)
                         onThisPc.Prepare(active.Model, Helpers.PromptComposition.Compose(
                             active.Prompt, transcribedText: "", vocabularyTerms: null).System);
                     else if (unloadWhenUnused)
-                        await onThisPc.UnloadWhenIdleAsync(() => ActiveOnThisPcPrompt() is null).ConfigureAwait(false);
+                        await onThisPc.UnloadWhenIdleAsync(() => Wanted() is null).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {

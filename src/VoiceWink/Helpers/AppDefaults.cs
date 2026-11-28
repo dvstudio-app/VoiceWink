@@ -514,6 +514,9 @@ public static class AppDefaults
     public const string StoreRatingLineShown = "storeRatingLineShown";
     public const string FoundUsAnswered = "foundUsAnswered";
 
+    /// <summary>AUD-51: per microphone, which recent dictations had a speech cut-out (JSON, <c>Helpers.SpeechCutHistory</c>), written only by <c>Services.Audio.SpeechCutTracker</c>; app-managed, NOT in <see cref="Defaults"/>.</summary>
+    public const string SpeechCutHistory = "speechCutHistory";
+
     // AI Enhancement
     public const string AiEnhancementEnabled = "aiEnhancementEnabled";
     public const string AiProvider = "aiProvider";

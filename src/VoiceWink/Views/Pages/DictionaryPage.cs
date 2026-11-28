@@ -182,7 +182,7 @@ public sealed class DictionaryPage : Page
         }
         catch (Exception ex)
         {
-            Logger.Error(ex, "Dictionary export failed");
+            UserFileFailureLog.Error(Logger, ex, "Dictionary export"); // REL-56: the user-chosen path stays out of Sentry
             await ShowInfoAsync("Export failed", "Sorry, the Dictionary couldn't be exported.\n\n" + ex.Message);
         }
     }
@@ -193,13 +193,25 @@ public sealed class DictionaryPage : Page
         {
             var path = await FilePickers.PickOpenFileAsync(".json");
             if (path is null) return; // user cancelled
-            var result = await _viewModel.ImportAsync(path);
+            var backup = await _viewModel.ReadBackupAsync(path);
+            if (!backup.HasDictionary)
+            {
+                Logger.Information("Dictionary import: the file has no Dictionary"); // REL-56: an ordinary outcome, not an error
+                await ShowInfoAsync("Nothing to import", "This file has no Dictionary.");
+                return;
+            }
+            var result = await _viewModel.ImportAsync(backup);
             _statusMessage?.Clear(); // DCT-11
             await ShowInfoAsync("Dictionary imported", BackupImportSummary.Describe(result, BackupParts.Dictionary));
         }
+        catch (BackupFileRefusedException ex)
+        {
+            Logger.Warning("Dictionary import refused: {Reason}", ex.Message); // REL-56: the file was refused, the app did not fail
+            await ShowInfoAsync("Import failed", "Sorry, the Dictionary couldn't be imported.\n\n" + ex.Message);
+        }
         catch (Exception ex)
         {
-            Logger.Error(ex, "Dictionary import failed");
+            UserFileFailureLog.Error(Logger, ex, "Dictionary import"); // REL-56: the user-chosen path stays out of Sentry
             await ShowInfoAsync("Import failed", "Sorry, the Dictionary couldn't be imported.\n\n" + ex.Message);
         }
     }

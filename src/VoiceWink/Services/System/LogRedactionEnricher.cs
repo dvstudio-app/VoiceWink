@@ -346,6 +346,8 @@ public sealed class LogRedactionEnricher : ILogEventEnricher
         // Property-name redaction ONLY: deliberately NO rendered-value pattern, because the export
         // paths are precisely where the tag is meant to survive (Codex diff review).
         "devicetag",
+        // AUD-50: the PC's maker and model on the microphone-check line; name-only, so the local log keeps them.
+        "systemmaker", "systemmodel",
         // REL-16: the clipboard-probe emitter's {OwnerProcess} property (clipboard owner's
         // process name — an installed-app name, PII-adjacent). Property-name redaction covers
         // the Sentry sub-logger + BeforeBreadcrumb Data scrub; OwnerProcessPattern below covers

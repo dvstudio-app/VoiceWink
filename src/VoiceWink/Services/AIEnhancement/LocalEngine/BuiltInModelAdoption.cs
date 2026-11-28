@@ -53,6 +53,8 @@ internal sealed class BuiltInModelAdoption
     private readonly Func<bool>? _activePromptIsImage;
     private readonly Func<PromptRoute>? _promptThatWillRun;
     private readonly Func<bool>? _setupOpen;
+    private readonly Action? _syncResidency;
+    private readonly Func<string, Task?>? _whenCheckSettled;
     // Each watched attempt's newest generation: a start that rejoins a running attempt hands its watch the new one.
     private readonly Dictionary<LocalModelDownloadAttempt, long> _watched = new();
     private long _generation;
@@ -66,13 +68,16 @@ internal sealed class BuiltInModelAdoption
     /// <param name="activePromptIsImage">Whether the active prompt generates images (it uses no text model).</param>
     /// <param name="promptThatWillRun">The route of the prompt AI will run (<see cref="PromptThatWillRun"/>).</param>
     /// <param name="setupOpen">Whether setup is on screen: its Finish decides the switch then.</param>
+    /// <param name="syncResidency">Keeps the built-in model loaded only while in use, after a check this job did not adopt (LAI-37).</param>
+    /// <param name="whenCheckSettled">The model's running first-use check and processor timing, or null: the sync waits for them.</param>
     internal BuiltInModelAdoption(SettingsService settings, LocalModelStore store,
         Action<string> useModel, Action<string>? startFirstUseCheck, Action? aiSwitchRemoved = null,
         Func<AIProvider>? activeTextProvider = null, Func<string?>? activeBuiltInModel = null,
         Func<bool>? activePromptIsImage = null, Func<PromptRoute>? promptThatWillRun = null,
-        Func<bool>? setupOpen = null)
+        Func<bool>? setupOpen = null, Action? syncResidency = null, Func<string, Task?>? whenCheckSettled = null)
         : this(settings, store.StartDownload, store.IsInstalled, useModel, startFirstUseCheck, aiSwitchRemoved,
-               activeTextProvider, activeBuiltInModel, activePromptIsImage, promptThatWillRun, setupOpen)
+               activeTextProvider, activeBuiltInModel, activePromptIsImage, promptThatWillRun, setupOpen,
+               syncResidency, whenCheckSettled)
     {
         // Every Cancel, not only of the Express job's download (Codex diff r1).
         store.DownloadCancelled += _ => RemoveAiOnIfNothingCanServe();
@@ -84,9 +89,11 @@ internal sealed class BuiltInModelAdoption
         Action<string> useModel, Action<string>? startFirstUseCheck, Action? aiSwitchRemoved = null,
         Func<AIProvider>? activeTextProvider = null, Func<string?>? activeBuiltInModel = null,
         Func<bool>? activePromptIsImage = null, Func<PromptRoute>? promptThatWillRun = null,
-        Func<bool>? setupOpen = null)
+        Func<bool>? setupOpen = null, Action? syncResidency = null, Func<string, Task?>? whenCheckSettled = null)
     {
         _settings = settings;
+        _syncResidency = syncResidency;
+        _whenCheckSettled = whenCheckSettled;
         _activeTextProvider = activeTextProvider;
         _activeBuiltInModel = activeBuiltInModel;
         _activePromptIsImage = activePromptIsImage;
@@ -227,6 +234,7 @@ internal sealed class BuiltInModelAdoption
                     if (!Owns())
                     {
                         Logger.Information("Express setup: built-in model {LocalModelId} downloaded; not the pending job, nothing switched", id);
+                        SyncResidencyAfterCheck(id);
                         break;
                     }
                     if (ShouldAdopt())
@@ -237,6 +245,7 @@ internal sealed class BuiltInModelAdoption
                     else
                     {
                         Logger.Information("Express setup: built-in model {LocalModelId} downloaded; AI was chosen meanwhile, left as chosen", id);
+                        SyncResidencyAfterCheck(id);
                     }
                     ClearPending();
                     break;
@@ -281,6 +290,29 @@ internal sealed class BuiltInModelAdoption
         {
             _watched.Remove(attempt);
         }
+    }
+
+    /// <summary>LAI-37: syncs residency once the check and its processor timing end, so the model they loaded does not stay with no AI page open, nor in place of the one in use.</summary>
+    private void SyncResidencyAfterCheck(string id)
+    {
+        if (_syncResidency is not { } sync)
+            return;
+        if (_whenCheckSettled?.Invoke(id) is not { } work)
+        {
+            sync();
+            return;
+        }
+        _ = work.ContinueWith(_ =>
+        {
+            try
+            {
+                sync();
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug("Express setup: residency sync after the check skipped: {ErrorType}", ex.GetType().Name);
+            }
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
     /// <summary>

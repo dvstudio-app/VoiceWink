@@ -156,9 +156,11 @@ public partial class EnhancementViewModel : ObservableObject
             // The model lists too, as the Express adoption does: the page may be closed by now.
             id => { UseBuiltInModel(id); RefreshOnThisPcModels(); },
             onThisPc is null ? null : onThisPc.StartFirstUseCheck,
-            onThisPc is null ? null : onThisPc.WhenFirstUseCheckSettledAsync,
+            // LAI-37: the processor timing too, so nothing it loads afterwards replaces the model in use.
+            onThisPc is null ? null : onThisPc.WhenFirstUseWorkSettledAsync,
             onThisPc is null ? null : onThisPc.IsWarmupPending,
-            onThisPc is null ? null : onThisPc.MeasuredSpeedMs);
+            onThisPc is null ? null : onThisPc.MeasuredSpeedMs,
+            enhancement.SyncOnThisPcResidency);
 
         _isEnabled = enhancement.IsEnabled;
         _selectedProvider = enhancement.SelectedProvider;

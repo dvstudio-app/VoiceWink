@@ -51,10 +51,13 @@ public partial class DictionaryViewModel : ObservableObject
     /// <summary>Writes the Dictionary alone to a backup file.</summary>
     public Task ExportAsync(string filePath) => Backup.ExportAsync(filePath, BackupParts.Dictionary);
 
-    /// <summary>Merges the Dictionary of any backup file in, then reloads the lists.</summary>
-    public async Task<ImportExportService.ImportResult> ImportAsync(string filePath)
+    /// <summary>Reads and validates a backup file through the one gate, applying nothing (REL-56: the page checks for a Dictionary first).</summary>
+    public Task<ImportExportService.BackupFile> ReadBackupAsync(string filePath) => Backup.ReadBackupAsync(filePath);
+
+    /// <summary>Merges the Dictionary of a validated backup in, then reloads the lists.</summary>
+    public async Task<ImportExportService.ImportResult> ImportAsync(ImportExportService.BackupFile backup)
     {
-        var result = await Backup.ImportAsync(filePath, BackupParts.Dictionary);
+        var result = await Backup.ImportAsync(backup, BackupParts.Dictionary);
         // The rows are committed; a failed refresh must not report the import as failed.
         try { await LoadAsync(); }
         catch (Exception ex) { Logger.Warning(ex, "Dictionary lists could not be reloaded after an import"); }

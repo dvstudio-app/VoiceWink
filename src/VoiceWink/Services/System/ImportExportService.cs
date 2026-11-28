@@ -245,15 +245,23 @@ public sealed class ImportExportService
 
         // Write to a SAME-DIRECTORY temp file, then atomically replace the target — so a write
         // failure mid-way can't truncate the user's EXISTING backup at filePath (Codex diff r5).
-        var tmpPath = filePath + ".tmp";
+        var destination = Path.GetFullPath(filePath);
+        var tmpPath = Path.Combine(Path.GetDirectoryName(destination)!,
+            "voicewink-" + Path.GetRandomFileName() + ".tmp"); // REL-56: a short name of our own, so no existing file is touched and a long target name still fits
+        var tmpCreated = false;
         try
         {
-            await File.WriteAllBytesAsync(tmpPath, bytes).ConfigureAwait(false);
-            File.Move(tmpPath, filePath, overwrite: true); // same-volume rename = atomic replace
+            await using (var tmp = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true))
+            {
+                tmpCreated = true;
+                await tmp.WriteAsync(bytes).ConfigureAwait(false);
+            }
+            File.Move(tmpPath, destination, overwrite: true); // same-volume rename = atomic replace
         }
         catch
         {
-            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* best-effort cleanup */ }
+            if (tmpCreated)
+                try { File.Delete(tmpPath); } catch { /* best-effort cleanup */ }
             throw;
         }
 
@@ -413,8 +421,8 @@ public sealed class ImportExportService
         return new ImportResult(applied, SettingsRefused: refused);
     }
 
-    /// <summary>Reads, validates and applies <paramref name="parts"/> of a file in one go — the
-    /// Dictionary page's path; the gate is the same one the Settings page previews with.</summary>
+    /// <summary>Reads, validates and applies <paramref name="parts"/> of a file in one go, through
+    /// the same gate both pages read with.</summary>
     public async Task<ImportResult> ImportAsync(string filePath, BackupParts parts)
         => await ImportAsync(await ReadBackupAsync(filePath), parts); // ENH-39: caller's thread, as above
 
@@ -433,9 +441,9 @@ public sealed class ImportExportService
         var wantSettings = parts.HasFlag(BackupParts.Settings);
         var wantDictionary = parts.HasFlag(BackupParts.Dictionary);
         if (wantSettings && !backup.HasSettings)
-            throw new InvalidOperationException("This file has no settings.");
+            throw new BackupFileRefusedException("This file has no settings.");
         if (wantDictionary && !backup.HasDictionary)
-            throw new InvalidOperationException("This file has no Dictionary.");
+            throw new BackupFileRefusedException("This file has no Dictionary.");
         var dictionary = wantDictionary ? RequireDictionary() : null;
 
         var (applied, refused) = wantSettings ? ApplySettings(backup) : (0, 0);
@@ -472,18 +480,24 @@ public sealed class ImportExportService
     {
         EnsurePersistenceAvailable("imported");
 
-        // Validate file size before reading
-        var fileInfo = new FileInfo(filePath);
-        if (fileInfo.Length > MaxBackupBytes)
+        string json;
+        await using (var file = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true))
         {
-            throw new InvalidOperationException(
-                $"Import file is too large ({fileInfo.Length:N0} bytes). Maximum allowed size is {MaxBackupBytes:N0} bytes.");
+            // REL-56: size checked and read on one handle, so the file read is the file measured
+            if (file.Length > MaxBackupBytes)
+                throw new BackupFileRefusedException(
+                    $"Import file is too large ({file.Length:N0} bytes). Maximum allowed size is {MaxBackupBytes:N0} bytes.");
+            using var reader = new StreamReader(file);
+            json = await reader.ReadToEndAsync().ConfigureAwait(false);
         }
 
-        var json = await File.ReadAllTextAsync(filePath).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(json);
+        const string notABackup = "This file isn't a VoiceWink backup.";
+        JsonDocument parsed;
+        try { parsed = JsonDocument.Parse(json); }
+        catch (JsonException) { throw new BackupFileRefusedException(notABackup); } // REL-56: the parser's text quotes the file, so it is dropped
+        using var doc = parsed;
         if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            throw new InvalidOperationException("This file isn't a VoiceWink backup.");
+            throw new BackupFileRefusedException(notABackup);
 
         // Reject any import that contains sensitive state (prevent key/license injection)
         foreach (var prop in doc.RootElement.EnumerateObject())
@@ -496,7 +510,7 @@ public sealed class ImportExportService
             if (IsSensitiveKey(prop.Name))
             {
                 Logger.Warning("Import rejected: file contains a sensitive key: userTerm={ImportedSettingKey}", Helpers.LogValueSanitizer.SingleLine(prop.Name));
-                throw new InvalidOperationException("Imported settings file contains sensitive data (API keys, license state, or base URLs), which is not allowed.");
+                throw new BackupFileRefusedException("Imported settings file contains sensitive data (API keys, license state, or base URLs), which is not allowed.");
             }
         }
 
@@ -504,7 +518,7 @@ public sealed class ImportExportService
         // a later format may move what the reserved keys mean.
         var hasFormat = doc.RootElement.TryGetProperty(FormatKey, out var format);
         if (hasFormat && !(format.ValueKind == JsonValueKind.String && format.GetString() == FormatValue))
-            throw new InvalidOperationException("This backup was made by a newer version of VoiceWink. Update VoiceWink and try again.");
+            throw new BackupFileRefusedException("This backup was made by a newer version of VoiceWink. Update VoiceWink and try again.");
 
         DictionarySnapshot? dictionary = null;
         var dictionarySkipped = 0;
@@ -726,13 +740,13 @@ public sealed class ImportExportService
     {
         const string damaged = "The Dictionary in this file is damaged.";
         if (section.ValueKind != JsonValueKind.Object)
-            throw new InvalidOperationException(damaged);
+            throw new BackupFileRefusedException(damaged);
         skipped = 0;
 
         var words = new List<string>();
         if (section.TryGetProperty("words", out var wordsEl))
         {
-            if (wordsEl.ValueKind != JsonValueKind.Array) throw new InvalidOperationException(damaged);
+            if (wordsEl.ValueKind != JsonValueKind.Array) throw new BackupFileRefusedException(damaged);
             foreach (var w in wordsEl.EnumerateArray())
             {
                 if (w.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(w.GetString()))
@@ -745,7 +759,7 @@ public sealed class ImportExportService
         var rules = new List<DictionaryRule>();
         if (section.TryGetProperty("replacements", out var rulesEl))
         {
-            if (rulesEl.ValueKind != JsonValueKind.Array) throw new InvalidOperationException(damaged);
+            if (rulesEl.ValueKind != JsonValueKind.Array) throw new BackupFileRefusedException(damaged);
             foreach (var r in rulesEl.EnumerateArray())
             {
                 if (r.ValueKind == JsonValueKind.Object

@@ -52,6 +52,9 @@ public partial class SettingsViewModel : ObservableObject
     // null resolves to the real probe, tests pass a constant so the answer does not depend on the
     // keyboard layouts installed on the machine running them. DI never sees a Func<bool>
     // registration, so it takes the default.
+    /// <summary>Builds the Settings dialog's microphone test recorder (AUD-50); null where none is wired.</summary>
+    internal Func<Services.Audio.MicrophoneCheckRecorder>? MicrophoneCheckFactory { get; }
+
     public SettingsViewModel(
         SettingsService settings,
         HotkeyService hotkeyService,
@@ -60,8 +63,10 @@ public partial class SettingsViewModel : ObservableObject
         Services.Audio.StandingCaptureService standingCapture,
         Services.Updates.IUpdateScheduler? updateScheduler = null,
         Func<bool>? altGrLayoutProbe = null,
-        Services.AIEnhancement.AIEnhancementService? enhancement = null)
+        Services.AIEnhancement.AIEnhancementService? enhancement = null,
+        Func<Services.Audio.MicrophoneCheckRecorder>? microphoneCheckFactory = null)
     {
+        MicrophoneCheckFactory = microphoneCheckFactory;
         _settings = settings;
         _enhancement = enhancement;
         _hotkeyService = hotkeyService;

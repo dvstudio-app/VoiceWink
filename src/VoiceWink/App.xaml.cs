@@ -782,6 +782,12 @@ public partial class App : Application, Services.IAppLifetime
         services.AddSingleton<AudioDeviceManager>();
         // AUD-1: recording-device selection + fallback policy (hub rule keeps it out of MainViewModel)
         services.AddSingleton<Services.Audio.RecordingDeviceSelectionService>();
+        // AUD-51: per-microphone speech cut-out counts behind the Home notice.
+        services.AddSingleton<Services.Audio.SpeechCutTracker>();
+        // AUD-50: one recorder per microphone test host (the setup step, the Settings dialog).
+        services.AddTransient<Services.Audio.MicrophoneCheckRecorder>();
+        services.AddSingleton<Func<Services.Audio.MicrophoneCheckRecorder>>(
+            sp => () => sp.GetRequiredService<Services.Audio.MicrophoneCheckRecorder>());
         // HIS-11: which microphone made each recording, kept until its History row is written.
         services.AddSingleton(sp =>
         {
@@ -947,7 +953,9 @@ public partial class App : Application, Services.IAppLifetime
                     sp.GetRequiredService<global::VoiceWink.Services.AIEnhancement.AIEnhancementService>(),
                     sp.GetRequiredService<SettingsService>(),
                     sp.GetRequiredService<EnhancementViewModel>().IsEnabled),
-                setupOpen: () => MainWindowInstance?.IsOnboarding == true);
+                setupOpen: () => MainWindowInstance?.IsOnboarding == true,
+                syncResidency: () => sp.GetRequiredService<global::VoiceWink.Services.AIEnhancement.AIEnhancementService>().SyncOnThisPcResidency(),
+                whenCheckSettled: engine.WhenFirstUseWorkSettledAsync);
         });
         // Local-runtime seam: every local model goes through LocalModelPreparer, which is the ONE
         // authority on which engine serves a model name — the five call sites that used to reach
@@ -1298,7 +1306,9 @@ public partial class App : Application, Services.IAppLifetime
             // Create and show main window. LGL-1: legal route is deferred so the
             // license-route + runtime services can't fire before acceptance.
             _mainWindow = new MainWindow(deferLicenseRoute: true, Services.GetRequiredService<LifetimeMetricsService>(),
-                Services.GetRequiredService<ClipboardService>(), Services.GetRequiredService<AIEnhancementService>());
+                Services.GetRequiredService<ClipboardService>(), Services.GetRequiredService<AIEnhancementService>(),
+                Services.GetRequiredService<Services.Audio.SpeechCutTracker>(),
+                Services.GetRequiredService<Func<Services.Audio.MicrophoneCheckRecorder>>());
             MainWindow = _mainWindow;
             MainWindowInstance = _mainWindow;
             // Wire OnboardingCompleted so the wizard's last step triggers gated

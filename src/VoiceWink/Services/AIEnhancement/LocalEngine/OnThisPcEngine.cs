@@ -216,6 +216,10 @@ public sealed class OnThisPcEngine : IDisposable
     internal IReadOnlyList<string> InstalledModelIds()
         => _models.Where(e => _installedModelPath(e.Id) is not null).Select(e => e.Id).ToList();
 
+    /// <summary>True when the catalog knows this model and its file is on disk — what <see cref="Prepare"/> needs to act (LAI-40).</summary>
+    internal bool IsInstalled(string modelId)
+        => FindModel(modelId) is { } entry && _installedModelPath(entry.Id) is not null;
+
     /// <summary>Binds a child to the catalog revision it was spawned for, not the file's path.</summary>
     internal static string IdentityOf(LocalModelEntry entry)
         => entry.Id + ":" + entry.Model.Sha256[..Math.Min(16, entry.Model.Sha256.Length)];
@@ -371,6 +375,21 @@ public sealed class OnThisPcEngine : IDisposable
         lock (_state)
         {
             return _warmups.TryGetValue(IdentityOf(entry), out var running) ? running : null;
+        }
+    }
+
+    /// <summary>LAI-37: the running first-use check and the processor timing after it, or null when neither runs.</summary>
+    internal Task? WhenFirstUseWorkSettledAsync(string modelId)
+    {
+        var entry = FindModel(modelId);
+        if (entry is null)
+            return null;
+        lock (_state)
+        {
+            var identity = IdentityOf(entry);
+            var check = _warmups.TryGetValue(identity, out var running) ? running : null;
+            var timing = _cpuTimings.TryGetValue(identity, out var timed) ? timed : null;
+            return check is null ? timing : timing is null ? check : Task.WhenAll(check, timing);
         }
     }
 

@@ -509,7 +509,7 @@ public sealed class SettingsPage : Page
         var content = new StackPanel
         {
             Spacing = 4,
-            Children = { sectionHeader, microphoneRow, instantRecording, soundFeedback, muteSystem, resumptionLabel, resumptionSlider }
+            Children = { sectionHeader, microphoneRow, BuildMicrophoneCheckRow(), instantRecording, soundFeedback, muteSystem, resumptionLabel, resumptionSlider }
         };
 
         return AppTheme.CreateCard(content);
@@ -528,6 +528,50 @@ public sealed class SettingsPage : Page
     /// device. Items load ASYNC (enumeration can block behind a wedged audio service — never on
     /// the UI thread) and refresh on every dropdown open, single ItemsSource swap per refresh
     /// (the ENH-7 live-combo rule: never Clear+Add).</summary>
+    // AUD-50: the microphone test, the same panel the setup wizard shows, in a dialog.
+    private FrameworkElement BuildMicrophoneCheckRow()
+    {
+        var text = new StackPanel
+        {
+            Children =
+            {
+                new TextBlock
+                {
+                    Text = MicrophoneCheckText.SettingsRowTitle,
+                    FontSize = 14,
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+                },
+                new TextBlock
+                {
+                    Text = MicrophoneCheckText.SettingsRowDescription,
+                    FontSize = 12,
+                    Foreground = AppTheme.Brush(AppTheme.SubtleText),
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 2, 0, 0),
+                },
+            },
+        };
+        var button = AppTheme.CreateSecondaryButton(MicrophoneCheckText.SettingsRowButton,
+            async (_, _) => await ShowMicrophoneCheckAsync());
+        button.VerticalAlignment = VerticalAlignment.Center;
+        AppTheme.SetButtonEnabled(button, _viewModel.MicrophoneCheckFactory != null);
+
+        var row = new Grid { ColumnSpacing = 16, Margin = new Thickness(0, 8, 0, 8) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.Children.Add(text);
+        Grid.SetColumn(button, 1);
+        row.Children.Add(button);
+        return row;
+    }
+
+    private async Task ShowMicrophoneCheckAsync()
+    {
+        if (_viewModel.MicrophoneCheckFactory is not { } factory || _pageUnloaded) return;
+        await Dialogs.MicrophoneCheckDialog.OpenAsync(this.XamlRoot, factory);
+    }
+
     private FrameworkElement BuildMicrophoneRow()
     {
         var titleBlock = new TextBlock
@@ -1132,7 +1176,7 @@ public sealed class SettingsPage : Page
         }
         catch (Exception ex)
         {
-            Logger.Error(ex, "GDPR export failed");
+            UserFileFailureLog.Error(Logger, ex, "GDPR export"); // REL-56: the user-chosen path stays out of Sentry
             await ShowInfoAsync("Export failed", "Sorry, the export couldn't be completed.\n\n" + ex.Message);
         }
         finally
@@ -1154,7 +1198,7 @@ public sealed class SettingsPage : Page
         }
         catch (Exception ex)
         {
-            Logger.Error(ex, "Settings export failed");
+            UserFileFailureLog.Error(Logger, ex, "Settings export"); // REL-56: the user-chosen path stays out of Sentry
             await ShowInfoAsync("Export failed", "Sorry, the export couldn't be completed.\n\n" + ex.Message);
         }
     }
@@ -1196,9 +1240,14 @@ public sealed class SettingsPage : Page
                 if (!_pageUnloaded) BuildUI();
             }
         }
+        catch (BackupFileRefusedException ex)
+        {
+            Logger.Warning("Settings import refused: {Reason}", ex.Message); // REL-56: the file was refused, the app did not fail
+            await ShowInfoAsync("Import failed", "Sorry, the backup couldn't be imported.\n\n" + ex.Message);
+        }
         catch (Exception ex)
         {
-            Logger.Error(ex, "Settings import failed");
+            UserFileFailureLog.Error(Logger, ex, "Settings import"); // REL-56: the user-chosen path stays out of Sentry
             await ShowInfoAsync("Import failed", "Sorry, the backup couldn't be imported.\n\n" + ex.Message);
         }
     }

@@ -17,6 +17,13 @@ https://github.com/dvstudio-app/VoiceWink/releases.
 
 ## [Unreleased]
 
+## [1.132.435] - 2026-11-29
+
+- New microphone test in setup and in Settings → Audio finds noise cancellation that cuts out your speech.
+- Home now tells you when your microphone keeps cutting out speech, with a link to the test.
+- Windows now shows DV Studio as VoiceWink's publisher in Installed apps.
+- Importing a file with no Dictionary on the Dictionary page now says there is nothing to import.
+
 ## [1.131.434] - 2026-11-23
 
 - Run again no longer opens for a dictation you closed with the pill's ×.

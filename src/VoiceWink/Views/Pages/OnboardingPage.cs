@@ -70,7 +70,7 @@ public sealed class OnboardingPage : Page
 
     // Which steps a run shows lives in OnboardingStepFlow (LNC-15: Express and Advanced). The step
     // indices are this page's switch cases and were NOT renumbered when Theme (2), Clipboard (8),
-    // Startup (9) and Updates (12) left both paths.
+    // Startup (9) and Updates (12) left both paths; 8 is now the microphone test (AUD-50).
     private const int DoneStepIndex = OnboardingStepFlow.DoneStepIndex;
 
     private const int AiEnhancementStepIndex = 6;
@@ -90,6 +90,10 @@ public sealed class OnboardingPage : Page
     private readonly Services.AIEnhancement.LocalEngine.BuiltInModelAdoption _builtInAdoption;
     private readonly ModelManagementViewModel _speechModels;
     private readonly Services.AIEnhancement.AIEnhancementService _enhancement;
+
+    // AUD-50: the microphone test's recorder, and the panel on screen while its step shows.
+    private readonly Services.Audio.MicrophoneCheckRecorder _microphoneCheck;
+    private Controls.MicrophoneCheckPanel? _microphonePanel;
 
     /// <summary>Raised when the user completes the onboarding wizard.</summary>
     public event Action? OnboardingCompleted;
@@ -112,6 +116,7 @@ public sealed class OnboardingPage : Page
         _builtInAdoption = App.Services.GetRequiredService<Services.AIEnhancement.LocalEngine.BuiltInModelAdoption>();
         _speechModels = App.Services.GetRequiredService<ModelManagementViewModel>();
         _enhancement = App.Services.GetRequiredService<Services.AIEnhancement.AIEnhancementService>();
+        _microphoneCheck = App.Services.GetRequiredService<Services.Audio.MicrophoneCheckRecorder>();
         // Read ONCE, here, with the page's other dependencies: a CPU/build-flag probe, not I/O.
         // Fail-soft — anything that stops us answering means "no", which lands on the Whisper
         // backstop rather than throwing during a flow that has no user to report to yet.
@@ -143,6 +148,14 @@ public sealed class OnboardingPage : Page
         BuildUI();
         // Leaving setup stops watching; the download itself carries on (the Downloads card on Home).
         Unloaded += (_, _) => WatchSpeechRow(null);
+        Unloaded += (_, _) => CloseMicrophonePanel();
+    }
+
+    // AUD-50: a test never outlives its step; the panel's own Unloaded also fires on a reparent, so it is not used.
+    private void CloseMicrophonePanel()
+    {
+        _microphonePanel?.Close();
+        _microphonePanel = null;
     }
 
     private void WatchSpeechRow(ModelItemViewModel? row)
@@ -258,6 +271,7 @@ public sealed class OnboardingPage : Page
             return;
         }
 
+        CloseMicrophonePanel();
         _step = step;
         _contentPanel.Children.Clear();
         HoldPointerClicksForDoubleClick();
@@ -286,7 +300,9 @@ public sealed class OnboardingPage : Page
         // LicenseService state — after the user activates/starts-trial and clicks
         // Back, the cached Unlicensed panel would hide the now-Activated skip
         // screen. Rebuilding fresh is cheap.
-        bool shouldCache = step != 0 && step != DoneStepIndex && step != 1 && step != 10;
+        // The microphone test (AUD-50) is excluded because it owns a live recorder.
+        bool shouldCache = step != 0 && step != DoneStepIndex && step != 1 && step != 10
+            && step != OnboardingStepFlow.MicrophoneStepIndex;
 
         // Return cached panel if already built (preserves user selections on Back)
         if (shouldCache && _stepCache.TryGetValue(step, out var cached))
@@ -306,6 +322,7 @@ public sealed class OnboardingPage : Page
             case 5: BuildTranscriptionConfigStep(); break;
             case AiEnhancementStepIndex: BuildAiEnhancementStep(); break;
             case 7: BuildHotkeyStep(); break;
+            case OnboardingStepFlow.MicrophoneStepIndex: BuildMicrophoneStep(); break;
             case 10: BuildLicenseStep(); break;
             case 11: BuildCrashReportingStep(); break;
             case OnboardingStepFlow.UpdatesStepIndex: BuildUpdatesStep(); break;
@@ -2533,9 +2550,32 @@ public sealed class OnboardingPage : Page
         hotkeyNextBtn.Click += (_, _) =>
         {
             if (Clashes(_selectedHotkey).Count > 0) return;
-            ShowStep(10);
+            ShowStep(OnboardingStepFlow.MicrophoneStepIndex);
         };
         AddButtonRow(CreateBackButton(), hotkeyNextBtn);
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    // Step 8: Microphone test (AUD-50)
+    // ────────────────────────────────────────────────────────────────
+
+    private void BuildMicrophoneStep()
+    {
+        AddStepHeader(MicrophoneCheckText.Title, MicrophoneCheckText.Subtitle);
+
+        var panel = new Controls.MicrophoneCheckPanel(_microphoneCheck);
+        _microphonePanel = panel;
+        _contentPanel.Children.Add(panel);
+
+        var back = CreateBackButton();
+        var next = AppTheme.CreateSecondaryButton("Skip", (_, _) => ShowStep(10));
+        panel.RecordingChanged += recording =>
+        {
+            AppTheme.SetButtonEnabled(back, !recording);
+            AppTheme.SetButtonEnabled(next, !recording);
+        };
+        panel.ResultShown += () => AppTheme.SetButtonEnabled(next, true, "Continue");
+        AddButtonRow(back, next);
     }
 
     // ────────────────────────────────────────────────────────────────

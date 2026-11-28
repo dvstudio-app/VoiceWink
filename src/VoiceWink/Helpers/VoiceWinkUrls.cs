@@ -5,7 +5,7 @@ namespace VoiceWink.Helpers;
 /// when the LemonSqueezy merchant profile or marketing site is restructured.
 ///
 /// <para>The <c>voicewink.app</c> marketing domain is the stable surface. The
-/// <c>/</c>, <c>/buy</c>, and <c>/byok-setup</c> paths are a frozen contract owned by the
+/// <c>/</c>, <c>/buy</c>, <c>/byok-setup</c> and <c>/microphone-check</c> paths are a frozen contract owned by the
 /// <c>voicewink-site</c> web repo — they are baked into every shipped installer and must never
 /// be renamed. (<c>/trial</c> was one of them until LIC-21, 2026-09-06: no build after v1.76.368
 /// emits it, and the site keeps the route answering only for the installers already in the
@@ -22,7 +22,7 @@ namespace VoiceWink.Helpers;
 /// first-party beacon reads the <c>src</c> parameter on the page it lands on and files the visit
 /// under it; the tag must be one of the beacon's closed list (dvstudio-metrics
 /// <c>beacon/src/lib.js</c>, <c>SOURCE_TAGS</c> — the app-published tags are <c>app</c>,
-/// <c>app-buy</c>, <c>app-byok</c>, <c>app-reinstall</c> and <c>app-share</c>; the list also carries the site's other
+/// <c>app-buy</c>, <c>app-byok</c>, <c>app-reinstall</c>, <c>app-share</c> and <c>app-mic</c>; the list also carries the site's other
 /// channels, <c>msstore</c>, <c>hn</c>, the directories…), anything else is discarded by the site, so
 /// a new tag here is a Worker deploy there first. The tag names where the link was published, never
 /// the user; the website's Cookie Notice (v8) and Privacy Policy §6 say so. The site's <c>/buy</c>
@@ -63,6 +63,9 @@ internal static class VoiceWinkUrls
     /// <c>app-reinstall</c> so those arrivals can be told from the ordinary install traffic.
     /// </summary>
     public const string Reinstall = "https://voicewink.app/install?src=app-reinstall";
+
+    /// <summary>Steps for turning off noise cancellation, opened from the microphone test's cut-found card (AUD-52).</summary>
+    public const string MicrophoneHelp = "https://voicewink.app/microphone-check?src=app-mic";
 
     /// <summary>Support contact (REL-3 "Report a problem"). Routed via the DV Studio domain.</summary>
     public const string SupportEmail = "support@dvstudio.app";

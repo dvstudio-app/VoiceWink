@@ -52,6 +52,10 @@ internal sealed class OnThisPcDescriptor : IAIProviderDescriptor
             _engine?.Prepare(modelId, warmSystemPrompt);
     }
 
+    /// <summary>True when <see cref="Prepare"/> would load this model: the provider offered and the model installed (LAI-40).</summary>
+    internal bool CanPrepare(string modelId)
+        => OnThisPcAvailability.IsOffered && _engine?.IsInstalled(modelId) == true;
+
     /// <summary>The built-in models are no longer in use: see <see cref="OnThisPcEngine.UnloadWhenIdleAsync"/>.</summary>
     internal Task UnloadWhenIdleAsync(Func<bool> stillUnwanted)
         => _engine?.UnloadWhenIdleAsync(stillUnwanted) ?? Task.CompletedTask;

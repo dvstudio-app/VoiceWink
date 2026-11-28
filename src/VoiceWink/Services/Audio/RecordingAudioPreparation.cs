@@ -58,7 +58,7 @@ public sealed class RecordingAudioPreparation
     {
     }
 
-    public RecordingAudioPreparation(System.SettingsService settings)
+    public RecordingAudioPreparation(System.SettingsService settings, SpeechCutTracker speechCuts, RecordingDeviceLedger devices)
         : this(
             WavLevelAnalyzer.MeasureFile,
             WavGainApplier.ApplyGain,
@@ -68,7 +68,17 @@ public sealed class RecordingAudioPreparation
             ResolveDebugDirGuarded,
             (from, to) => File.Copy(from, to, overwrite: true))
     {
+        _countSpeechCuts = (path, seconds, cutRuns) => speechCuts.Record(devices.Find(path).Tag, seconds, cutRuns);
     }
+
+    /// <summary>AUD-51: counts a fresh, unblocked, measured recording toward the Home cut-out notice; (path, seconds, cut runs).</summary>
+    internal global::System.Action<string, double, int>? CountSpeechCuts
+    {
+        get => _countSpeechCuts;
+        init => _countSpeechCuts = value;
+    }
+
+    private readonly global::System.Action<string, double, int>? _countSpeechCuts;
 
     internal RecordingAudioPreparation(
         global::System.Func<string, WavLevels?> measure,
@@ -141,22 +151,49 @@ public sealed class RecordingAudioPreparation
         //    DigitallySilent=false meaning "not established", per PreparedRecording's contract.
         var digitallySilent = false;
         if (!isRetry)
-            digitallySilent = await Task.Run(() => NormalizeFailSoft(recordingPath, ct), global::System.Threading.CancellationToken.None)
+        {
+            var measured = await Task.Run(() => NormalizeFailSoft(recordingPath, ct), global::System.Threading.CancellationToken.None)
                 .ConfigureAwait(false);
+            digitallySilent = measured.DigitallySilent;
+            // AUD-51: a blocked recording held no dictation, so it says nothing about the microphone.
+            if (!blocked && measured.Seconds is { } seconds && measured.CutRuns is { } cutRuns)
+                CountSpeechCutsFailSoft(recordingPath, seconds, cutRuns);
+        }
 
         // 3) The verdict was obtained before any mutation; the caller acts on it last.
         return new PreparedRecording(blocked, digitallySilent);
     }
 
+    private void CountSpeechCutsFailSoft(string recordingPath, double seconds, int cutRuns)
+    {
+        if (_countSpeechCuts is not { } count) return;
+        try { count(recordingPath, seconds, cutRuns); }
+        catch (global::System.Exception ex)
+        {
+            try { Logger.Debug("Speech cut count failed ({Error})", ex.GetType().Name); } catch { }
+        }
+    }
+
+    /// <summary>What one fresh recording's measurement established; the two counts are null when unknown.</summary>
+    private readonly record struct Measured(bool DigitallySilent, double? Seconds = null, int? CutRuns = null);
+
     /// <summary>Returns AUD-21's digital-silence fact (false when it could not be established —
-    /// including AUD-34's all-zero-but-too-short case). Every other responsibility is unchanged.</summary>
-    private bool NormalizeFailSoft(string recordingPath, global::System.Threading.CancellationToken ct)
+    /// including AUD-34's all-zero-but-too-short case), plus the length and speech-cut count AUD-51 counts.</summary>
+    private Measured NormalizeFailSoft(string recordingPath, global::System.Threading.CancellationToken ct)
+    {
+        var digitallySilent = NormalizeFailSoftCore(recordingPath, ct, out var levels, out var zeroRuns);
+        return new Measured(digitallySilent, levels?.DurationSeconds, zeroRuns?.SpeechCutRuns);
+    }
+
+    private bool NormalizeFailSoftCore(string recordingPath, global::System.Threading.CancellationToken ct,
+        out WavLevels? levels, out ZeroRunCounts? zeroRuns)
     {
         // Every non-cancellation path below emits EXACTLY ONE final Information line (the
         // AUD-2 remote-verification instrument) — including thrown applier failures, which
         // must surface as "ApplyFailed — original kept", never vanish into a Warning alone
         // (Codex diff review). OCE always propagates unchanged.
-        WavLevels? levels;
+        levels = null;
+        zeroRuns = null;
         GainDecision decision;
         try
         {
@@ -185,7 +222,6 @@ public sealed class RecordingAudioPreparation
         // an Applied file are judged in the same domain). Try/catch here, not only in the
         // adapter: the call site owns seam totality (RetainRawSiblingFailSoft's precedent), and
         // OCE propagates per this method's contract.
-        ZeroRunCounts? zeroRuns;
         try
         {
             zeroRuns = _scanZeroRuns(recordingPath);

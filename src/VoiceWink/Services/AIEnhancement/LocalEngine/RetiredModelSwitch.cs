@@ -40,21 +40,25 @@ internal sealed class RetiredModelSwitch
     private readonly Func<string, Task?>? _whenCheckSettled;
     private readonly Func<string, bool>? _isCheckPending;
     private readonly Func<string, int?>? _measuredMs;
+    private readonly Action? _syncResidency;
     private (string Source, string Target, Task<RetiredSwitchResult> Run)? _pending;
     private (string Source, string Target, RetiredSwitchResult Result)? _last;
 
     /// <param name="isSelected">Whether a model id is the built-in models' selected model.</param>
     /// <param name="useModel">Makes an installed model the selected one, as a row's Select does.</param>
     /// <param name="startFirstUseCheck">The engine's first-use check, as a finished download runs it.</param>
-    /// <param name="whenCheckSettled">The running first-use check's completion, or null when none runs.</param>
+    /// <param name="whenCheckSettled">The running first-use check's completion, with the processor timing after it, or null when none runs.</param>
     /// <param name="isCheckPending">Whether the model's first-use check is still owed or running.</param>
     /// <param name="measuredMs">The model's measured time on this PC, or null.</param>
+    /// <param name="syncResidency">Keeps the built-in model loaded only while in use, after a check that did not end in a switch (LAI-37).</param>
     internal RetiredModelSwitch(
         Func<string, LocalModelDownloadAttempt> startDownload, Func<string, bool> isInstalled,
         Func<string, bool> isSelected, Action<string> useModel,
         Action<string>? startFirstUseCheck = null, Func<string, Task?>? whenCheckSettled = null,
-        Func<string, bool>? isCheckPending = null, Func<string, int?>? measuredMs = null)
+        Func<string, bool>? isCheckPending = null, Func<string, int?>? measuredMs = null,
+        Action? syncResidency = null)
     {
+        _syncResidency = syncResidency;
         _startDownload = startDownload;
         _isInstalled = isInstalled;
         _isSelected = isSelected;
@@ -179,29 +183,40 @@ internal sealed class RetiredModelSwitch
                 return RetiredSwitchResult.DownloadFailed;
         }
         _startFirstUseCheck?.Invoke(target);
-        if (_whenCheckSettled?.Invoke(target) is { } check)
+        var switched = false;
+        try
         {
-            try
+            if (_whenCheckSettled?.Invoke(target) is { } check)
             {
-                await check;
+                try
+                {
+                    await check;
+                }
+                catch (Exception)
+                {
+                    return RetiredSwitchResult.CheckNotSettled;
+                }
             }
-            catch (Exception)
-            {
+            // A Cancel that landed while the check ran still counts: nothing is switched after a Cancel.
+            if (attempt?.IsCancellationRequested == true)
+                return RetiredSwitchResult.Cancelled;
+            if (!_isInstalled(target))
+                return RetiredSwitchResult.DownloadFailed;
+            if (_isCheckPending?.Invoke(target) == true)
                 return RetiredSwitchResult.CheckNotSettled;
-            }
+            if (LocalModelRecommendation.IsTooSlow(_measuredMs?.Invoke(target)))
+                return RetiredSwitchResult.TooSlow;
+            if (!_isSelected(source))
+                return RetiredSwitchResult.ChoseAnother;
+            _useModel(target);
+            switched = true;
+            return RetiredSwitchResult.Switched;
         }
-        // A Cancel that landed while the check ran still counts: nothing is switched after a Cancel.
-        if (attempt?.IsCancellationRequested == true)
-            return RetiredSwitchResult.Cancelled;
-        if (!_isInstalled(target))
-            return RetiredSwitchResult.DownloadFailed;
-        if (_isCheckPending?.Invoke(target) == true)
-            return RetiredSwitchResult.CheckNotSettled;
-        if (LocalModelRecommendation.IsTooSlow(_measuredMs?.Invoke(target)))
-            return RetiredSwitchResult.TooSlow;
-        if (!_isSelected(source))
-            return RetiredSwitchResult.ChoseAnother;
-        _useModel(target);
-        return RetiredSwitchResult.Switched;
+        finally
+        {
+            // LAI-37: the check's model can stay loaded with no AI page open to release it.
+            if (!switched)
+                _syncResidency?.Invoke();
+        }
     }
 }

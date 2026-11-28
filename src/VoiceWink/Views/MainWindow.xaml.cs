@@ -60,6 +60,10 @@ public sealed partial class MainWindow : Window
     private readonly Services.Data.LifetimeMetricsService _lifetimeMetrics;
     private readonly Services.System.ClipboardService _clipboard;
 
+    // AUD-51: Home's speech cut-out notice and the microphone test it opens.
+    private readonly Services.Audio.SpeechCutTracker _speechCuts;
+    private readonly Func<Services.Audio.MicrophoneCheckRecorder> _microphoneCheck;
+
     // TRN-100: Transcribe File reads the active prompt's language override; injected so the page adds no service lookup.
     private readonly Services.AIEnhancement.AIEnhancementService _enhancement;
 
@@ -95,8 +99,11 @@ public sealed partial class MainWindow : Window
     /// ContentControl mid-modal. <c>false</c> keeps the legacy auto-route behaviour.
     /// </summary>
     public MainWindow(bool deferLicenseRoute, Services.Data.LifetimeMetricsService lifetimeMetrics,
-        Services.System.ClipboardService clipboard, Services.AIEnhancement.AIEnhancementService enhancement)
+        Services.System.ClipboardService clipboard, Services.AIEnhancement.AIEnhancementService enhancement,
+        Services.Audio.SpeechCutTracker speechCuts, Func<Services.Audio.MicrophoneCheckRecorder> microphoneCheck)
     {
+        _speechCuts = speechCuts;
+        _microphoneCheck = microphoneCheck;
         _lifetimeMetrics = lifetimeMetrics;   // before BuildUI: building the UI navigates to Home
         _clipboard = clipboard;
         _enhancement = enhancement;
@@ -964,7 +971,8 @@ public sealed partial class MainWindow : Window
         // constructor-args-bearing instance instead of using static handshakes.
         var page = prebuilt ?? tag switch
         {
-            "home" => (Page?)new HomePage(_storeRatingPrompt, _lifetimeMetrics, _clipboard, RecordingHotkeyForHome()),
+            "home" => (Page?)new HomePage(_storeRatingPrompt, _lifetimeMetrics, _clipboard, RecordingHotkeyForHome(),
+                _speechCuts, _microphoneCheck),
             "models" => new ModelsPage(),
             "history" => new HistoryPage(),
             "enhancement" => new EnhancementPage(),

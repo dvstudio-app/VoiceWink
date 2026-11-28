@@ -82,6 +82,13 @@ public sealed class HomePage : Page
     private bool _metricsAttached;
     private long _timeSavedRefreshVersion;
 
+    // AUD-51: the amber line under the pill once the microphone's recent dictations show cut-outs.
+    private readonly Services.Audio.SpeechCutTracker _speechCuts;
+    private readonly Func<Services.Audio.MicrophoneCheckRecorder> _microphoneCheck;
+    private readonly Border _speechCutNotice;
+    private readonly TextBlock _speechCutText;
+    private bool _speechCutsAttached;
+
     // Spacing, top to bottom, as the owner tuned it on a local build (2026-10-14): more air above the
     // mic and between the status and the hotkey line, less between the hotkey line and the last
     // transcription (the section header adds its own 24 above itself).
@@ -96,10 +103,13 @@ public sealed class HomePage : Page
     /// "Ctrl+Space"), read by the window when it builds the page — Home is rebuilt on every
     /// navigation, so a change made in Settings shows on return.</param>
     public HomePage(StoreRatingPrompt storeRating, Services.Data.LifetimeMetricsService metrics,
-        Services.System.ClipboardService clipboard, string recordingHotkey)
+        Services.System.ClipboardService clipboard, string recordingHotkey,
+        Services.Audio.SpeechCutTracker speechCuts, Func<Services.Audio.MicrophoneCheckRecorder> microphoneCheck)
     {
         _storeRating = storeRating;
         _metrics = metrics;
+        _speechCuts = speechCuts;
+        _microphoneCheck = microphoneCheck;
         RequestedTheme = AppTheme.ElementTheme;
         Background = AppTheme.Brush(AppTheme.ContentBg);
         _viewModel = App.Services.GetRequiredService<MainViewModel>();
@@ -176,6 +186,43 @@ public sealed class HomePage : Page
             _timeSavedPill.Resources[key] = AppTheme.TransparentBrush;
         ToolTipService.SetToolTip(_timeSavedPill, TimeSavedEstimate.HomeCardTooltip);
         _timeSavedPill.Click += (_, _) => App.MainWindowInstance?.NavigateToPage("metrics");
+
+        // ── Speech cut-out notice (AUD-51) ───────────────────────────
+        var amber = AppTheme.AccentAmber;
+        var warningBrush = AppTheme.Brush(AppTheme.WarningText);
+        _speechCutText = new TextBlock
+        {
+            FontSize = 13,
+            Foreground = warningBrush,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var testLink = AppTheme.CreateActionLink(MicrophoneCheckText.CutNoticeAction,
+            () => _ = OpenMicrophoneCheckAsync());
+        testLink.Margin = new Thickness(0, 2, 0, 0);
+        var warningIcon = new FontIcon { Glyph = "", FontSize = 14, Foreground = warningBrush, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0) };
+        var hideButton = AppTheme.CreateIconButton("", MicrophoneCheckText.CutNoticeHide, (_, _) => _speechCuts.Dismiss());
+        hideButton.VerticalAlignment = VerticalAlignment.Top;
+        var noticeGrid = new Grid { ColumnSpacing = 10 };
+        noticeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        noticeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        noticeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var noticeText = new StackPanel { Children = { _speechCutText, testLink } };
+        Grid.SetColumn(noticeText, 1);
+        Grid.SetColumn(hideButton, 2);
+        noticeGrid.Children.Add(warningIcon);
+        noticeGrid.Children.Add(noticeText);
+        noticeGrid.Children.Add(hideButton);
+        _speechCutNotice = new Border
+        {
+            Background = AppTheme.Brush(ColorHelper.FromArgb(24, amber.R, amber.G, amber.B)),
+            BorderBrush = AppTheme.Brush(ColorHelper.FromArgb(102, amber.R, amber.G, amber.B)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 8, 6, 8),
+            Margin = new Thickness(0, 0, 0, LineGapBelow),
+            Visibility = Visibility.Collapsed,
+            Child = noticeGrid,
+        };
 
         // ── Free-trial line (LNC-11) ─────────────────────────────────
         // Countdown / ended line + a link to the License page, whose Buy-primary panel carries
@@ -375,6 +422,12 @@ public sealed class HomePage : Page
                 _metricsAttached = true;
             }
             _ = RefreshTimeSavedAsync();
+            if (!_speechCutsAttached)
+            {
+                _speechCuts.Changed += OnSpeechCutsChanged;
+                _speechCutsAttached = true;
+            }
+            RefreshSpeechCutNotice();
             // Refresh with current values in case they changed while on another page
             _statusBlock.Text = _viewModel.StatusText;
             ShowLastTranscription();
@@ -391,6 +444,7 @@ public sealed class HomePage : Page
             {
                 title,
                 _timeSavedPill,
+                _speechCutNotice,
                 _trialPanel,
                 _downloadsCard.Element,
                 _storeRatingLink,
@@ -624,9 +678,44 @@ public sealed class HomePage : Page
         });
     }
 
+    /// <summary>Changed is raised on the recording pipeline's thread; a page that left the tree drops it here.</summary>
+    private void OnSpeechCutsChanged() => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!IsLoaded)
+        {
+            _speechCuts.Changed -= OnSpeechCutsChanged;
+            _speechCutsAttached = false;
+            return;
+        }
+        RefreshSpeechCutNotice();
+    });
+
+    private void RefreshSpeechCutNotice()
+    {
+        if (_speechCuts.Current is { } notice)
+        {
+            var text = MicrophoneCheckText.CutNotice(notice.Cuts, notice.Dictations);
+            _speechCutText.Text = text;
+            AutomationProperties.SetName(_speechCutNotice, text);
+            _speechCutNotice.Visibility = Visibility.Visible;
+        }
+        else _speechCutNotice.Visibility = Visibility.Collapsed;
+    }
+
+    private async Task OpenMicrophoneCheckAsync()
+    {
+        if (XamlRoot is { } root)
+            await Dialogs.MicrophoneCheckDialog.OpenAsync(root, _microphoneCheck);
+    }
+
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         _viewModel.PropertyChanged -= _vmPropertyChanged;
+        if (_speechCutsAttached)
+        {
+            _speechCuts.Changed -= OnSpeechCutsChanged;
+            _speechCutsAttached = false;
+        }
         if (_metricsAttached)
         {
             _metrics.MetricsChanged -= OnMetricsChanged;
