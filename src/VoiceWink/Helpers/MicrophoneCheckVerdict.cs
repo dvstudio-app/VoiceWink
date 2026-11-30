@@ -64,7 +64,7 @@ internal sealed class SpeechSecondsCounter
 internal static class MicrophoneCheckVerdict
 {
     /// <summary>Speech the test must hear before it may report that no cut was found.</summary>
-    internal const double RequiredSpeechSeconds = 8;
+    internal const double RequiredSpeechSeconds = 12; // AUD-53: 8 s missed about 1 affected microphone in 4
 
     /// <summary>The longest a test records.</summary>
     internal const int MaxSeconds = 30;

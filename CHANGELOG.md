@@ -17,6 +17,12 @@ https://github.com/dvstudio-app/VoiceWink/releases.
 
 ## [Unreleased]
 
+## [1.133.436] - 2026-11-30
+
+- The microphone test listens longer, so it misses cut-outs less often.
+- After a passing microphone test, Home warns again if your dictations still lose speech.
+- When the microphone test finds cut-outs, its first step is now turning off Windows Audio enhancements.
+
 ## [1.132.435] - 2026-11-29
 
 - New microphone test in setup and in Settings → Audio finds noise cancellation that cuts out your speech.

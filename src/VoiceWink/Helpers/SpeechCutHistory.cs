@@ -30,6 +30,7 @@ public sealed class SpeechCutHistory
         internal required string Tag;
         internal readonly List<bool> Cuts = new();
         internal bool Hidden;
+        internal bool QuietSinceTest; // AUD-53: a passing test hides the notice until the next cut dictation
     }
 
     /// <summary>The microphone of the last counted dictation; the notice is about it alone.</summary>
@@ -41,6 +42,7 @@ public sealed class SpeechCutHistory
         if (!IsTag(tag) || double.IsNaN(seconds) || seconds < MinSeconds || cutRuns < 0) return false;
         var mic = Touch(tag!);
         mic.Cuts.Add(cutRuns > 0);
+        if (cutRuns > 0) mic.QuietSinceTest = false;
         if (mic.Cuts.Count > Window) mic.Cuts.RemoveAt(0);
         LastTag = tag;
         return true;
@@ -52,7 +54,7 @@ public sealed class SpeechCutHistory
         get
         {
             var mic = Find(LastTag);
-            if (mic is null || mic.Hidden) return null;
+            if (mic is null || mic.Hidden || mic.QuietSinceTest) return null;
             var cuts = mic.Cuts.Count(c => c);
             return cuts >= NoticeAt ? new SpeechCutNotice(cuts, mic.Cuts.Count) : null;
         }
@@ -67,13 +69,13 @@ public sealed class SpeechCutHistory
         return true;
     }
 
-    /// <summary>A passing microphone test clears that microphone's count and its dismissal.</summary>
+    /// <summary>A passing test lifts the dismissal and hides the notice until the next cut dictation; the count stays (AUD-53).</summary>
     public bool TestPassed(string? tag)
     {
         var mic = Find(tag);
-        if (mic is null || (mic.Cuts.Count == 0 && !mic.Hidden)) return false;
-        mic.Cuts.Clear();
+        if (mic is null || (!mic.Hidden && (mic.QuietSinceTest || !mic.Cuts.Contains(true)))) return false;
         mic.Hidden = false;
+        mic.QuietSinceTest = true;
         return true;
     }
 
@@ -85,6 +87,7 @@ public sealed class SpeechCutHistory
             Tag = m.Tag,
             Cuts = new string(m.Cuts.Select(c => c ? '1' : '0').ToArray()),
             Hidden = m.Hidden,
+            QuietSinceTest = m.QuietSinceTest,
         }).ToList(),
     });
 
@@ -101,7 +104,7 @@ public sealed class SpeechCutHistory
         foreach (var m in stored.Mics.TakeLast(MaxMicrophones))
         {
             if (m is null || !IsTag(m.Tag) || history.Find(m.Tag) is not null) continue;
-            var mic = new Mic { Tag = m.Tag!, Hidden = m.Hidden };
+            var mic = new Mic { Tag = m.Tag!, Hidden = m.Hidden, QuietSinceTest = m.QuietSinceTest };
             foreach (var c in (m.Cuts ?? "").TakeLast(Window))
             {
                 if (c is not ('0' or '1')) { mic.Cuts.Clear(); break; }
@@ -140,5 +143,6 @@ public sealed class SpeechCutHistory
         [JsonPropertyName("tag")] public string? Tag { get; set; }
         [JsonPropertyName("cuts")] public string? Cuts { get; set; }
         [JsonPropertyName("hidden")] public bool Hidden { get; set; }
+        [JsonPropertyName("quietSinceTest")] public bool QuietSinceTest { get; set; }
     }
 }

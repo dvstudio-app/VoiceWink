@@ -30,10 +30,11 @@ internal static class MicrophoneCheckAdvice
 
     private static ILogger Logger => Log.ForContext(typeof(MicrophoneCheckAdvice));
 
+    /// <summary>Windows' Audio enhancements switch first: it also stopped the Lenovo suppressor on the test laptop (AUD-54).</summary>
     internal static IReadOnlyList<MicrophoneCheckStep> StepsFor(SystemAudioIdentity identity) =>
         identity.IsLenovoWithElevoc
-            ? [MicrophoneCheckStep.LenovoVantage, MicrophoneCheckStep.NoiseCancellationApp, MicrophoneCheckStep.WindowsEnhancements]
-            : [MicrophoneCheckStep.NoiseCancellationApp, MicrophoneCheckStep.WindowsEnhancements];
+            ? [MicrophoneCheckStep.WindowsEnhancements, MicrophoneCheckStep.LenovoVantage, MicrophoneCheckStep.NoiseCancellationApp]
+            : [MicrophoneCheckStep.WindowsEnhancements, MicrophoneCheckStep.NoiseCancellationApp];
 
     /// <summary>Reads maker, model and the Elevoc service's presence; any failure reads as unknown.</summary>
     internal static SystemAudioIdentity ReadIdentity()

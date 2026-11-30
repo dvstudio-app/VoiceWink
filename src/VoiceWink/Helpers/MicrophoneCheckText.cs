@@ -8,7 +8,8 @@ internal static class MicrophoneCheckText
         "Read the text aloud. VoiceWink checks whether your microphone captures all of your speech.";
     internal const string Passage =
         "I'm testing my microphone. Today I want to send a note to the team, book a meeting for Thursday afternoon, " +
-        "and buy coffee, bread and fresh tomatoes on the way home.";
+        "and buy coffee, bread and fresh tomatoes on the way home. After that, I'll call my sister and ask whether " +
+        "she wants to join us for dinner on Saturday.";
     internal const string PrivacyNote = "Any language works. The test recording is not saved or sent.";
     internal const string Start = "Start test";
     internal const string Stop = "Stop";
@@ -56,11 +57,11 @@ internal static class MicrophoneCheckText
     internal static string Step(MicrophoneCheckStep step, bool vendorStepShown) => step switch
     {
         MicrophoneCheckStep.LenovoVantage =>
-            "If you use this laptop's built-in microphone: in Lenovo Vantage, turn off Smart Noise Cancellation.",
+            "If cut-outs remain on this laptop's built-in microphone, turn off Smart Noise Cancellation in Lenovo Vantage.",
         MicrophoneCheckStep.NoiseCancellationApp => vendorStepShown
-            ? "If your PC has another noise cancellation app, turn noise cancellation off in it."
-            : "If your PC has a noise cancellation app, turn noise cancellation off in it.",
-        _ => "In Windows Sound settings, check that Audio enhancements is off for this microphone.",
+            ? "If cut-outs remain and your PC has another noise cancellation app, turn off noise cancellation in it."
+            : "If cut-outs remain and your PC has a noise cancellation app, turn off noise cancellation in it.",
+        _ => "In Windows Sound settings, turn off Audio enhancements for this microphone.",
     };
 
     /// <summary>AUD-51: the Home notice once a microphone's recent dictations show cut-outs.</summary>
