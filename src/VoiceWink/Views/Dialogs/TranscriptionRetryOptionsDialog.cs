@@ -46,9 +46,8 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
 
         Title = "Retry transcription";
         PrimaryButtonText = "Retry";
-        CloseButtonText = "Cancel";
+        CloseButtonText = AppDialog.CancelText;
         DefaultButton = ContentDialogButton.Primary;
-        RequestedTheme = AppTheme.ElementTheme;
 
         _language = new RetryLanguageSelection(request.PreselectedLanguage);
 
@@ -59,7 +58,8 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
             // happens to be on disk structurally cannot become a label (UI-2).
             ItemsSource = request.Models,
             DisplayMemberPath = nameof(TranscriptionModelInfo.DisplayName),
-            PlaceholderText = "Select a model...",
+            PlaceholderText = "Select a model…",
+            Margin = new Thickness(0, 0, 0, AppDialog.GroupSpacing),
         };
         AppTheme.AllowParentScroll(_modelCombo);
 
@@ -84,37 +84,30 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
         _languageNote = new TextBlock
         {
             Foreground = AppTheme.Brush(AppTheme.WarningText),
-            FontSize = 11,
+            FontSize = AppDialog.NoteFontSize,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, -4, 0, 0),
+            Margin = new Thickness(0, 4, 0, 0),
             Visibility = Visibility.Collapsed,
         };
 
+        var intro = AppDialog.Body("The recording was saved. Choose what to transcribe it with for this retry.");
+        intro.Margin = new Thickness(0, 0, 0, AppDialog.GroupSpacing);
         var panel = new StackPanel
         {
-            Spacing = 8,
             Children =
             {
-                new TextBlock
-                {
-                    Text = "The recording was saved. Choose what to transcribe it with — "
-                         + "this applies to this retry only.",
-                    Foreground = AppTheme.Brush(AppTheme.TextSecondary),
-                    FontSize = 12,
-                    TextWrapping = TextWrapping.Wrap,
-                },
+                intro,
                 UnavailableModelNote(request),
-                Label("Model:"),
+                AppDialog.LabelFor(_modelCombo, "Model"),
                 _modelCombo,
-                Label("Language:"),
+                AppDialog.LabelFor(_languageCombo, "Language"),
                 _languageCombo,
                 _languageNote,
             },
         };
 
-        // Height-flexible scroller (repo invariant) — a bare StackPanel in a ContentDialog clips
-        // its button row instead of scrolling.
-        Content = AppTheme.CreateDialogScroller(panel);
+        // UI-39: the shared width, scroller and blue main button.
+        AppDialog.ApplyStandard(this, panel);
 
         _modelCombo.SelectionChanged += (_, _) =>
         {
@@ -196,14 +189,6 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
         IsPrimaryButtonEnabled = SelectedModel() != null;
     }
 
-    private static TextBlock Label(string text) => new()
-    {
-        Text = text,
-        Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-        FontSize = 13,
-        Margin = new Thickness(0, 4, 0, 0),
-    };
-
     /// <summary>
     /// Names the model the attempt would have used when it is no longer runnable, so an empty
     /// selection reads as an explanation rather than a bug. Rendered through
@@ -214,8 +199,9 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
     {
         Text = $"{request.RequestedModelDisplayName} can't run right now — pick another model.",
         Foreground = AppTheme.Brush(AppTheme.WarningText),
-        FontSize = 12,
+        FontSize = AppDialog.NoteFontSize,
         TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(0, 0, 0, AppDialog.GroupSpacing),
         Visibility = request.PreselectedModelName == null ? Visibility.Visible : Visibility.Collapsed,
     };
 }

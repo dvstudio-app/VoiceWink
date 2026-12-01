@@ -188,7 +188,6 @@ public sealed class HomePage : Page
         _timeSavedPill.Click += (_, _) => App.MainWindowInstance?.NavigateToPage("metrics");
 
         // ── Speech cut-out notice (AUD-51) ───────────────────────────
-        var amber = AppTheme.AccentAmber;
         var warningBrush = AppTheme.Brush(AppTheme.WarningText);
         _speechCutText = new TextBlock
         {
@@ -212,17 +211,9 @@ public sealed class HomePage : Page
         noticeGrid.Children.Add(warningIcon);
         noticeGrid.Children.Add(noticeText);
         noticeGrid.Children.Add(hideButton);
-        _speechCutNotice = new Border
-        {
-            Background = AppTheme.Brush(ColorHelper.FromArgb(24, amber.R, amber.G, amber.B)),
-            BorderBrush = AppTheme.Brush(ColorHelper.FromArgb(102, amber.R, amber.G, amber.B)),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8),
-            Padding = new Thickness(12, 8, 6, 8),
-            Margin = new Thickness(0, 0, 0, LineGapBelow),
-            Visibility = Visibility.Collapsed,
-            Child = noticeGrid,
-        };
+        _speechCutNotice = AppTheme.CreateNoticeBox(AppTheme.AccentAmber, noticeGrid, new Thickness(12, 8, 6, 8));
+        _speechCutNotice.Margin = new Thickness(0, 0, 0, LineGapBelow);
+        _speechCutNotice.Visibility = Visibility.Collapsed;
 
         // ── Free-trial line (LNC-11) ─────────────────────────────────
         // Countdown / ended line + a link to the License page, whose Buy-primary panel carries

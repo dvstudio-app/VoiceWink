@@ -1451,17 +1451,9 @@ public sealed class EnhancementPage : Page
                 // If activating while enhancement is off, ask to enable it
                 if (!prompt.IsActive && !_viewModel.IsEnabled)
                 {
-                    var dialog = new ContentDialog
-                    {
-                        Title = "AI Enhancement Disabled",
-                        Content = "AI enhancement is currently off. Enable it to use this enhancement?",
-                        PrimaryButtonText = "Enable",
-                        CloseButtonText = "Cancel",
-                        DefaultButton = ContentDialogButton.Primary,
-                        XamlRoot = this.XamlRoot,
-                        RequestedTheme = AppTheme.ElementTheme
-                    };
-                    if (await DialogLease.MainWindow.ShowAsync(dialog, "AI Enhancement Disabled") != ContentDialogResult.Primary)
+                    var dialog = AppDialog.Confirm("AI enhancement is off", "Turn it on to use this enhancement.",
+                        "Turn on", destructive: false, this.XamlRoot);
+                    if (await DialogLease.MainWindow.ShowAsync(dialog, "AI enhancement is off") != ContentDialogResult.Primary)
                         return;
                     _viewModel.IsEnabled = true;
                 }
@@ -1514,25 +1506,16 @@ public sealed class EnhancementPage : Page
                 .GetAppModeNamesLinkedTo(prompt.Id);
             if (prompt.IsActive || linkedNames.Count > 0)
             {
-                var msg = $"Delete \"{prompt.Title}\"?";
+                var parts = new List<string>();
                 if (prompt.IsActive)
-                    msg += "\n\nIt's currently the active enhancement.";
+                    parts.Add("It's the active enhancement.");
                 if (linkedNames.Count > 0)
-                    msg += $"\n\nIt's used by: {string.Join(", ", linkedNames)}. Those app modes will "
-                         + "no longer use this enhancement and will follow your normal enhancement settings.";
+                    parts.Add($"It's used by: {string.Join(", ", linkedNames)}. Those app modes will "
+                         + "follow your normal enhancement settings.");
 
-                var dialog = new ContentDialog
-                {
-                    Title = "Delete enhancement",
-                    // Scroller so a long list of affected app-mode names can't clip the warning
-                    // (the requirement is that the user actually SEES which modes change) — Codex r1.
-                    Content = AppTheme.CreateDialogScroller(new TextBlock { Text = msg, TextWrapping = TextWrapping.Wrap }),
-                    PrimaryButtonText = "Delete",
-                    CloseButtonText = "Cancel",
-                    DefaultButton = ContentDialogButton.Close,
-                    XamlRoot = this.XamlRoot,
-                    RequestedTheme = AppTheme.ElementTheme
-                };
+                // The standard dialog scrolls, so a long list of affected app modes cannot clip the warning (Codex r1).
+                var dialog = AppDialog.Confirm($"Delete \"{prompt.Title}\"?", string.Join("\n\n", parts),
+                    "Delete", destructive: true, this.XamlRoot);
                 if (await DialogLease.MainWindow.ShowAsync(dialog, "Delete enhancement") != ContentDialogResult.Primary)
                     return;
             }
@@ -1596,20 +1579,13 @@ public sealed class EnhancementPage : Page
     {
         try
         {
-        var dialog = new ContentDialog
-        {
-            Title = isNew ? "New AI Enhancement" : "Edit AI Enhancement",
-            PrimaryButtonText = "Save",
-            CloseButtonText = "Cancel",
-            XamlRoot = this.XamlRoot,
-            RequestedTheme = AppTheme.ElementTheme
-        };
+        var dialog = AppDialog.Form(isNew ? "New AI enhancement" : "Edit AI enhancement", "Save", this.XamlRoot);
 
         var nameBox = new TextBox
         {
             Text = prompt.Title,
             PlaceholderText = "Enhancement name",
-            Margin = new Thickness(0, 0, 0, 16)
+            Margin = new Thickness(0, 0, 0, AppDialog.GroupSpacing)
         };
 
         // AcceptsReturn BEFORE Text — a single-line TextBox keeps only the first line of what it is given.
@@ -1634,24 +1610,11 @@ public sealed class EnhancementPage : Page
 
         var content = new StackPanel
         {
-            Width = 450,
             Children =
             {
-                new TextBlock
-                {
-                    Text = "Name",
-                    FontSize = 13,
-                    Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                    Margin = new Thickness(0, 0, 0, 6)
-                },
+                AppDialog.LabelFor(nameBox, "Name"),
                 nameBox,
-                new TextBlock
-                {
-                    Text = "Prompt",
-                    FontSize = 13,
-                    Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                    Margin = new Thickness(0, 0, 0, 6)
-                },
+                AppDialog.LabelFor(promptBox, "Prompt"),
                 promptBox
             }
         };
@@ -1663,19 +1626,12 @@ public sealed class EnhancementPage : Page
             // dialog) — never this PromptText, which is descriptive UI copy only
             // (PRM-2, prompt-stack audit F11). Say so — users editing it expecting
             // behavior change get nothing.
-            content.Children.Add(new TextBlock
-            {
-                Text = "Note: for image generation enhancements, your processed dictation (or the text you edit in the generation dialog) is what's sent to the image model — this description is not part of the request.",
-                FontSize = 12,
-                TextWrapping = TextWrapping.Wrap,
-                Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 8, 0, 0)
-            });
+            var imageNote = AppDialog.Note("For image generation, your processed dictation (or the text you edit in the generation dialog) is sent to the image model; this description is not.");
+            imageNote.Margin = new Thickness(0, 8, 0, 0);
+            content.Children.Add(imageNote);
         }
 
-        // Height-flexible dialog scroller (repo rule): a bare StackPanel in a
-        // ContentDialog clips on constrained displays — it never scrolls.
-        dialog.Content = AppTheme.CreateDialogScroller(content);
+        AppDialog.SetContent(dialog, content);
 
         var result = await DialogLease.MainWindow.ShowAsync(dialog, "Edit enhancement");
 
@@ -1703,103 +1659,17 @@ public sealed class EnhancementPage : Page
     {
         try
         {
-        var dialog = new ContentDialog
+        // UI-40: each template is a button (Tab, Enter, Narrator); the add runs after the dialog closed.
+        var choices = _viewModel.GetAvailableTemplates()
+            .Select(t => new TemplateChoice<TemplatePrompt>(t.Icon, t.Title, t.Description, null, t))
+            .ToList();
+        var picked = await TemplatePickerDialog.PickAsync(this.XamlRoot, "All templates have already been added.",
+            choices, char.ConvertFromUtf32(0xE945), "Enhancement templates");
+        if (picked != null)
         {
-            Title = "Add from Template",
-            CloseButtonText = "Cancel",
-            XamlRoot = this.XamlRoot,
-            RequestedTheme = AppTheme.ElementTheme
-        };
-
-        var templateList = new StackPanel { Spacing = 8 };
-
-        var availableTemplates = _viewModel.GetAvailableTemplates();
-        if (availableTemplates.Length == 0)
-        {
-            templateList.Children.Add(new TextBlock
-            {
-                Text = "All templates have already been added.",
-                FontSize = 13,
-                Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 8, 0, 8)
-            });
+            _viewModel.AddFromTemplate(picked);
+            RefreshPromptList();
         }
-
-        foreach (var template in availableTemplates)
-        {
-            var iconBlock = new FontIcon
-            {
-                FontSize = 20,
-                Foreground = AppTheme.Brush(AppTheme.AccentBlueText),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 12, 0)
-            };
-            try
-            {
-                var codePoint = Convert.ToInt32(template.Icon, 16);
-                iconBlock.Glyph = char.ConvertFromUtf32(codePoint);
-            }
-            catch { iconBlock.Glyph = char.ConvertFromUtf32(0xE945); }
-
-            var titleText = new TextBlock
-            {
-                Text = template.Title,
-                FontSize = 14,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = AppTheme.Brush(AppTheme.TextPrimary)
-            };
-
-            var descText = new TextBlock
-            {
-                Text = template.Description,
-                FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.SubtleText)
-            };
-
-            var textPanel = new StackPanel
-            {
-                Children = { titleText, descText }
-            };
-
-            var row = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Children = { iconBlock, textPanel }
-            };
-
-            var card = new Border
-            {
-                Background = AppTheme.Brush(AppTheme.CardBg),
-                BorderBrush = AppTheme.Brush(AppTheme.CardBorderColor),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(16, 12, 16, 12)
-            };
-
-            var normalBg = AppTheme.Brush(AppTheme.CardBg);
-            var hoverBg = AppTheme.Brush(AppTheme.HoverBg);
-            card.Child = row;
-            card.PointerEntered += (_, _) => card.Background = hoverBg;
-            card.PointerExited += (_, _) => card.Background = normalBg;
-
-            var capturedTemplate = template;
-            card.Tapped += (_, _) =>
-            {
-                _viewModel.AddFromTemplate(capturedTemplate);
-                RefreshPromptList();
-                dialog.Hide();
-            };
-
-            templateList.Children.Add(card);
-        }
-
-        dialog.Content = new ScrollViewer
-        {
-            Content = templateList,
-            MaxHeight = 400
-        };
-
-        await DialogLease.MainWindow.ShowAsync(dialog, "Enhancement templates");
         }
         catch (Exception ex) { Logger.Error(ex, "ShowTemplateDialog failed"); }
     }
@@ -1808,14 +1678,7 @@ public sealed class EnhancementPage : Page
     {
         try
         {
-        var dialog = new ContentDialog
-        {
-            Title = $"Trigger Words for \"{prompt.Title}\"",
-            PrimaryButtonText = "Save",
-            CloseButtonText = "Cancel",
-            XamlRoot = this.XamlRoot,
-            RequestedTheme = AppTheme.ElementTheme
-        };
+        var dialog = AppDialog.Form($"Trigger words for \"{prompt.Title}\"", "Save", this.XamlRoot);
 
         var infoText = new TextBlock
         {
@@ -1823,21 +1686,14 @@ public sealed class EnhancementPage : Page
             Text = "Trigger words let you activate this enhancement by voice. Say the trigger word at the "
                  + (prompt.IsImageGeneration ? "start" : "start or end")
                  + " of your sentence, and VoiceWink will automatically use this enhancement for that transcription.",
-            FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            FontSize = AppDialog.BodyFontSize,
+            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 16)
+            Margin = new Thickness(0, 0, 0, AppDialog.GroupSpacing)
         };
 
-        var exampleText = new TextBlock
-        {
-            Text = "Example: Set \"Hey assistant\" as a trigger, then say \"Hey assistant, what's the capital of France?\"",
-            FontSize = 12,
-            FontStyle = Windows.UI.Text.FontStyle.Italic,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 16)
-        };
+        var exampleText = AppDialog.Note("Example: Set \"Hey assistant\" as a trigger, then say \"Hey assistant, what's the capital of France?\"");
+        exampleText.Margin = new Thickness(0, 0, 0, AppDialog.GroupSpacing);
 
         var triggerBox = new TextBox
         {
@@ -1846,13 +1702,8 @@ public sealed class EnhancementPage : Page
             AcceptsReturn = false
         };
 
-        var hintText = new TextBlock
-        {
-            Text = "Separate multiple trigger words with commas.",
-            FontSize = 11,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
-            Margin = new Thickness(0, 4, 0, 0)
-        };
+        var hintText = AppDialog.Note("Separate multiple trigger words with commas.");
+        hintText.Margin = new Thickness(0, 4, 0, 0);
 
         var warningText = new TextBlock
         {
@@ -1886,11 +1737,10 @@ public sealed class EnhancementPage : Page
             }
         };
 
-        dialog.Content = new StackPanel
+        AppDialog.SetContent(dialog, new StackPanel
         {
-            Width = 400,
-            Children = { infoText, exampleText, triggerBox, hintText, warningText }
-        };
+            Children = { infoText, exampleText, AppDialog.LabelFor(triggerBox, "Trigger words"), triggerBox, hintText, warningText }
+        });
 
         dialog.PrimaryButtonClick += (_, _) =>
         {
@@ -1922,28 +1772,22 @@ public sealed class EnhancementPage : Page
                     .Where(p => !string.IsNullOrWhiteSpace(p.Hotkey))
                     .Select(p => new PromptHotkey(p.Id, p.Title, p.Hotkey))]);
 
-            var dialog = new ContentDialog
-            {
-                Title = $"Hotkey for \"{prompt.Title}\"",
-                PrimaryButtonText = "Save",
-                CloseButtonText = "Cancel",
-                XamlRoot = this.XamlRoot,
-                RequestedTheme = AppTheme.ElementTheme
-            };
+            var dialog = AppDialog.Form($"Hotkey for \"{prompt.Title}\"", "Save", this.XamlRoot);
 
             var infoText = new TextBlock
             {
                 Text = "Assign a hotkey to this enhancement. Pressing it starts a recording that uses this enhancement.",
-                FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.SubtleText),
+                FontSize = AppDialog.BodyFontSize,
+                Foreground = AppTheme.Brush(AppTheme.TextPrimary),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 16)
+                Margin = new Thickness(0, 0, 0, AppDialog.GroupSpacing)
             };
 
             var hotkeyCombo = new ComboBox
             {
-                Width = 200
+                HorizontalAlignment = HorizontalAlignment.Stretch
             };
+            AppTheme.AllowParentScroll(hotkeyCombo);
             AppTheme.PopulateHotkeyCombo(hotkeyCombo, includeNone: true);
             // Items are display names; the stored prompt hotkey is canonical.
             hotkeyCombo.SelectedItem = string.IsNullOrEmpty(prompt.Hotkey)
@@ -1959,7 +1803,8 @@ public sealed class EnhancementPage : Page
                 Visibility = Visibility.Collapsed
             };
 
-            hotkeyCombo.SelectionChanged += (_, _) =>
+            // UI-39: also run for the hotkey the dialog opens with, since Enter now saves.
+            void CheckHotkey()
             {
                 var selected = hotkeyCombo.SelectedItem as string;
                 if (string.IsNullOrEmpty(selected) || selected == "None (disabled)")
@@ -1988,7 +1833,7 @@ public sealed class EnhancementPage : Page
                 var blocking = collisions.FirstOrDefault(c => c.Role == HotkeyRole.Recording);
                 if (blocking.ExistingBinding is not null)
                 {
-                    warningText.Text = $"⚠ {selected} is your recording hotkey and cannot be used here.";
+                    warningText.Text = $"{selected} is your recording hotkey and cannot be used here.";
                     warningText.Visibility = Visibility.Visible;
                     dialog.IsPrimaryButtonEnabled = false;
                     return;
@@ -1998,15 +1843,16 @@ public sealed class EnhancementPage : Page
                 var first = collisions[0];
                 warningText.Text = first.IsPrompt
                     ? $"{selected} is already assigned to \"{first.PromptTitle}\". Saving will move it to this enhancement."
-                    : $"⚠ {selected} is {first.Describe()}. This will override that function.";
+                    : $"{selected} is {first.Describe()}. This will override that function.";
                 warningText.Visibility = Visibility.Visible;
-            };
+            }
+            hotkeyCombo.SelectionChanged += (_, _) => CheckHotkey();
+            CheckHotkey();
 
-            dialog.Content = new StackPanel
+            AppDialog.SetContent(dialog, new StackPanel
             {
-                Width = 400,
-                Children = { infoText, hotkeyCombo, warningText }
-            };
+                Children = { infoText, AppDialog.LabelFor(hotkeyCombo, "Hotkey"), hotkeyCombo, warningText }
+            });
 
             dialog.PrimaryButtonClick += (_, _) =>
             {
@@ -2055,14 +1901,7 @@ public sealed class EnhancementPage : Page
     {
         try
         {
-            var dialog = new ContentDialog
-            {
-                Title = $"Configure \"{prompt.Title}\"",
-                PrimaryButtonText = "Save",
-                CloseButtonText = "Cancel",
-                XamlRoot = this.XamlRoot,
-                RequestedTheme = AppTheme.ElementTheme
-            };
+            var dialog = AppDialog.Form($"Configure \"{prompt.Title}\"", "Save", this.XamlRoot);
             // Lifecycle fence (PR C): RefreshModelOptions awaits a per-provider model
             // fetch; if the dialog is dismissed during it, the continuation must not
             // touch the combo. Set in Closed, checked after the await.
@@ -2088,13 +1927,14 @@ public sealed class EnhancementPage : Page
             // ── Enhancement Type ────────────────────────────────────────
             var typeLabel = new TextBlock
             {
-                Text = "Enhancement Type",
+                Text = "Enhancement type",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 16, 0, 6)
+                Margin = new Thickness(0, 12, 0, 6)
             };
 
-            var typeCombo = new ComboBox { Width = 220 };
+            var typeCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+            AppTheme.AllowParentScroll(typeCombo);
             typeCombo.Items.Add("Text Enhancement");
             typeCombo.Items.Add("Image Generation");
             typeCombo.SelectedIndex = prompt.IsImageGeneration ? 1 : 0;
@@ -2103,7 +1943,7 @@ public sealed class EnhancementPage : Page
             {
                 Text = "Text Enhancement sends transcription to a chat model.\nImage Generation creates an image from your description.",
                 FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0)
             };
@@ -2111,14 +1951,15 @@ public sealed class EnhancementPage : Page
             // ── Provider Override ────────────────────────────────────────
             var providerLabel = new TextBlock
             {
-                Text = "Provider Override",
+                Text = "Provider override",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 16, 0, 6)
+                Margin = new Thickness(0, 12, 0, 6)
             };
 
             const string defaultProviderLabel = "(Default \u2014 uses main selection)";
-            var providerCombo = new ComboBox { Width = 320 };
+            var providerCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+            AppTheme.AllowParentScroll(providerCombo);
             providerCombo.Items.Add(defaultProviderLabel);
             // Items are DISPLAY labels (LAI-1: "Local server"); every read below converts back through
             // AIProviderDisplay.TryParse, and the stored override stays the member name.
@@ -2146,7 +1987,7 @@ public sealed class EnhancementPage : Page
             {
                 Text = "Leave on default to use the main provider. Set a specific provider to override.",
                 FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0)
             };
@@ -2154,17 +1995,17 @@ public sealed class EnhancementPage : Page
             // ── Model Override ───────────────────────────────────────────
             var modelLabel = new TextBlock
             {
-                Text = "Model Override",
+                Text = "Model override",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 16, 0, 6)
+                Margin = new Thickness(0, 12, 0, 6)
             };
 
             const string defaultModelLabel = "(Default \u2014 uses main selection)";
             var modelCombo = new ComboBox
             {
                 PlaceholderText = defaultModelLabel,
-                Width = 320
+                HorizontalAlignment = HorizontalAlignment.Stretch
             };
             AppTheme.AllowParentScroll(modelCombo);
             var modelGate = ComboDropDownGate.For(modelCombo);
@@ -2172,14 +2013,15 @@ public sealed class EnhancementPage : Page
             // ── Image Aspect ────────────────────────────────────────────────
             var aspectLabel = new TextBlock
             {
-                Text = "Aspect Ratio",
+                Text = "Aspect ratio",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 16, 0, 6),
+                Margin = new Thickness(0, 12, 0, 6),
                 Visibility = prompt.IsImageGeneration ? Visibility.Visible : Visibility.Collapsed
             };
 
-            var aspectCombo = new ComboBox { Width = 220 };
+            var aspectCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+            AppTheme.AllowParentScroll(aspectCombo);
             AppTheme.PopulateImageAspectComboWithIndicators(aspectCombo, prompt.ImageAspect);
             aspectCombo.Visibility = aspectLabel.Visibility;
 
@@ -2193,7 +2035,8 @@ public sealed class EnhancementPage : Page
                 Visibility = aspectLabel.Visibility
             };
 
-            var sizeCombo = new ComboBox { Width = 220 };
+            var sizeCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+            AppTheme.AllowParentScroll(sizeCombo);
             AppTheme.PopulateImageSizeTierComboWithIndicators(sizeCombo, prompt.ImageSizeTier);
             sizeCombo.Visibility = aspectLabel.Visibility;
 
@@ -2201,7 +2044,7 @@ public sealed class EnhancementPage : Page
             {
                 Text = "Auto lets the model pick. Higher tiers cost more / take longer to generate.",
                 FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0),
                 Visibility = aspectLabel.Visibility
@@ -2216,10 +2059,11 @@ public sealed class EnhancementPage : Page
                 Text = "Quality",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 12, 0, 4),
+                Margin = new Thickness(0, 12, 0, 6),
                 Visibility = aspectLabel.Visibility
             };
-            var qualityCombo = new ComboBox { Width = 220 };
+            var qualityCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+            AppTheme.AllowParentScroll(qualityCombo);
             // IMG-12: the standing REQUEST, tracked apart from the combo's tag (which only ever
             // holds the value clamped to the CURRENT model). See QualitySelectionTracker.
             var qualityAsk = new QualitySelectionTracker(prompt.ImageQuality);
@@ -2243,10 +2087,11 @@ public sealed class EnhancementPage : Page
                 Text = "Thinking",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 12, 0, 4),
+                Margin = new Thickness(0, 12, 0, 6),
                 Visibility = Visibility.Collapsed
             };
-            var thinkingCombo = new ComboBox { Width = 220, Visibility = Visibility.Collapsed };
+            var thinkingCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
+            AppTheme.AllowParentScroll(thinkingCombo);
             var thinkingAsk = new QualitySelectionTracker(prompt.ImageThinking);
             using (thinkingAsk.BeginPopulate())
             {
@@ -2269,7 +2114,7 @@ public sealed class EnhancementPage : Page
             {
                 Text = "Higher quality = more tokens / longer rendering. Auto picks per the model's default.",
                 FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0),
                 Visibility = aspectLabel.Visibility
@@ -2426,7 +2271,7 @@ public sealed class EnhancementPage : Page
             {
                 Text = "When enabled, you'll pick aspect / size / quality each time before generating.",
                 FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0),
                 Visibility = askSizeToggle.Visibility
@@ -2585,9 +2430,9 @@ public sealed class EnhancementPage : Page
                 Text = "Speech recognition language",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 16, 0, 6),
+                Margin = new Thickness(0, 12, 0, 6),
             };
-            var languageCombo = new ComboBox { Width = 320 };
+            var languageCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
             AppTheme.AllowParentScroll(languageCombo);
             languageCombo.Items.Add(new ComboBoxItem { Content = "Use default", Tag = "" });
             languageCombo.Items.Add(new ComboBoxItem { Content = "Auto-detect", Tag = "auto" });
@@ -2630,7 +2475,7 @@ public sealed class EnhancementPage : Page
                      + "mid-recording — by trigger word or enhancement hotkey — recording keeps the "
                      + "language it started with.",
                 FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0),
             };
@@ -2644,10 +2489,11 @@ public sealed class EnhancementPage : Page
                 Text = "Reasoning (debug preview)",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                Margin = new Thickness(0, 16, 0, 6),
+                Margin = new Thickness(0, 12, 0, 6),
                 Visibility = prompt.IsImageGeneration ? Visibility.Collapsed : Visibility.Visible
             };
-            var reasoningCombo = new ComboBox { Width = 320, Visibility = reasoningLabel.Visibility };
+            var reasoningCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, Visibility = reasoningLabel.Visibility };
+            AppTheme.AllowParentScroll(reasoningCombo);
             // ENH-23: for the models ReasoningEffortPolicy lists, "Default" is VoiceWink's dictation
             // default (the lowest reasoning effort the model accepts); a model with no row keeps the
             // provider's own choice, as every model did before ENH-23.
@@ -2664,7 +2510,7 @@ public sealed class EnhancementPage : Page
             {
                 Text = "On OpenAI and Gemini, Minimal equals Default (VoiceWink's row for the model, or nothing where it has none) and Thorough sends high; on Anthropic, Minimal is low and Thorough high — all three only for the families that take the parameter (GPT-5 except its chat variants, Gemini 2.5 and later, the Claude families that document effort; any other id sends nothing under every choice); on OpenRouter, Minimal sends low for the families it knows (never for a Pro model) and Thorough high. On Groq and Cerebras, Minimal is VoiceWink's default and Thorough hands the choice back to the provider. Mistral ignores it.",
                 FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0),
                 Visibility = reasoningLabel.Visibility
@@ -2678,9 +2524,17 @@ public sealed class EnhancementPage : Page
             };
 #endif
 
+            // UI-39: each field takes its label as its spoken name.
+            foreach (var (field, label) in new (FrameworkElement, TextBlock)[]
+                     {
+                         (nameBox, nameLabel), (typeCombo, typeLabel), (aspectCombo, aspectLabel), (sizeCombo, sizeLabel),
+                         (qualityCombo, qualityLabel), (thinkingCombo, thinkingLabel), (providerCombo, providerLabel),
+                         (modelCombo, modelLabel), (languageCombo, languageLabel), (askSizeToggle, askSizeLabel),
+                     })
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(field, label);
+
             var contentPanel = new StackPanel
             {
-                Width = 400,
                 Children =
                 {
                     nameLabel, nameBox,
@@ -2696,6 +2550,7 @@ public sealed class EnhancementPage : Page
                 }
             };
 #if DEBUG
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(reasoningCombo, reasoningLabel);
             contentPanel.Children.Add(reasoningLabel);
             contentPanel.Children.Add(reasoningCombo);
             contentPanel.Children.Add(reasoningHint);
@@ -2703,7 +2558,7 @@ public sealed class EnhancementPage : Page
             // PRM-5: the language row makes the RELEASE dialog as tall as Debug already was, so both
             // now wrap in the height-flexible scroller — a bare StackPanel in a ContentDialog clips
             // instead of scrolling (repo rule; Codex plan review asked for this explicitly).
-            dialog.Content = AppTheme.CreateDialogScroller(contentPanel);
+            AppDialog.SetContent(dialog, contentPanel);
 
             dialog.PrimaryButtonClick += (_, _) =>
             {

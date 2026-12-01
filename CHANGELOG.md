@@ -17,6 +17,18 @@ https://github.com/dvstudio-app/VoiceWink/releases.
 
 ## [Unreleased]
 
+## [1.134.437] - 2026-12-01
+
+- Image generation shows the provider's error when it gives up on a slow image, instead of retrying until a 5-minute timeout.
+- The microphone test's settings link now opens your microphone's own settings page.
+- The microphone test has a cleaner layout: results in a coloured box, numbered steps, and its buttons in the dialog's button row.
+- Messages and confirmations share one look; delete and reset buttons are red, and Enter no longer confirms them.
+- The App Mode, AI enhancement and retry forms share one layout, and screen readers name every field.
+- "Delete all my data" and both "Add from template" lists now work with the keyboard and Narrator.
+- The image options and backup import dialogs use the same layout, and screen readers name every field.
+- What's new, Tell a friend, Restart and the other small dialogs share the same look.
+- The terms and Report a problem dialogs share the same look, and screen readers name the report's fields.
+
 ## [1.133.436] - 2026-11-30
 
 - The microphone test listens longer, so it misses cut-outs less often.

@@ -158,23 +158,17 @@ public sealed class SettingsPage : Page
             // "every preference" read as "enhancement back to its shipped OFF", and a user acting
             // on that would dictate straight into an AI provider they believed was reset off.
             // SettingsViewModelResetTests pins the sentence to the behaviour.
-            var dialog = new ContentDialog
-            {
-                Title = "Reset all settings",
-                Content = "This resets these preferences to their defaults: hotkeys, audio, text " +
-                          "processing, clipboard, appearance, startup, mini recorder, history " +
-                          "recording and its cleanup, the Dictionary switches, speaker labels, GPU, " +
-                          "built-in model thinking, updates and diagnostics.\n\n" +
-                          "It keeps your license, API keys, " +
-                          "the AI Enhancement switch and its provider and model choices, " +
-                          "enhancements, App Modes, dictionary words and replacements, history entries, " +
-                          "the selected speech model and language, and your crash-report choice. " +
-                          "Enhancement hotkeys that conflict with the default recording hotkey are cleared.",
-                PrimaryButtonText = "Reset",
-                CloseButtonText = "Cancel",
-                XamlRoot = this.XamlRoot,
-                RequestedTheme = AppTheme.ElementTheme
-            };
+            var dialog = AppDialog.Confirm("Reset all settings?",
+                "This resets these preferences to their defaults: hotkeys, audio, text " +
+                "processing, clipboard, appearance, startup, mini recorder, history " +
+                "recording and its cleanup, the Dictionary switches, speaker labels, GPU, " +
+                "built-in model thinking, updates and diagnostics.\n\n" +
+                "It keeps your license, API keys, " +
+                "the AI Enhancement switch and its provider and model choices, " +
+                "enhancements, App Modes, dictionary words and replacements, history entries, " +
+                "the selected speech model and language, and your crash-report choice. " +
+                "Enhancement hotkeys that conflict with the default recording hotkey are cleared.",
+                "Reset", destructive: true, this.XamlRoot);
 
             if (await DialogLease.MainWindow.ShowAsync(dialog, "Reset all settings") == ContentDialogResult.Primary)
             {
@@ -1177,7 +1171,7 @@ public sealed class SettingsPage : Page
         catch (Exception ex)
         {
             UserFileFailureLog.Error(Logger, ex, "GDPR export"); // REL-56: the user-chosen path stays out of Sentry
-            await ShowInfoAsync("Export failed", "Sorry, the export couldn't be completed.\n\n" + ex.Message);
+            await ShowInfoAsync("Export failed", "The export couldn't be completed.");
         }
         finally
         {
@@ -1199,7 +1193,7 @@ public sealed class SettingsPage : Page
         catch (Exception ex)
         {
             UserFileFailureLog.Error(Logger, ex, "Settings export"); // REL-56: the user-chosen path stays out of Sentry
-            await ShowInfoAsync("Export failed", "Sorry, the export couldn't be completed.\n\n" + ex.Message);
+            await ShowInfoAsync("Export failed", "The export couldn't be completed.");
         }
     }
 
@@ -1243,12 +1237,12 @@ public sealed class SettingsPage : Page
         catch (BackupFileRefusedException ex)
         {
             Logger.Warning("Settings import refused: {Reason}", ex.Message); // REL-56: the file was refused, the app did not fail
-            await ShowInfoAsync("Import failed", "Sorry, the backup couldn't be imported.\n\n" + ex.Message);
+            await ShowInfoAsync("Import failed", "The backup couldn't be imported.\n\n" + ex.Message);
         }
         catch (Exception ex)
         {
             UserFileFailureLog.Error(Logger, ex, "Settings import"); // REL-56: the user-chosen path stays out of Sentry
-            await ShowInfoAsync("Import failed", "Sorry, the backup couldn't be imported.\n\n" + ex.Message);
+            await ShowInfoAsync("Import failed", "The backup couldn't be imported.");
         }
     }
 
@@ -1258,16 +1252,8 @@ public sealed class SettingsPage : Page
         if (XamlRoot is null) return BackupParts.None; // the page left while the file was read
         var settingsBox = new CheckBox { Content = "Settings", IsChecked = true };
         var dictionaryBox = new CheckBox { Content = "Dictionary", IsChecked = true };
-        var dialog = new ContentDialog
-        {
-            Title = "Import from this file",
-            Content = new StackPanel { Spacing = 4, Children = { settingsBox, dictionaryBox } },
-            PrimaryButtonText = "Import",
-            CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = this.XamlRoot,
-            RequestedTheme = AppTheme.ElementTheme,
-        };
+        var dialog = AppDialog.Form("Import from this file", "Import", XamlRoot);
+        AppDialog.SetContent(dialog, new StackPanel { Spacing = 4, Children = { settingsBox, dictionaryBox } });
         void Sync(object _, RoutedEventArgs __) =>
             dialog.IsPrimaryButtonEnabled = settingsBox.IsChecked == true || dictionaryBox.IsChecked == true;
         settingsBox.Checked += Sync; settingsBox.Unchecked += Sync;
@@ -1282,9 +1268,7 @@ public sealed class SettingsPage : Page
     /// <summary>Confirm + delete transcription history (text + image rows and their media files).</summary>
     private async Task ShowDeleteHistoryDialogAsync()
     {
-        var dialog = new ContentDialog
-        {
-            Title = "Delete transcription history",
+        var dialog = AppDialog.Confirm("Delete transcription history?",
             // Copy review 2026-07-25 (owner scratchpad + two Codex rounds). The old text was wrong
             // twice: generated images go to the RECYCLE BIN (RecycleImageFile, permanent delete only
             // as a fallback), and it never mentioned that VoiceWink's saved reference-image COPIES go
@@ -1296,17 +1280,12 @@ public sealed class SettingsPage : Page
             // failed remaining-reference query deliberately retains every copy for the startup
             // sweep), so the copy must say "tries to clean up" rather than promise deletion — and it
             // must disclose that the Recycle Bin has a permanent-delete fallback.
-            Content = "This deletes every text and image entry from VoiceWink's history. VoiceWink also " +
-                      "tries to clean up the recordings and saved reference-image copies belonging to " +
-                      "those entries. Generated images are normally sent to the Recycle Bin; if Windows " +
-                      "can't do that, they may be deleted permanently.\n\n" +
-                      "Your original image files, settings, license and preferences are kept.",
-            PrimaryButtonText = "Delete history",
-            CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Close,
-            XamlRoot = this.XamlRoot,
-            RequestedTheme = AppTheme.ElementTheme,
-        };
+            "This deletes every text and image entry from VoiceWink's history. VoiceWink also " +
+            "tries to clean up the recordings and saved reference-image copies belonging to " +
+            "those entries. Generated images are normally sent to the Recycle Bin; if Windows " +
+            "can't do that, they may be deleted permanently.\n\n" +
+            "Your original image files, settings, license and preferences are kept.",
+            "Delete history", destructive: true, this.XamlRoot);
 
         // UI-5d: the delete runs and reports inside this dialog, so its slot is held throughout and a redo
         // picker waiting behind the confirm is cancelled before it can open.
@@ -1318,18 +1297,20 @@ public sealed class SettingsPage : Page
             {
                 await App.Services.GetRequiredService<TranscriptionHistoryService>().DeleteAllAsync();
                 dialog.Title = "History deleted";
-                dialog.Content = "Your transcription history has been deleted.";
+                AppDialog.SetBody(dialog, "Your transcription history has been deleted.");
             }
             catch (Exception ex)
             {
                 Logger.Error(ex, "Delete history failed");
                 dialog.Title = "Delete failed";
-                dialog.Content = "Sorry, history couldn't be deleted.\n\n" + ex.Message;
+                AppDialog.SetBody(dialog, "History couldn't be deleted.");
             }
             finally
             {
                 dialog.PrimaryButtonText = "";
-                dialog.CloseButtonText = "OK";
+                dialog.CloseButtonText = AppDialog.CloseText;
+                // A default Close would take the dialog's red accent, so Close gets focus instead and Enter still closes.
+                AppDialog.FocusClose(dialog);
                 deferral.Complete();
             }
         };
@@ -1338,30 +1319,32 @@ public sealed class SettingsPage : Page
     }
 
     /// <summary>
-    /// Destructive "delete everything" confirm. A checkbox gates the primary button (a deliberate
-    /// friction step preventing an accidental click). On success the app exits via
+    /// Destructive "delete everything" confirm. A 3-second hold — pointer, or Space or Enter on the
+    /// focused hold target (UI-40) — enables the red primary button. On success the app exits via
     /// <see cref="DataErasureService"/>; a partial failure keeps the dialog open with guidance.
     /// </summary>
     private async Task ShowDeleteAllDialogAsync()
     {
+        const string holdPrompt = "Press and hold to confirm (3s)";
         var status = new TextBlock
         {
             Foreground = AppTheme.Brush(AppTheme.WarningText),
-            FontSize = 12,
+            FontSize = AppDialog.NoteFontSize,
             TextWrapping = TextWrapping.Wrap,
             Visibility = Visibility.Collapsed,
             Margin = new Thickness(0, 8, 0, 0),
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(status, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
 
-        // Hold-to-confirm target. A Border (not a Button) is used so pointer press/release events
-        // aren't swallowed by Button's own click handling. Holding it for 3s enables the dialog's
-        // destructive primary button; releasing / leaving / closing before then resets it.
         var holdLabel = new TextBlock
         {
-            Text = "Press and hold to confirm (3s)",
+            Text = holdPrompt,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
             HorizontalAlignment = HorizontalAlignment.Center,
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(holdLabel, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        // UI-40: focusable, so the hold works from the keyboard too; a Border exposes no Invoke, so a
+        // screen reader's single activation cannot skip the hold.
         var holdBorder = new Border
         {
             Child = holdLabel,
@@ -1372,73 +1355,116 @@ public sealed class SettingsPage : Page
             Padding = new Thickness(12, 10, 12, 10),
             Margin = new Thickness(0, 12, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Stretch,
+            IsTabStop = true,
+            UseSystemFocusVisuals = true,
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(holdBorder, "Press and hold Space for 3 seconds to confirm");
 
-        var dialog = new ContentDialog
-        {
-            Title = "Delete all my data",
-            PrimaryButtonText = "Delete everything",
-            CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.None,
-            IsPrimaryButtonEnabled = false,
-            XamlRoot = this.XamlRoot,
-            RequestedTheme = AppTheme.ElementTheme,
-            Content = new StackPanel
-            {
-                Spacing = 4,
-                Children =
-                {
-                    new TextBlock
-                    {
-                        Text = "This permanently deletes ALL of your VoiceWink data on this device: settings, " +
-                               "API keys, license activation, transcription history, recordings, generated images, " +
-                               "downloaded models, and logs. VoiceWink will close.",
-                        Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-                        TextWrapping = TextWrapping.Wrap,
-                    },
-                    holdBorder,
-                    status,
-                },
-            },
-        };
+        const string bodyText =
+            "This permanently deletes ALL of your VoiceWink data on this device: settings, " +
+            "API keys, license activation, transcription history, recordings, generated images, " +
+            "downloaded models, and logs. VoiceWink will close.";
+        var dialog = AppDialog.Confirm("Delete all my data?", bodyText, "Delete everything", destructive: true, this.XamlRoot);
+        dialog.IsPrimaryButtonEnabled = false;
+        AppDialog.SetContent(dialog, new StackPanel { Children = { AppDialog.Body(bodyText), holdBorder, status } });
 
-        // Dialog-owned hold timer: 100ms ticks, 30 ticks = 3s. Enables the primary button on
-        // completion (per the plan); reset on release / pointer-exit / dialog close.
-        DispatcherTimer? holdTimer = null;
+        // One dialog-owned timer: 100 ms ticks, 30 ticks = 3 s. A second input never starts a second
+        // timer, a key hold is re-checked on every tick (its KeyUp can go to another window), and the
+        // hold resets on release, pointer exit, cancel, capture loss, focus loss, window deactivation
+        // and close. Only a completed hold enables the primary button.
+        var holdTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         var ticks = 0;
         var confirmed = false;
+        Windows.System.VirtualKey? heldKey = null;
+
+        // LiveSetting alone announces nothing in WinUI 3; the peer has to raise the change.
+        static void AnnounceLiveRegion(TextBlock target) =>
+            (Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.FromElement(target)
+                ?? Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(target))
+                ?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged);
+
+        void SetHoldText(string text)
+        {
+            if (holdLabel.Text == text) return; // a change only, so Narrator hears each second once
+            holdLabel.Text = text;
+            AnnounceLiveRegion(holdLabel);
+        }
+
+        void SetStatusText(string text)
+        {
+            status.Text = text;
+            status.Visibility = Visibility.Visible;
+            AnnounceLiveRegion(status);
+        }
 
         void StopHold()
         {
-            holdTimer?.Stop();
-            holdTimer = null;
+            holdTimer.Stop();
             ticks = 0;
-            if (!confirmed) holdLabel.Text = "Press and hold to confirm (3s)";
+            heldKey = null;
+            if (!confirmed) SetHoldText(holdPrompt);
         }
 
-        holdBorder.PointerPressed += (_, _) =>
+        void StartHold(Windows.System.VirtualKey? key)
         {
-            if (confirmed) return;
+            if (confirmed || holdTimer.IsEnabled) return;
+            heldKey = key;
             ticks = 0;
-            holdTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-            holdTimer.Tick += (_, _) =>
-            {
-                ticks++;
-                var remaining = Math.Max(0, (int)Math.Ceiling((30 - ticks) / 10.0));
-                holdLabel.Text = $"Keep holding... {remaining}s";
-                if (ticks >= 30)
-                {
-                    confirmed = true;
-                    StopHold();
-                    holdLabel.Text = "Confirmed - click \"Delete everything\"";
-                    dialog.IsPrimaryButtonEnabled = true;
-                }
-            };
+            SetHoldText("Keep holding… 3s");
             holdTimer.Start();
+        }
+
+        holdTimer.Tick += (_, _) =>
+        {
+            if (heldKey is { } key && !Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key)
+                    .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down))
+            {
+                StopHold();
+                return;
+            }
+            if (++ticks >= 30)
+            {
+                confirmed = true;
+                StopHold();
+                SetHoldText("Confirmed. Select Delete everything.");
+                dialog.IsPrimaryButtonEnabled = true;
+                return;
+            }
+            SetHoldText($"Keep holding… {Math.Max(1, (int)Math.Ceiling((30 - ticks) / 10.0))}s");
         };
+
+        void OnWindowActivated(object _, WindowActivatedEventArgs args)
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated && !confirmed) StopHold();
+        }
+        // Subscribed on Opened, so a dialog the busy dialog slot never showed leaves no handler behind.
+        var mainWindow = App.MainWindowInstance;
+        dialog.Opened += (_, _) => { if (mainWindow != null) mainWindow.Activated += OnWindowActivated; };
+
+        holdBorder.PointerPressed += (_, _) => StartHold(null);
         holdBorder.PointerReleased += (_, _) => { if (!confirmed) StopHold(); };
         holdBorder.PointerExited += (_, _) => { if (!confirmed) StopHold(); };
-        dialog.Closed += (_, _) => StopHold();
+        holdBorder.PointerCanceled += (_, _) => { if (!confirmed) StopHold(); };
+        holdBorder.PointerCaptureLost += (_, _) => { if (!confirmed) StopHold(); };
+        holdBorder.KeyDown += (_, e) =>
+        {
+            if (e.Key is not (Windows.System.VirtualKey.Space or Windows.System.VirtualKey.Enter)) return;
+            e.Handled = true; // repeats too, so they never scroll the dialog or reach its buttons
+            if (e.KeyStatus.WasKeyDown) return;
+            StartHold(e.Key);
+        };
+        holdBorder.KeyUp += (_, e) =>
+        {
+            if (e.Key is not (Windows.System.VirtualKey.Space or Windows.System.VirtualKey.Enter)) return;
+            e.Handled = true;
+            if (!confirmed && heldKey == e.Key) StopHold();
+        };
+        holdBorder.LostFocus += (_, _) => { if (!confirmed) StopHold(); };
+        dialog.Closed += (_, _) =>
+        {
+            if (mainWindow != null) mainWindow.Activated -= OnWindowActivated;
+            StopHold();
+        };
 
         dialog.PrimaryButtonClick += async (_, args) =>
         {
@@ -1449,14 +1475,12 @@ public sealed class SettingsPage : Page
             try
             {
                 var result = await App.Services.GetRequiredService<DataErasureService>().DeleteAllAsync();
-                status.Text = result.Message;
-                status.Visibility = Visibility.Visible;
+                SetStatusText(result.Message);
             }
             catch (Exception ex)
             {
                 Logger.Error(ex, "Delete-all failed");
-                status.Text = "Sorry, deletion couldn't be completed: " + ex.Message;
-                status.Visibility = Visibility.Visible;
+                SetStatusText("Deletion couldn't be completed.");
             }
             finally
             {
@@ -1464,7 +1488,16 @@ public sealed class SettingsPage : Page
             }
         };
 
-        await DialogLease.MainWindow.ShowAsync(dialog, "Delete all data");
+        try
+        {
+            await DialogLease.MainWindow.ShowAsync(dialog, "Delete all data");
+        }
+        finally
+        {
+            // Also when ShowAsync threw after Opened, so Closed never ran.
+            if (mainWindow != null) mainWindow.Activated -= OnWindowActivated;
+            StopHold();
+        }
     }
 
     /// <summary>Minimal informational dialog (single close button).</summary>
@@ -1737,15 +1770,9 @@ public sealed class SettingsPage : Page
         {
             if (this.XamlRoot == null) return;
 
-            var dialog = new ContentDialog
-            {
-                Title = "Hotkey unavailable",
-                Content = $"{HotkeyKeyDisplay.Describe(hotkey)} is your {role} hotkey and cannot be reassigned. Choose a different key.",
-                CloseButtonText = "OK",
-                DefaultButton = ContentDialogButton.Close,
-                XamlRoot = this.XamlRoot,
-                RequestedTheme = AppTheme.ElementTheme
-            };
+            var dialog = AppDialog.Message("Hotkey unavailable",
+                $"{HotkeyKeyDisplay.Describe(hotkey)} is your {role} hotkey and cannot be reassigned. Choose a different key.",
+                this.XamlRoot);
 
             await DialogLease.MainWindow.ShowAsync(dialog, "Hotkey unavailable");
         }
@@ -1786,16 +1813,9 @@ public sealed class SettingsPage : Page
         {
             if (this.XamlRoot == null) return false;
 
-            var dialog = new ContentDialog
-            {
-                Title = "Hotkey conflict",
-                Content = conflictDescription,
-                PrimaryButtonText = "Override",
-                CloseButtonText = "Cancel",
-                DefaultButton = ContentDialogButton.Close,
-                XamlRoot = this.XamlRoot,
-                RequestedTheme = AppTheme.ElementTheme
-            };
+            var dialog = AppDialog.Confirm("Hotkey conflict", conflictDescription, "Override", destructive: false, this.XamlRoot);
+            // Overriding clears another binding, so Enter keeps cancelling, as before.
+            dialog.DefaultButton = ContentDialogButton.Close;
 
             var result = await DialogLease.MainWindow.ShowAsync(dialog, "Hotkey conflict");
             return result == ContentDialogResult.Primary;

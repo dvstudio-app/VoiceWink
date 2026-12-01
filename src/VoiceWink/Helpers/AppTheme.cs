@@ -336,6 +336,17 @@ public static class AppTheme
         border.Margin = new Thickness(0);
     }
 
+    /// <summary>UI-37: the tinted notice box (Home's cut-out notice, the microphone test's result): one accent as tint and border.</summary>
+    public static Border CreateNoticeBox(Windows.UI.Color accent, UIElement child, Thickness padding) => new()
+    {
+        Background = Brush(ColorHelper.FromArgb(24, accent.R, accent.G, accent.B)),
+        BorderBrush = Brush(ColorHelper.FromArgb(102, accent.R, accent.G, accent.B)),
+        BorderThickness = new Thickness(1),
+        CornerRadius = new CornerRadius(8),
+        Padding = padding,
+        Child = child,
+    };
+
     /// <summary>The green "Active" marker: the active prompt, and the text-enhancement card in use.</summary>
     public static Border CreateActiveBadge() => new()
     {
@@ -1083,7 +1094,7 @@ public static class AppTheme
         },
     };
 
-    /// <summary>A plain message with an OK button. Does nothing when the page has no
+    /// <summary>A plain message with one centred Close button (UI-37). Does nothing when the page has no
     /// <see cref="XamlRoot"/> any more (it left while a picker or an import ran) or while another
     /// dialog holds the window's slot (UI-5b), and never throws: a throw here — often the last
     /// line of an async-void click handler — would end the app or report a finished export as
@@ -1093,14 +1104,7 @@ public static class AppTheme
         if (xamlRoot is null) return;
         try
         {
-            await DialogLease.MainWindow.ShowAsync(new ContentDialog
-            {
-                Title = title,
-                Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
-                CloseButtonText = "OK",
-                XamlRoot = xamlRoot,
-                RequestedTheme = ElementTheme,
-            }, title);
+            await DialogLease.MainWindow.ShowAsync(AppDialog.Message(title, message, xamlRoot), title);
         }
         catch (Exception ex)
         {
@@ -1154,7 +1158,7 @@ public static class AppTheme
     }
 
     /// <summary>Depth-first search of the applied template for a named element.</summary>
-    private static FrameworkElement? FindDescendantByName(DependencyObject root, string name)
+    internal static FrameworkElement? FindDescendantByName(DependencyObject root, string name)
     {
         var count = VisualTreeHelper.GetChildrenCount(root);
         for (var i = 0; i < count; i++)
@@ -1269,6 +1273,16 @@ public static class AppTheme
         HorizontalAlignment = HorizontalAlignment.Center,
         VerticalAlignment = VerticalAlignment.Center,
     };
+
+    /// <summary>UI-40: a card that is a button (a template choice): card colours, hover tint, Tab and Enter reach it.</summary>
+    public static Button CreateCardButton(UIElement content, RoutedEventHandler onClick)
+    {
+        var button = NewThemedButton(content, CardBg, HoverBg, HoverBg, CardBorderColor,
+            new Thickness(16, 12, 16, 12), CardCornerRadius);
+        button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        button.Click += onClick;
+        return button;
+    }
 
     /// <summary>Blue filled accent button.</summary>
     public static Button CreateAccentButton(string text, RoutedEventHandler? onClick = null)

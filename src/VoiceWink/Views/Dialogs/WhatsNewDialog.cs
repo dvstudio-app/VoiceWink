@@ -19,12 +19,12 @@ public sealed class WhatsNewDialog : ContentDialog
         Title = "What's new in VoiceWink";
         PrimaryButtonText = "Got it";
         DefaultButton = ContentDialogButton.Primary;
-        RequestedTheme = AppTheme.ElementTheme;
-        Content = BuildBody(entries, intro);
+        // UI-42: the shared width and blue button; a fixed-height scroller, so the dialog does not grow with the list.
+        AppDialog.ApplyStandard(this, BuildBody(entries, intro), 380);
         AppTheme.CentreCommandButton(this); // the lone button sits in the right half otherwise
     }
 
-    private static UIElement BuildBody(IReadOnlyList<ChangelogEntry> entries, string? intro)
+    private static StackPanel BuildBody(IReadOnlyList<ChangelogEntry> entries, string? intro)
     {
         var panel = new StackPanel { Spacing = 10 };
 
@@ -65,9 +65,7 @@ public sealed class WhatsNewDialog : ContentDialog
             }
         }
 
-        // Shared scroller: fixed height + right padding so the overlay scrollbar never
-        // hides the text's right edge (the fix that already shipped for the legal dialog).
-        return AppTheme.CreateDialogScroller(panel, 380);
+        return panel;
     }
 
     private static TextBlock VersionHeader(ChangelogEntry e) => new()

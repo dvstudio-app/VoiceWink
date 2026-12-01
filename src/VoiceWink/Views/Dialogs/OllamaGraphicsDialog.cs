@@ -35,15 +35,8 @@ public sealed class OllamaGraphicsDialog : ContentDialog
         PrimaryButtonText = "Switch to graphics";
         CloseButtonText = "Not now";
         DefaultButton = ContentDialogButton.Primary;
-        RequestedTheme = AppTheme.ElementTheme;
 
-        _body = new TextBlock
-        {
-            Text = BodyText(model),
-            FontSize = 13,
-            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-            TextWrapping = TextWrapping.Wrap,
-        };
+        _body = AppDialog.Body(BodyText(model));
         _ring = new ProgressRing
         {
             Width = 16,
@@ -108,11 +101,12 @@ public sealed class OllamaGraphicsDialog : ContentDialog
         foreach (var key in new[] { "ButtonBorderBrush", "ButtonBorderBrushPointerOver", "ButtonBorderBrushPressed" })
             _doneButton.Resources[key] = accent;
 
-        var content = new StackPanel { Spacing = 12, MaxWidth = 440 };
+        var content = new StackPanel { Spacing = AppDialog.GroupSpacing };
         content.Children.Add(_body);
         content.Children.Add(_statusRow);
         content.Children.Add(_doneButton);
-        Content = content;
+        // UI-42: the shared width, scroller and blue main button.
+        AppDialog.ApplyStandard(this, content);
 
         PrimaryButtonClick += OnPrimaryClick;
         // Closing while the fix runs cancels its wait and re-check; a started restart still finishes.

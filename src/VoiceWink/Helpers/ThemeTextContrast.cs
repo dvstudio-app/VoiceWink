@@ -55,6 +55,10 @@ public static class ThemeSwatches
     /// translucent grounds stay at or below it, and the *Text colours are measured against it.</summary>
     public const byte TintAlphaMax = 51;
 
+    /// <summary>UI-37: the fill of a dialog's delete or reset button in both themes; white text clears 4.5:1 on it, hover included.</summary>
+    public static readonly Rgb DangerFill = new(196, 43, 28);       // #C42B1C
+    public static readonly Rgb DangerFillHover = new(215, 55, 42);  // #D7372A
+
     public static readonly ThemeSwatchSet Dark = new(
         ContentBg: new Rgb(13, 13, 15),        // #0D0D0F
         CardBg: new Rgb(30, 30, 34),           // #1E1E22

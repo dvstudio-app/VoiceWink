@@ -55,10 +55,15 @@ internal sealed class RetryingHandler : DelegatingHandler
     };
 
     private static readonly TimeSpan MaxDelay = TimeSpan.FromSeconds(60);
+
+    /// <summary>A transient status that took this long is returned, so a replay cannot spend the remaining budget repeating the wait (Riverflow's 502 after ~100 s).</summary>
+    internal static readonly TimeSpan SlowFailureThreshold = TimeSpan.FromSeconds(30);
+
     internal static readonly HttpRequestOptionsKey<bool> DisableRetryOption = new("VoiceWink.DisableRetry");
 
     private readonly Func<bool> _networkAvailable;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+    private readonly TimeProvider _clock;
 
     public RetryingHandler() : this(NetworkInterface.GetIsNetworkAvailable)
     {
@@ -81,9 +86,16 @@ internal sealed class RetryingHandler : DelegatingHandler
     /// the caller's token reaches it.
     /// </summary>
     internal RetryingHandler(Func<bool> networkAvailable, Func<TimeSpan, CancellationToken, Task> delay)
+        : this(networkAvailable, delay, TimeProvider.System)
+    {
+    }
+
+    /// <summary>Test seam for the attempt clock behind <see cref="SlowFailureThreshold"/>.</summary>
+    internal RetryingHandler(Func<bool> networkAvailable, Func<TimeSpan, CancellationToken, Task> delay, TimeProvider clock)
     {
         _networkAvailable = networkAvailable;
         _delay = delay;
+        _clock = clock;
     }
 
     internal static void DisableRetries(HttpRequestMessage request)
@@ -103,6 +115,7 @@ internal sealed class RetryingHandler : DelegatingHandler
         {
             using var attemptRequest = await CloneAsync(request, cancellationToken).ConfigureAwait(false);
             HttpResponseMessage response;
+            var attemptStart = _clock.GetTimestamp();
             try
             {
                 response = await base.SendAsync(attemptRequest, cancellationToken).ConfigureAwait(false);
@@ -128,6 +141,14 @@ internal sealed class RetryingHandler : DelegatingHandler
 
             if (attempt == MaxAttempts || !IsTransientStatus(response.StatusCode))
                 return response;
+
+            var elapsed = _clock.GetElapsedTime(attemptStart);
+            if (elapsed >= SlowFailureThreshold)
+            {
+                Logger.Warning("HTTP attempt {Attempt}/{Max} returned {Status} after {ElapsedMs}ms; not retrying a slow server failure",
+                    attempt, MaxAttempts, (int)response.StatusCode, (long)elapsed.TotalMilliseconds);
+                return response;
+            }
 
             var retryDelay = ComputeDelay(attempt, GetRetryAfter(response));
             Logger.Warning("HTTP attempt {Attempt}/{Max} returned {Status}; retrying after {DelayMs}ms",

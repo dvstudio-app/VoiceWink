@@ -18,6 +18,23 @@ internal static class MicrophoneCheckText
     internal const string OpenPrivacySettings = "Open microphone privacy settings";
     internal const string HelpPage = "Where to find these settings";
     internal const string SoundSettingsUri = "ms-settings:sound";
+    internal const string OpenMicrophoneSettings = "Open microphone settings";
+
+    /// <summary>AUD-55: the tested microphone's own Settings page when its id is a capture endpoint id, else Sound settings.</summary>
+    internal static string SoundSettingsUriFor(string? endpointId) =>
+        IsCaptureEndpointId(endpointId) ? "ms-settings:sound-properties?endpointId=" + endpointId : SoundSettingsUri;
+
+    /// <summary>AUD-55: the link text that matches <see cref="SoundSettingsUriFor"/>.</summary>
+    internal static string SoundSettingsLinkFor(string? endpointId) =>
+        IsCaptureEndpointId(endpointId) ? OpenMicrophoneSettings : OpenSoundSettings;
+
+    // Only Windows' capture-endpoint shape reaches a shell launch; anything else falls back to Sound settings.
+    private static bool IsCaptureEndpointId(string? endpointId) =>
+        endpointId != null && CaptureEndpointIdShape.IsMatch(endpointId);
+
+    private static readonly global::System.Text.RegularExpressions.Regex CaptureEndpointIdShape = new(
+        @"\A\{0\.0\.1\.00000000\}\.\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}\z",
+        global::System.Text.RegularExpressions.RegexOptions.CultureInvariant);
     internal const string PrivacySettingsUri = "ms-settings:privacy-microphone";
 
     internal const string SettingsRowTitle = "Microphone check";

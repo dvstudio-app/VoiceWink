@@ -15,9 +15,10 @@ public sealed class RedoChoiceDialog : ContentDialog
         Title = "Run again";
         PrimaryButtonText = "Transcribe again";
         SecondaryButtonText = "Run AI again";
-        CloseButtonText = "Cancel";
+        CloseButtonText = AppDialog.CancelText;
         DefaultButton = ContentDialogButton.Primary;
-        RequestedTheme = AppTheme.ElementTheme;
+        // UI-42: theme and the blue main button; the title and buttons are the whole dialog.
+        AppDialog.ApplyStandard(this);
     }
 
     /// <summary>Maps the dialog's result to a choice; null = cancelled.</summary>

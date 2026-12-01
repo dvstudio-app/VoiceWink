@@ -47,26 +47,16 @@ public sealed class RestartToApplyDialog : ContentDialog
         PrimaryButtonText = "Restart now";
         CloseButtonText = "Later";
         DefaultButton = ContentDialogButton.Primary;
-        RequestedTheme = AppTheme.ElementTheme;
 
-        _status = new TextBlock
-        {
-            Visibility = Visibility.Collapsed,
-            FontSize = 13,
-            Foreground = AppTheme.Brush(AppTheme.WarningText),
-            TextWrapping = TextWrapping.Wrap,
-        };
+        _status = AppDialog.Body("");
+        _status.Foreground = AppTheme.Brush(AppTheme.WarningText);
+        _status.Visibility = Visibility.Collapsed;
 
         var body = new StackPanel { Spacing = 8 };
-        body.Children.Add(new TextBlock
-        {
-            Text = bodyText,
-            FontSize = 13,
-            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-            TextWrapping = TextWrapping.Wrap,
-        });
+        body.Children.Add(AppDialog.Body(bodyText));
         body.Children.Add(_status);
-        Content = body;
+        // UI-42: the shared width, scroller and blue main button.
+        AppDialog.ApplyStandard(this, body);
 
         PrimaryButtonClick += OnRestartNow;
     }

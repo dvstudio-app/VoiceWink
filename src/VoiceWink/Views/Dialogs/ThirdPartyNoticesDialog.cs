@@ -28,9 +28,10 @@ public sealed class ThirdPartyNoticesDialog : ContentDialog
     public ThirdPartyNoticesDialog(string markdown, XamlRoot? root)
     {
         Title = "Third-party licenses";
-        PrimaryButtonText = "Close";
+        PrimaryButtonText = AppDialog.CloseText;
         DefaultButton = ContentDialogButton.Primary;
-        RequestedTheme = AppTheme.ElementTheme;
+        // UI-42: theme and the blue main button; the package tables keep this dialog's own width.
+        AppDialog.ApplyStandard(this);
         XamlRoot = root;
 
         // The package tables need more than the template's 548 epx. Same local-resource technique,

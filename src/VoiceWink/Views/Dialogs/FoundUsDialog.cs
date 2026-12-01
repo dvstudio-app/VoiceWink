@@ -15,8 +15,6 @@ public sealed class FoundUsDialog : ContentDialog
     {
         Title = FeedbackLinks.FoundUsText;
         CloseButtonText = FeedbackLinks.NotNowText;
-        RequestedTheme = AppTheme.ElementTheme;
-
         var choices = new FlowPanel { HorizontalSpacing = 8, VerticalSpacing = 8 };
         foreach (var (label, tag) in FeedbackLinks.FoundUsChoices)
         {
@@ -27,20 +25,11 @@ public sealed class FoundUsDialog : ContentDialog
             }));
         }
 
-        Content = AppTheme.CreateDialogScroller(new StackPanel
+        // UI-42: the shared width, scroller and theme.
+        AppDialog.ApplyStandard(this, new StackPanel
         {
-            Spacing = 12,
-            Children =
-            {
-                choices,
-                new TextBlock
-                {
-                    Text = FeedbackLinks.FoundUsPrivacyLine,
-                    FontSize = 12,
-                    Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                    TextWrapping = TextWrapping.Wrap,
-                },
-            },
+            Spacing = AppDialog.GroupSpacing,
+            Children = { choices, AppDialog.Note(FeedbackLinks.FoundUsPrivacyLine) },
         });
     }
 }

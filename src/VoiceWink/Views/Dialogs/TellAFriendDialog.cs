@@ -20,7 +20,6 @@ public sealed class TellAFriendDialog : ContentDialog
 
         Title = FeedbackLinks.TellAFriendText;
         CloseButtonText = FeedbackLinks.CloseText;
-        RequestedTheme = AppTheme.ElementTheme;
 
         _message = new TextBox
         {
@@ -36,7 +35,7 @@ public sealed class TellAFriendDialog : ContentDialog
         _status = new TextBlock
         {
             Visibility = Visibility.Collapsed,
-            FontSize = 13,
+            FontSize = AppDialog.BodyFontSize,
             TextWrapping = TextWrapping.Wrap,
         };
 
@@ -57,7 +56,8 @@ public sealed class TellAFriendDialog : ContentDialog
         actions.Children.Add(AppTheme.CreateSecondaryButton("X", (_, _) =>
             Open(FeedbackLinks.BuildXShareUrl(_message.Text), FeedbackLinks.ShareBrowserFailure)));
 
-        Content = AppTheme.CreateDialogScroller(new StackPanel { Spacing = 12, Children = { _message, actions, _status } });
+        // UI-42: the shared width, scroller and theme.
+        AppDialog.ApplyStandard(this, new StackPanel { Spacing = AppDialog.GroupSpacing, Children = { _message, actions, _status } });
     }
 
     // The click handlers run inside WinUI's callback, where an exception would end the app.

@@ -643,15 +643,12 @@ public sealed class AudioTranscribePage : Page
                     // TRN-72: the line stays still while the dialog waits for the user.
                     _statusHoldUntilTicks = long.MaxValue;
                     var sizeMB = wavSize / (1024.0 * 1024.0);
-                    var dialog = new ContentDialog
-                    {
-                        Title = "File may be too large",
-                        Content = $"The converted audio is {sizeMB:F0} MB, which exceeds {cloudModel.Provider}'s {limitMB} MB upload limit. The transcription will likely fail.\n\nYou can try a shorter audio file, or switch to a provider with a higher limit (Deepgram or ElevenLabs).",
-                        PrimaryButtonText = "Try Anyway",
-                        CloseButtonText = "Cancel",
-                        XamlRoot = this.XamlRoot,
-                        RequestedTheme = AppTheme.ElementTheme
-                    };
+                    var dialog = AppDialog.Confirm("File may be too large",
+                        $"The converted audio is {sizeMB:F0} MB; {cloudModel.Provider} accepts up to {limitMB} MB, so this will likely fail. " +
+                        "Deepgram and ElevenLabs accept larger files.",
+                        "Try anyway", destructive: false, this.XamlRoot);
+                    // A warning: Enter cancels, as before.
+                    dialog.DefaultButton = ContentDialogButton.Close;
                     ContentDialogResult choice;
                     try
                     {

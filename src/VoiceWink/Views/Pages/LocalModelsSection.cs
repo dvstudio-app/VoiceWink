@@ -424,15 +424,8 @@ internal static class LocalModelsSection
 
         delete.Click += async (_, _) =>
         {
-            var dialog = new ContentDialog
-            {
-                Title = $"Delete {entry.DisplayName}?",
-                PrimaryButtonText = "Delete",
-                CloseButtonText = "Cancel",
-                DefaultButton = ContentDialogButton.Close,
-                XamlRoot = delete.XamlRoot,
-                RequestedTheme = AppTheme.ElementTheme,
-            };
+            var dialog = AppDialog.Confirm($"Delete {entry.DisplayName}?", "You'll need to download it again to use it.",
+                "Delete", destructive: true, delete.XamlRoot);
             if (await DialogLease.MainWindow.ShowAsync(dialog, "Delete built-in model") != ContentDialogResult.Primary)
             {
                 return;

@@ -804,15 +804,8 @@ public sealed class ModelsPage : Page
                 var deleteBtn = AppTheme.CreateCompactButton("Delete", isDanger: true);
                 deleteBtn.Click += async (_, _) =>
                 {
-                    var dialog = new ContentDialog
-                    {
-                        Title = "Delete Model",
-                        Content = $"Are you sure you want to delete \"{model.DisplayName}\"? You will need to re-download it to use it again.",
-                        PrimaryButtonText = "Delete",
-                        CloseButtonText = "Cancel",
-                        XamlRoot = this.XamlRoot,
-                        RequestedTheme = AppTheme.ElementTheme
-                    };
+                    var dialog = AppDialog.Confirm($"Delete {model.DisplayName}?", "You'll need to download it again to use it.",
+                        "Delete", destructive: true, this.XamlRoot);
 
                     if (await DialogLease.MainWindow.ShowAsync(dialog, "Delete model") == ContentDialogResult.Primary)
                     {

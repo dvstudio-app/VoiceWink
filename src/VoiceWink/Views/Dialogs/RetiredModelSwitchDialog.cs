@@ -57,22 +57,11 @@ internal sealed class RetiredModelSwitchDialog
             if (slot is null)
                 return;
 
-            var dialog = new ContentDialog
-            {
-                Title = RetiredModelOfferPolicy.Title(offer),
-                Content = new TextBlock
-                {
-                    Text = RetiredModelOfferPolicy.Body(offer),
-                    FontSize = 13,
-                    Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-                    TextWrapping = TextWrapping.Wrap,
-                },
-                PrimaryButtonText = RetiredModelOfferPolicy.PrimaryButton(offer),
-                CloseButtonText = "Not now",
-                DefaultButton = ContentDialogButton.Primary,
-                RequestedTheme = AppTheme.ElementTheme,
-                XamlRoot = root,
-            };
+            // UI-42: on the standard; the offer's action is the default button, "Not now" beside it.
+            var dialog = AppDialog.Create(RetiredModelOfferPolicy.Title(offer),
+                AppDialog.Body(RetiredModelOfferPolicy.Body(offer)), "Not now", root);
+            dialog.PrimaryButtonText = RetiredModelOfferPolicy.PrimaryButton(offer);
+            dialog.DefaultButton = ContentDialogButton.Primary;
             // Recorded as it opens, as What's new is, however it is dismissed: "Not now" asks again at the next update.
             _settings.SetString(AppDefaults.RetiredModelOfferShown, RetiredModelOfferPolicy.AddMarker(shown, appVersion, offer.Marker));
             Logger.Information("Retired model switch offered at start: {RetiredModelId} to {LocalModelId} ({Kind})",

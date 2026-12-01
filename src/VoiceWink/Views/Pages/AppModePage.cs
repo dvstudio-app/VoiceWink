@@ -9,6 +9,7 @@ using VoiceWink.Services.AIEnhancement;
 using VoiceWink.Services.AppMode;
 using VoiceWink.Services.Transcription;
 using VoiceWink.ViewModels;
+using VoiceWink.Views.Dialogs;
 
 namespace VoiceWink.Views.Pages;
 
@@ -282,14 +283,7 @@ public sealed class AppModePage : Page
     {
         try
         {
-            var dialog = new ContentDialog
-            {
-                Title = isNew ? "New Configuration" : "Edit Configuration",
-                PrimaryButtonText = "Save",
-                CloseButtonText = "Cancel",
-                XamlRoot = this.XamlRoot,
-                RequestedTheme = AppTheme.ElementTheme
-            };
+            var dialog = AppDialog.Form(isNew ? "New configuration" : "Edit configuration", "Save", this.XamlRoot);
 
             var nameBox = new TextBox
             {
@@ -315,17 +309,10 @@ public sealed class AppModePage : Page
             {
                 Text = string.Join(", ", existingPatterns),
                 PlaceholderText = "e.g. chrome, firefox, slack",
-                Margin = new Thickness(0, 0, 0, 12)
+                Margin = new Thickness(0, 0, 0, 4)
             };
 
-            var processHint = new TextBlock
-            {
-                Text = "Comma-separated process names (without .exe). Matched against the focused window.",
-                FontSize = 11,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 12)
-            };
+            var processHint = AppDialog.Hint("Comma-separated process names (without .exe). Matched against the focused window.");
 
             // ── Model override: toggle + two mutually exclusive dropdowns ──
             var useDefaultModel = string.IsNullOrEmpty(config.ModelOverride);
@@ -379,9 +366,9 @@ public sealed class AppModePage : Page
             foreach (var cloud in CloudModels.Models)
                 cloudModelCombo.Items.Add(new ComboBoxItem { Content = cloud.DisplayName, Tag = cloud.Name });
 
-            modelOverridePanel.Children.Add(CreateDialogLabel("Built-in Model"));
+            modelOverridePanel.Children.Add(AppDialog.LabelFor(localModelCombo, "Built-in model"));
             modelOverridePanel.Children.Add(localModelCombo);
-            modelOverridePanel.Children.Add(CreateDialogLabel("Cloud Model"));
+            modelOverridePanel.Children.Add(AppDialog.LabelFor(cloudModelCombo, "Cloud model"));
             modelOverridePanel.Children.Add(cloudModelCombo);
 
             // Pre-select current value in the correct dropdown. Canonicalized
@@ -464,13 +451,9 @@ public sealed class AppModePage : Page
                     modelOverridePanel.Visibility = Visibility.Visible;
                 }
             };
-            var defaultModelLabel = new TextBlock
-            {
-                Text = "Use default transcription model",
-                FontSize = 13,
-                Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                VerticalAlignment = VerticalAlignment.Center
-            };
+            var defaultModelLabel = AppDialog.LabelFor(defaultModelToggle, "Use default transcription model");
+            defaultModelLabel.Margin = new Thickness(0);
+            defaultModelLabel.VerticalAlignment = VerticalAlignment.Center;
             var useDefaultToggle = new Grid { Margin = new Thickness(0, 4, 0, 8) };
             useDefaultToggle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             useDefaultToggle.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -544,39 +527,26 @@ public sealed class AppModePage : Page
                 }
             }
 
-            var enhancementHint = new TextBlock
-            {
-                Text = "When this config activates, the selected enhancement runs automatically (even if enhancement is globally disabled).",
-                FontSize = 11,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 12)
-            };
+            var enhancementHint = AppDialog.Hint("When this config activates, the selected enhancement runs automatically (even if enhancement is globally disabled).");
 
-            dialog.Content = new ScrollViewer
+            AppDialog.SetContent(dialog, new StackPanel
             {
-                Content = new StackPanel
+                Children =
                 {
-                    Width = 400,
-                    Children =
-                    {
-                        CreateDialogLabel("Name"),
-                        nameBox,
-                        CreateDialogLabel("Process Patterns"),
-                        processBox,
-                        processHint,
-                        useDefaultToggle,
-                        modelOverridePanel,
-                        CreateDialogLabel("Language"),
-                        languageCombo,
-                        CreateDialogLabel("Enhancement"),
-                        enhancementCombo,
-                        enhancementHint
-                    }
-                },
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                MaxHeight = 620
-            };
+                    AppDialog.LabelFor(nameBox, "Name"),
+                    nameBox,
+                    AppDialog.LabelFor(processBox, "Process patterns"),
+                    processBox,
+                    processHint,
+                    useDefaultToggle,
+                    modelOverridePanel,
+                    AppDialog.LabelFor(languageCombo, "Language"),
+                    languageCombo,
+                    AppDialog.LabelFor(enhancementCombo, "Enhancement"),
+                    enhancementCombo,
+                    enhancementHint
+                }
+            });
 
             dialog.PrimaryButtonClick += (_, args) =>
             {
@@ -642,133 +612,13 @@ public sealed class AppModePage : Page
     {
         try
         {
-            var dialog = new ContentDialog
-            {
-                Title = "Add from Template",
-                CloseButtonText = "Cancel",
-                XamlRoot = this.XamlRoot,
-                RequestedTheme = AppTheme.ElementTheme
-            };
-
-            var templateList = new StackPanel { Spacing = 8 };
-            AppModeTemplate? selected = null;
-
-            var availableTemplates = _manager.GetAvailableTemplates();
-            if (availableTemplates.Length == 0)
-            {
-                templateList.Children.Add(new TextBlock
-                {
-                    Text = "All templates have already been added.",
-                    FontSize = 13,
-                    Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                    Margin = new Thickness(0, 8, 0, 8)
-                });
-            }
-
-            foreach (var template in availableTemplates)
-            {
-                var iconBlock = new FontIcon
-                {
-                    FontSize = 20,
-                    Foreground = AppTheme.Brush(AppTheme.AccentBlueText),
-                    VerticalAlignment = VerticalAlignment.Top,
-                    Margin = new Thickness(0, 2, 12, 0)
-                };
-                try { iconBlock.Glyph = char.ConvertFromUtf32(Convert.ToInt32(template.Icon, 16)); }
-                catch { iconBlock.Glyph = "\uE7AC"; }
-
-                var titleText = new TextBlock
-                {
-                    Text = template.Name,
-                    FontSize = 14,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    Foreground = AppTheme.Brush(AppTheme.TextPrimary)
-                };
-
-                var descText = new TextBlock
-                {
-                    Text = template.Description,
-                    FontSize = 12,
-                    Foreground = AppTheme.Brush(AppTheme.SubtleText)
-                };
-
-                var pillsPanel = new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 4,
-                    Margin = new Thickness(0, 4, 0, 0)
-                };
-                foreach (var pattern in template.ProcessPatterns)
-                {
-                    pillsPanel.Children.Add(new Border
-                    {
-                        Background = AppTheme.Brush(AppTheme.ActivePillBg),
-                        CornerRadius = new CornerRadius(6),
-                        Padding = new Thickness(6, 2, 6, 2),
-                        Child = new TextBlock
-                        {
-                            Text = pattern,
-                            FontSize = 11,
-                            Foreground = AppTheme.Brush(AppTheme.AccentBlueText)
-                        }
-                    });
-                }
-
-                var textPanel = new StackPanel { Children = { titleText, descText, pillsPanel } };
-
-                if (!string.IsNullOrEmpty(template.DefaultEnhancementTitle))
-                {
-                    textPanel.Children.Add(new TextBlock
-                    {
-                        Text = $"Enhancement: {template.DefaultEnhancementTitle}",
-                        FontSize = 11,
-                        Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                        Margin = new Thickness(0, 2, 0, 0)
-                    });
-                }
-
-                var row = new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Children = { iconBlock, textPanel }
-                };
-
-                var card = new Border
-                {
-                    Background = AppTheme.Brush(AppTheme.CardBg),
-                    BorderBrush = AppTheme.Brush(AppTheme.CardBorderColor),
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(8),
-                    Padding = new Thickness(16, 12, 16, 12),
-                    Child = row
-                };
-
-                var normalBg = AppTheme.Brush(AppTheme.CardBg);
-                var hoverBg = AppTheme.Brush(AppTheme.HoverBg);
-                card.PointerEntered += (_, _) => card.Background = hoverBg;
-                card.PointerExited += (_, _) => card.Background = normalBg;
-
-                var capturedTemplate = template;
-                card.Tapped += (_, _) =>
-                {
-                    // Capture the choice and close. The app-mode add + default-enhancement
-                    // resolve/add + any notice run AFTER this dialog is fully closed (below), so a
-                    // second ContentDialog is never opened while this one is still open.
-                    selected = capturedTemplate;
-                    dialog.Hide();
-                };
-
-                templateList.Children.Add(card);
-            }
-
-            dialog.Content = new ScrollViewer
-            {
-                Content = templateList,
-                MaxHeight = 400,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
-            };
-
-            await DialogLease.MainWindow.ShowAsync(dialog, "App mode templates");
+            // UI-40: each template is a button (Tab, Enter, Narrator); the add runs after the dialog closed,
+            // so a second ContentDialog is never opened while this one is still open.
+            var choices = _manager.GetAvailableTemplates()
+                .Select(t => new TemplateChoice<AppModeTemplate>(t.Icon, t.Name, t.Description, TemplateExtra(t), t))
+                .ToList();
+            var selected = await TemplatePickerDialog.PickAsync(this.XamlRoot, "All templates have already been added.",
+                choices, "\uE7AC", "App mode templates");
 
             if (selected == null) return; // cancelled — nothing chosen
 
@@ -781,14 +631,7 @@ public sealed class AppModePage : Page
             var notice = AppModeAddNotice.Message(result);
             if (notice != null)
             {
-                await DialogLease.MainWindow.ShowAsync(new ContentDialog
-                {
-                    Title = "App mode added",
-                    Content = new TextBlock { Text = notice, TextWrapping = TextWrapping.Wrap },
-                    CloseButtonText = "OK",
-                    XamlRoot = this.XamlRoot,
-                    RequestedTheme = AppTheme.ElementTheme
-                }, "App mode added");
+                await DialogLease.MainWindow.ShowAsync(AppDialog.Message("App mode added", notice, this.XamlRoot), "App mode added");
             }
         }
         catch (Exception ex)
@@ -797,17 +640,33 @@ public sealed class AppModePage : Page
         }
     }
 
+    // A template's process names as pills, and the enhancement it links, under its description.
+    private static StackPanel TemplateExtra(AppModeTemplate template)
+    {
+        var pills = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new Thickness(0, 4, 0, 0) };
+        foreach (var pattern in template.ProcessPatterns)
+        {
+            pills.Children.Add(new Border
+            {
+                Background = AppTheme.Brush(AppTheme.ActivePillBg),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(6, 2, 6, 2),
+                Child = new TextBlock { Text = pattern, FontSize = 11, Foreground = AppTheme.Brush(AppTheme.AccentBlueText) },
+            });
+        }
+        var extra = new StackPanel { Children = { pills } };
+        if (!string.IsNullOrEmpty(template.DefaultEnhancementTitle))
+        {
+            var line = AppDialog.Note($"Enhancement: {template.DefaultEnhancementTitle}");
+            line.Margin = new Thickness(0, 2, 0, 0);
+            extra.Children.Add(line);
+        }
+        return extra;
+    }
+
     // ────────────────────────────────────────────────────────────────
     // Helpers
     // ────────────────────────────────────────────────────────────────
-
-    private static TextBlock CreateDialogLabel(string text) => new()
-    {
-        Text = text,
-        FontSize = 13,
-        Foreground = AppTheme.Brush(AppTheme.SubtleText),
-        Margin = new Thickness(0, 0, 0, 6)
-    };
 
     private static Border CreateProcessPill(string pattern)
     {

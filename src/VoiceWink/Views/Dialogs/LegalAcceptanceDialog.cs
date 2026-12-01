@@ -35,7 +35,9 @@ public sealed class LegalAcceptanceDialog : ContentDialog
         CloseButtonText = "Decline and exit";
         DefaultButton = ContentDialogButton.None;
         IsPrimaryButtonEnabled = false;
-        RequestedTheme = AppTheme.ElementTheme;
+        // UI-43: theme and the blue accent; UI-44 (owner): Accept is blue, but no default button, so Enter never accepts.
+        AppDialog.ApplyStandard(this);
+        AppDialog.ColourPrimaryWithoutDefault(this);
 
         _agreeCheckbox = new CheckBox
         {
@@ -64,7 +66,8 @@ public sealed class LegalAcceptanceDialog : ContentDialog
 
     private UIElement BuildBody(LegalAcceptanceService service, LegalAcceptanceState state)
     {
-        var panel = new StackPanel { Spacing = 8 };
+        // The standard width; the checkbox and error line stay outside the terms scroller, always in view.
+        var panel = new StackPanel { Spacing = 8, Width = AppDialog.ContentWidth };
 
         // Shared scroller (AppTheme.CreateDialogScroller) owns the overlay-scrollbar
         // right-padding fix so it stays consistent across every dialog.
@@ -137,6 +140,7 @@ public sealed class LegalAcceptanceDialog : ContentDialog
         FontSize = 16,
         FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
         Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+        TextWrapping = TextWrapping.Wrap,
         Margin = new Thickness(0, 4, 0, 8),
     };
 
@@ -176,31 +180,21 @@ public sealed class LegalBundleCorruptedDialog : ContentDialog
         Title = "VoiceWink can't load its terms";
         PrimaryButtonText = "Exit and reinstall";
         DefaultButton = ContentDialogButton.Primary;
-        RequestedTheme = AppTheme.ElementTheme;
 
-        Content = new StackPanel
+        var note = AppDialog.Note("Your settings, history, and licence are preserved across reinstalls.");
+        note.Margin = new Thickness(0, 8, 0, 0);
+        // UI-43: the shared width, scroller and blue button; the one button centred.
+        AppDialog.ApplyStandard(this, new StackPanel
         {
             Spacing = 8,
             Children =
             {
-                new TextBlock
-                {
-                    Text = "We can't display VoiceWink's End User Licence Agreement and Privacy Policy from this build. " +
-                           "Please reinstall the latest version of VoiceWink to repair the bundle.",
-                    FontSize = 13,
-                    Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-                    TextWrapping = TextWrapping.Wrap,
-                },
-                new TextBlock
-                {
-                    Text = "Your settings, history, and licence are preserved across reinstalls.",
-                    FontSize = 12,
-                    Foreground = AppTheme.Brush(AppTheme.TextSecondary),
-                    TextWrapping = TextWrapping.Wrap,
-                    Margin = new Thickness(0, 8, 0, 0),
-                },
+                AppDialog.Body("We can't display VoiceWink's End User Licence Agreement and Privacy Policy from this build. " +
+                               "Please reinstall the latest version of VoiceWink to repair the bundle."),
+                note,
             },
-        };
+        });
+        AppTheme.CentreCommandButton(this);
 
         PrimaryButtonClick += OnExitAndReinstall;
     }

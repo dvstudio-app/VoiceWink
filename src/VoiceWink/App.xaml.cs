@@ -3758,12 +3758,6 @@ public partial class App : Application, Services.IAppLifetime
         // fetch and must not gate the dialog's appearance.
 
         // Editable input text
-        var inputLabel = new TextBlock
-        {
-            Text = "Input text:",
-            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-            FontSize = 13
-        };
         // AcceptsReturn BEFORE Text: a TextBox still single-line when Text is set keeps only the
         // first line, and the redo then ran on the first paragraph alone (2026-09-28).
         var inputBox = new TextBox
@@ -3779,8 +3773,10 @@ public partial class App : Application, Services.IAppLifetime
         {
             Content = inputBox,
             MaxHeight = 120,
-            HorizontalAlignment = HorizontalAlignment.Stretch
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = AppDialog.FieldGap
         };
+        var inputLabel = AppDialog.LabelFor(inputBox, "Input text");
 
         // Image Aspect / Size / Quality dropdowns (image generation only).
         // Filtered + visibility-toggled based on the resolved provider+model.
@@ -3838,25 +3834,17 @@ public partial class App : Application, Services.IAppLifetime
             ComboSelectionBoxGuard.Attach(versionsCombo, "versions");
         }
 
-        // Dialog layout
-        var panel = new StackPanel { Spacing = 12 };
+        // Dialog layout (UI-41): the standard form — grey label above each field, the group gap below
+        // each field as its own margin, so a collapsed row takes no space.
+        var panel = new StackPanel();
         panel.Children.Add(inputLabel);
         panel.Children.Add(scrollViewer);
-        panel.Children.Add(new TextBlock
-        {
-            Text = "Provider:",
-            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-            FontSize = 13,
-            Margin = new Thickness(0, 4, 0, 0)
-        });
+        providerCombo.Margin = AppDialog.FieldGap;
+        // On the text redo the model is the last field, with nothing below it.
+        if (isImageGeneration) modelCombo.Margin = AppDialog.FieldGap;
+        panel.Children.Add(AppDialog.LabelFor(providerCombo, "Provider"));
         panel.Children.Add(providerCombo);
-        panel.Children.Add(new TextBlock
-        {
-            Text = isImageGeneration ? "Image model:" : "Model:",
-            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-            FontSize = 13,
-            Margin = new Thickness(0, 4, 0, 0)
-        });
+        panel.Children.Add(AppDialog.LabelFor(modelCombo, isImageGeneration ? "Image model" : "Model"));
         panel.Children.Add(modelCombo);
         // Aspect / Size / Quality labels — kept as references so we can toggle visibility
         // dynamically when the user changes provider or model in the dropdowns above.
@@ -3866,9 +3854,13 @@ public partial class App : Application, Services.IAppLifetime
         TextBlock? thinkingLabel = null;
         if (isImageGeneration && aspectCombo != null && sizeCombo != null && qualityCombo != null && thinkingCombo != null)
         {
-            aspectLabel = new TextBlock { Text = "Aspect ratio:", Foreground = AppTheme.Brush(AppTheme.TextPrimary), FontSize = 13, Margin = new Thickness(0, 4, 0, 0) };
-            sizeLabel = new TextBlock { Text = "Size:", Foreground = AppTheme.Brush(AppTheme.TextPrimary), FontSize = 13, Margin = new Thickness(0, 4, 0, 0) };
-            qualityLabel = new TextBlock { Text = "Quality:", Foreground = AppTheme.Brush(AppTheme.TextPrimary), FontSize = 13, Margin = new Thickness(0, 4, 0, 0) };
+            aspectCombo.Margin = AppDialog.FieldGap;
+            sizeCombo.Margin = AppDialog.FieldGap;
+            qualityCombo.Margin = AppDialog.FieldGap;
+            thinkingCombo.Margin = AppDialog.FieldGap;
+            aspectLabel = AppDialog.LabelFor(aspectCombo, "Aspect ratio");
+            sizeLabel = AppDialog.LabelFor(sizeCombo, "Size");
+            qualityLabel = AppDialog.LabelFor(qualityCombo, "Quality");
             panel.Children.Add(aspectLabel);
             panel.Children.Add(aspectCombo);
             panel.Children.Add(sizeLabel);
@@ -3876,7 +3868,8 @@ public partial class App : Application, Services.IAppLifetime
             panel.Children.Add(qualityLabel);
             panel.Children.Add(qualityCombo);
             // Hidden until the gating finds a model with documented thinking levels.
-            thinkingLabel = new TextBlock { Text = "Thinking:", Foreground = AppTheme.Brush(AppTheme.TextPrimary), FontSize = 13, Margin = new Thickness(0, 4, 0, 0), Visibility = Visibility.Collapsed };
+            thinkingLabel = AppDialog.LabelFor(thinkingCombo, "Thinking");
+            thinkingLabel.Visibility = Visibility.Collapsed;
             panel.Children.Add(thinkingLabel);
             panel.Children.Add(thinkingCombo);
         }
@@ -3897,34 +3890,23 @@ public partial class App : Application, Services.IAppLifetime
             versionsCombo.SelectedIndex = seededCount - 1;
             versionsCombo.IsEnabled = historyOnAtBuild;
 
-            panel.Children.Add(new TextBlock
-            {
-                Text = "Versions:",
-                Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-                FontSize = 13,
-                Margin = new Thickness(0, 4, 0, 0)
-            });
+            panel.Children.Add(AppDialog.LabelFor(versionsCombo, "Versions"));
             panel.Children.Add(versionsCombo);
             if (!historyOnAtBuild)
             {
-                panel.Children.Add(new TextBlock
-                {
-                    Text = "Multiple versions need History (Settings)",
-                    Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                    FontSize = 12,
-                    TextWrapping = TextWrapping.Wrap
-                });
+                // The hint sits directly under the combo, then the group gap.
+                versionsCombo.Margin = new Thickness(0, 0, 0, AppDialog.LabelGap);
+                panel.Children.Add(AppDialog.Hint("Multiple versions need History (Settings)"));
+            }
+            else
+            {
+                versionsCombo.Margin = AppDialog.FieldGap;
             }
 
             // IMG-4: shown by the confirm gate when count × references exceed the batch
             // budget — the dialog stays open with the actionable, count-specific limit.
-            batchBudgetNote = new TextBlock
-            {
-                Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                FontSize = 12,
-                TextWrapping = TextWrapping.Wrap,
-                Visibility = Visibility.Collapsed
-            };
+            batchBudgetNote = AppDialog.Hint("");
+            batchBudgetNote.Visibility = Visibility.Collapsed;
             panel.Children.Add(batchBudgetNote);
         }
 
@@ -4391,13 +4373,10 @@ public partial class App : Application, Services.IAppLifetime
                 }
             };
 
-            panel.Children.Add(new TextBlock
-            {
-                Text = "Reference images (optional):",
-                Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-                FontSize = 13,
-                Margin = new Thickness(0, 4, 0, 0)
-            });
+            referenceStrip.Margin = new Thickness(0, 0, 0, 8);
+            // The form's last rows carry no bottom margin, so the pinned advisory keeps its 12/12 band.
+            referenceNote.Margin = new Thickness(0, AppDialog.LabelGap, 0, 0);
+            panel.Children.Add(AppDialog.Label("Reference images (optional)"));
             panel.Children.Add(referenceStrip);
             panel.Children.Add(referenceButtonsRow);
             panel.Children.Add(referenceNote);
@@ -4572,38 +4551,12 @@ public partial class App : Application, Services.IAppLifetime
         providerCombo.SelectionChanged += (_, _) => RefreshImageOptionGating();
         modelCombo.SelectionChanged += (_, _) => RefreshImageOptionGating();
 
-        // Height-flexible scroller: the form's natural height varies (reference thumbnail,
-        // per-model option gating) and a bare StackPanel CLIPPED the button row when it exceeded
-        // the ContentDialog's max height (2026-07-11).
-        FrameworkElement dialogContent = AppTheme.CreateDialogScroller(panel);
-        if (referenceAdvisory != null)
-        {
-            // IMG-6 (owner UAT 2026-08-02): pin the reference advisory BELOW the scroller so it is
-            // visible at every scroll position. The dialog can be taller than the window allows —
-            // ContentDialogMaxHeight below already takes the whole window bar 48px, and a
-            // ContentDialog cannot exceed its host window at all — so on a short window this form
-            // scrolls, and an advisory inside the scroller scrolls out of sight. That made the one
-            // message whose whole job is to be noticed the easiest one to miss.
-            var contentGrid = new Grid();
-            contentGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            contentGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            Grid.SetRow(dialogContent, 0);
-            Grid.SetRow(referenceAdvisory, 1);
-            contentGrid.Children.Add(dialogContent);
-            contentGrid.Children.Add(referenceAdvisory);
-            dialogContent = contentGrid;
-        }
-
-        var dialog = new ContentDialog
-        {
-            Title = title,
-            Content = dialogContent,
-            PrimaryButtonText = primaryButtonText,
-            CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = root.XamlRoot,
-            RequestedTheme = AppTheme.ElementTheme
-        };
+        // UI-41: the standard form (width, scroller, blue main button). The scroller is height-flexible
+        // because the form's height varies with the reference strip and the per-model rows. IMG-6
+        // (owner UAT 2026-08-02): the reference advisory is pinned BELOW the scroller, visible at every
+        // scroll position, because a short window makes this form scroll.
+        var dialog = AppDialog.Form(title, primaryButtonText, root.XamlRoot);
+        AppDialog.SetContent(dialog, panel, referenceAdvisory);
         // ContentDialog's template caps content at the ContentDialogMaxHeight resource
         // (756 epx default) — shorter than this form's natural height, so the reference
         // row's Browse button needed scrolling on a large monitor (owner, 2026-07-15).

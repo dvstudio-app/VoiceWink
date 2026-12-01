@@ -10,7 +10,8 @@ internal sealed record MicrophoneCheckOutcome(
     MicrophoneCheckResult Result,
     SystemAudioIdentity Identity,
     string? DeviceName,
-    bool AccessDenied);
+    bool AccessDenied,
+    string? EndpointId);
 
 /// <summary>
 /// Records one microphone test into memory and scores it (AUD-50); it shares nothing with the dictation recorder.
@@ -283,7 +284,8 @@ public sealed class MicrophoneCheckRecorder
                         : MicrophoneCheckVerdict.Evaluate(
                             MicrophoneCheckVerdict.DecodePcm16(attempt.Pcm.GetBuffer().AsSpan(0, (int)attempt.Pcm.Length)),
                             CaptureFormatConverter.TargetSampleRate);
-                outcome = new MicrophoneCheckOutcome(result, identity, _nameOf(attempt.EndpointId), IsAccessDenied(failure));
+                outcome = new MicrophoneCheckOutcome(result, identity, _nameOf(attempt.EndpointId), IsAccessDenied(failure),
+                    attempt.EndpointId);
                 Logger.Information(
                     "Microphone check: verdict={Verdict} zeroCut={ZeroCut} zeroEdge={ZeroEdge} activeRms={ActiveRms:F1}dBFS speechSeconds={SpeechSeconds:F1} seconds={Seconds:F1} dev={DeviceTag} hint={Hint} maker={SystemMaker} model={SystemModel} error={Error}",
                     result.Kind, result.CutRuns, result.EdgeRuns, result.ActiveRmsDbfs, result.SpeechSeconds, result.Seconds,
@@ -295,7 +297,7 @@ public sealed class MicrophoneCheckRecorder
                 Logger.Warning("Microphone check: scoring failed ({Error})", ex.GetType().Name);
                 outcome = new MicrophoneCheckOutcome(
                     MicrophoneCheckVerdict.Evaluate([], CaptureFormatConverter.TargetSampleRate),
-                    SystemAudioIdentity.None, null, false);
+                    SystemAudioIdentity.None, null, false, null);
             }
             attempt.Pcm.SetLength(0);
             attempt.Pcm.Capacity = 0;

@@ -69,7 +69,6 @@ public sealed class ReportProblemDialog : ContentDialog
         PrimaryButtonText = "Open email";
         CloseButtonText = "Cancel";
         DefaultButton = ContentDialogButton.Primary;
-        RequestedTheme = AppTheme.ElementTheme;
 
         _subject = new TextBox { PlaceholderText = "Subject" };
         _description = new TextBox
@@ -79,6 +78,9 @@ public sealed class ReportProblemDialog : ContentDialog
             TextWrapping = TextWrapping.Wrap,
             Height = 120,
         };
+        // UI-43: a placeholder is gone once text is typed, so Narrator needs a name of its own.
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_subject, "Subject");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_description, "Description");
 
         // Copy names exactly the credential classes RedactString covers — no blanket
         // "secrets" claim; logs deliberately keep provider response content for
@@ -180,9 +182,8 @@ public sealed class ReportProblemDialog : ContentDialog
             },
         };
 
-        // Height-flexible dialog scroller (repo invariant): fills the offered height and
-        // scrolls only on overflow — a bare StackPanel clips the button row instead.
-        Content = AppTheme.CreateDialogScroller(form);
+        // UI-43: the shared width, the height-flexible scroller (a bare StackPanel clips the button row) and the blue button.
+        AppDialog.ApplyStandard(this, form);
 
         PrimaryButtonClick += OnSubmit;
         Closed += (_, _) => _closed = true;

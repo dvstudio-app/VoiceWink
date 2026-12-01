@@ -18,14 +18,20 @@ public static class MicrophoneCheckDialog
     {
         try
         {
-            var panel = new Controls.MicrophoneCheckPanel(factory());
-            var dialog = new ContentDialog
+            var panel = new Controls.MicrophoneCheckPanel(factory(), inDialog: true);
+            var dialog = AppDialog.Create(MicrophoneCheckText.Title, panel, "Close", xamlRoot);
+            // UI-37: Start, Stop and Test again run from the dialog's own main button, which never closes it.
+            void SyncAction()
             {
-                Title = MicrophoneCheckText.Title,
-                Content = AppTheme.CreateDialogScroller(panel),
-                CloseButtonText = "Close",
-                XamlRoot = xamlRoot,
-                RequestedTheme = AppTheme.ElementTheme,
+                dialog.PrimaryButtonText = panel.ActionText;
+                dialog.DefaultButton = panel.ActionIsMain ? ContentDialogButton.Primary : ContentDialogButton.Close;
+            }
+            SyncAction();
+            panel.ActionChanged += SyncAction;
+            dialog.PrimaryButtonClick += (_, args) =>
+            {
+                args.Cancel = true;
+                panel.InvokeAction();
             };
             // Closing drops a running test before the dialog goes; disposal runs off this thread.
             dialog.Closing += (_, _) => panel.Close();

@@ -323,15 +323,7 @@ public sealed class HistoryPage : Page
                     await Task.Run(() => global::System.IO.File.WriteAllText(
                         savePath, csvContent, new global::System.Text.UTF8Encoding(true)));
 
-                    var successDialog = new ContentDialog
-                    {
-                        Title = "Export Successful",
-                        Content = $"History exported to:\n{savePath}",
-                        CloseButtonText = "OK",
-                        XamlRoot = this.XamlRoot,
-                        RequestedTheme = AppTheme.ElementTheme
-                    };
-                    await DialogLease.MainWindow.ShowAsync(successDialog, "Export Successful");
+                    await AppTheme.ShowMessageAsync(this.XamlRoot, "History exported", $"Saved to {savePath}");
                 }
                 finally
                 {
@@ -341,33 +333,16 @@ public sealed class HistoryPage : Page
             catch (UnauthorizedAccessException ex)
             {
                 Logger.Error(ex, "CSV export blocked (likely Controlled Folder Access)");
-                var errorDialog = new ContentDialog
-                {
-                    Title = "Export Blocked",
-                    Content = "Windows Defender Controlled Folder Access is blocking this save.\n\n"
-                        + "To fix: Open Windows Security \u2192 Virus & threat protection \u2192 "
-                        + "Ransomware protection \u2192 Allow an app through Controlled folder access "
-                        + "\u2192 add:\n\n"
-                        + @"C:\Program Files\dotnet\dotnet.exe" + "\n\n"
-                        + "Or save to your Downloads folder instead (not protected by CFA).",
-                    CloseButtonText = "OK",
-                    XamlRoot = this.XamlRoot,
-                    RequestedTheme = AppTheme.ElementTheme
-                };
-                await DialogLease.MainWindow.ShowAsync(errorDialog, "Export Blocked");
+                // UI-37: the old text named the developer host (dotnet.exe), which installed users do not have.
+                await AppTheme.ShowMessageAsync(this.XamlRoot, "Export blocked",
+                    "Windows' Controlled folder access blocked saving to this folder. Save to another folder, such as " +
+                    "Downloads, or allow VoiceWink in Windows Security → Ransomware protection.");
             }
             catch (Exception ex)
             {
                 Logger.Error(ex, "CSV export failed");
-                var errorDialog = new ContentDialog
-                {
-                    Title = "Export Failed",
-                    Content = $"Could not export history:\n{ex.Message}",
-                    CloseButtonText = "OK",
-                    XamlRoot = this.XamlRoot,
-                    RequestedTheme = AppTheme.ElementTheme
-                };
-                await DialogLease.MainWindow.ShowAsync(errorDialog, "Export Failed");
+                // The cause is in the log; a raw system message can name local paths and means little to a user.
+                await AppTheme.ShowMessageAsync(this.XamlRoot, "Export failed", "History couldn't be saved to that file.");
             }
         });
 
@@ -382,15 +357,8 @@ public sealed class HistoryPage : Page
                     _ => "transcription history"
                 };
 
-                var dialog = new ContentDialog
-                {
-                    Title = _filterMode == FilterMode.All ? "Delete All History" : $"Delete All {(_filterMode == FilterMode.Images ? "Images" : "Text")}",
-                    Content = $"Are you sure you want to delete all {filterLabel}? This action cannot be undone.",
-                    PrimaryButtonText = "Delete All",
-                    CloseButtonText = "Cancel",
-                    XamlRoot = this.XamlRoot,
-                    RequestedTheme = AppTheme.ElementTheme
-                };
+                var dialog = AppDialog.Confirm($"Delete all {filterLabel}?", "This can't be undone.",
+                    "Delete all", destructive: true, this.XamlRoot);
 
                 // UI-5d: the slot is held through the delete, so a redo picker waiting behind this confirm is cancelled before it can open.
                 using var slot = DialogLease.MainWindow.TryAcquire("Delete All History");
@@ -695,15 +663,8 @@ public sealed class HistoryPage : Page
         {
             try
             {
-                await DialogLease.MainWindow.ShowAsync(new ContentDialog
-                {
-                    Title = "Couldn't copy image",
-                    Content = "This image couldn't be placed on the clipboard. "
-                        + "You can still open it from the Images folder.",
-                    CloseButtonText = "OK",
-                    XamlRoot = this.XamlRoot,
-                    RequestedTheme = AppTheme.ElementTheme,
-                }, "Couldn't copy image");
+                await AppTheme.ShowMessageAsync(this.XamlRoot, "Couldn't copy image",
+                    "This image couldn't be placed on the clipboard. You can still open it from the Images folder.");
             }
             catch (Exception ex)
             {
@@ -983,16 +944,11 @@ public sealed class HistoryPage : Page
         {
             try
             {
-                var dialog = new ContentDialog
-                {
-                    Title = "Load all history?",
-                    Content = $"This will display all {remaining:N0} remaining entries at once. "
-                        + "On a large history that may make the window briefly unresponsive.",
-                    PrimaryButtonText = "Load all",
-                    CloseButtonText = "Cancel",
-                    XamlRoot = this.XamlRoot,
-                    RequestedTheme = AppTheme.ElementTheme
-                };
+                var dialog = AppDialog.Confirm("Load all history?",
+                    $"Showing all {remaining:N0} remaining entries at once may make the window briefly unresponsive.",
+                    "Load all", destructive: false, this.XamlRoot);
+                // A warning: Enter cancels, as before.
+                dialog.DefaultButton = ContentDialogButton.Close;
                 if (await DialogLease.MainWindow.ShowAsync(dialog, "Load all history") != ContentDialogResult.Primary)
                     return;
             }

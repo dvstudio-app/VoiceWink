@@ -1,0 +1,211 @@
+using Microsoft.UI;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+
+namespace VoiceWink.Helpers;
+
+/// <summary>UI-37: the shared dialog standard — one content width, the app's blue main button, content in the shared scroller.</summary>
+internal static class AppDialog
+{
+    /// <summary>The content width a standard dialog keeps in every state, so it does not resize.</summary>
+    internal const double ContentWidth = 440;
+
+    /// <summary>The gap between groups inside a dialog.</summary>
+    internal const double GroupSpacing = 12;
+
+    internal const double BodyFontSize = 13;
+    internal const double NoteFontSize = 12;
+
+    /// <summary>The one word for closing a dialog that only informs.</summary>
+    internal const string CloseText = "Close";
+
+    /// <summary>The one word for closing a dialog without doing its action.</summary>
+    internal const string CancelText = "Cancel";
+
+    /// <summary>The gap between a form field's label and its field.</summary>
+    internal const double LabelGap = 6;
+
+    /// <summary>The margin under a form field: the group gap, kept by the field so a collapsed row takes no space.</summary>
+    internal static Thickness FieldGap => new(0, 0, 0, GroupSpacing);
+
+    /// <summary>A dialog built to the standard; the caller adds its main button and shows it through DialogLease.</summary>
+    internal static ContentDialog Create(string title, FrameworkElement? content, string closeText, XamlRoot xamlRoot)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = content == null ? null : Wrap(content),
+            CloseButtonText = closeText,
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = xamlRoot,
+            RequestedTheme = AppTheme.ElementTheme,
+        };
+        UseAccent(dialog, AppTheme.AccentBlue, AppTheme.AccentBlueHover, AppTheme.TextPrimary);
+        return dialog;
+    }
+
+    /// <summary>A dialog that only informs: a sentence and one centred Close button.</summary>
+    internal static ContentDialog Message(string title, string text, XamlRoot xamlRoot)
+    {
+        var dialog = Create(title, Body(text), "", xamlRoot);
+        dialog.PrimaryButtonText = CloseText;
+        dialog.DefaultButton = ContentDialogButton.Primary;
+        AppTheme.CentreCommandButton(dialog);
+        return dialog;
+    }
+
+    /// <summary>
+    /// A confirmation: the action on the main button, Cancel beside it. A destructive one (delete, reset)
+    /// has a red action button, and Enter does nothing until a button has focus; Cancel takes focus.
+    /// </summary>
+    internal static ContentDialog Confirm(string title, string text, string action, bool destructive, XamlRoot xamlRoot)
+    {
+        var dialog = Create(title, Body(text), CancelText, xamlRoot);
+        dialog.PrimaryButtonText = action;
+        if (!destructive)
+        {
+            dialog.DefaultButton = ContentDialogButton.Primary;
+            return dialog;
+        }
+        // No default button, so the accent resources reach only the action button the style below names.
+        dialog.DefaultButton = ContentDialogButton.None;
+        ColourPrimaryWithoutDefault(dialog);
+        UseAccent(dialog, FromSwatch(ThemeSwatches.DangerFill), FromSwatch(ThemeSwatches.DangerFillHover), Colors.White);
+        dialog.Opened += (d, _) => FocusClose(d);
+        return dialog;
+    }
+
+    /// <summary>Paints the main button in the dialog's accent without making it the default, so Enter never presses it (UI-44).</summary>
+    internal static void ColourPrimaryWithoutDefault(ContentDialog dialog)
+    {
+        dialog.DefaultButton = ContentDialogButton.None;
+        if (Application.Current.Resources.TryGetValue("AccentButtonStyle", out var style) && style is Style accent)
+            dialog.PrimaryButtonStyle = accent;
+    }
+
+    /// <summary>Puts keyboard focus on the dialog's Close or Cancel button, so Enter closes it.</summary>
+    internal static void FocusClose(ContentDialog dialog) =>
+        (AppTheme.FindDescendantByName(dialog, "CloseButton") as Control)?.Focus(FocusState.Programmatic);
+
+    /// <summary>Puts a dialog class (a ContentDialog subclass) on the standard: theme, blue main button, content in the shared scroller.</summary>
+    internal static void ApplyStandard(ContentDialog dialog, FrameworkElement content)
+    {
+        dialog.Content = Wrap(content);
+        ApplyStandard(dialog);
+    }
+
+    /// <summary>Puts a document dialog class on the standard at a fixed scroller height (UI-42).</summary>
+    internal static void ApplyStandard(ContentDialog dialog, FrameworkElement content, double height)
+    {
+        content.Width = ContentWidth;
+        dialog.Content = AppTheme.CreateDialogScroller(content, height);
+        ApplyStandard(dialog);
+    }
+
+    /// <summary>Theme and the blue main button only, for a dialog that has no content or sizes its own (UI-42).</summary>
+    internal static void ApplyStandard(ContentDialog dialog)
+    {
+        dialog.RequestedTheme = AppTheme.ElementTheme;
+        UseAccent(dialog, AppTheme.AccentBlue, AppTheme.AccentBlueHover, AppTheme.TextPrimary);
+    }
+
+    /// <summary>A form: Save (or another action) as the default button, Cancel beside it (UI-39).</summary>
+    internal static ContentDialog Form(string title, string action, XamlRoot xamlRoot)
+    {
+        var dialog = Create(title, null, CancelText, xamlRoot);
+        dialog.PrimaryButtonText = action;
+        dialog.DefaultButton = ContentDialogButton.Primary;
+        return dialog;
+    }
+
+    /// <summary>Sets a standard dialog's content at the standard width, in the shared scroller.</summary>
+    internal static void SetContent(ContentDialog dialog, FrameworkElement content) => dialog.Content = Wrap(content);
+
+    /// <summary>Sets the content in the shared scroller with one line pinned below it, visible at every scroll position (UI-41).</summary>
+    internal static void SetContent(ContentDialog dialog, FrameworkElement content, FrameworkElement? pinnedBelow)
+    {
+        if (pinnedBelow == null)
+        {
+            SetContent(dialog, content);
+            return;
+        }
+        var scroller = Wrap(content);
+        pinnedBelow.MaxWidth = ContentWidth;
+        pinnedBelow.HorizontalAlignment = HorizontalAlignment.Left;
+        var grid = new Grid();
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(scroller, 0);
+        Grid.SetRow(pinnedBelow, 1);
+        grid.Children.Add(scroller);
+        grid.Children.Add(pinnedBelow);
+        dialog.Content = grid;
+    }
+
+    /// <summary>Replaces a standard dialog's content with one sentence, as a dialog that reports its own result does.</summary>
+    internal static void SetBody(ContentDialog dialog, string text) => SetContent(dialog, Body(text));
+
+    /// <summary>A form field's label: 13 px grey, above its field. Narrator reads it as the field's name (UI-39).</summary>
+    internal static TextBlock LabelFor(FrameworkElement field, string text)
+    {
+        var label = Label(text);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(field, label);
+        return label;
+    }
+
+    /// <summary>A label with no single field to name, such as a group's heading.</summary>
+    internal static TextBlock Label(string text) => new()
+    {
+        Text = text,
+        FontSize = BodyFontSize,
+        TextWrapping = TextWrapping.Wrap,
+        Foreground = AppTheme.Brush(AppTheme.SubtleText),
+        Margin = new Thickness(0, 0, 0, LabelGap),
+    };
+
+    /// <summary>A hint under a field: the note style, with the group gap below it.</summary>
+    internal static TextBlock Hint(string text)
+    {
+        var hint = Note(text);
+        hint.Margin = new Thickness(0, 0, 0, GroupSpacing);
+        return hint;
+    }
+
+    /// <summary>Body text: 13 px, primary colour.</summary>
+    internal static TextBlock Body(string text) => Text(text, BodyFontSize, AppTheme.TextPrimary);
+
+    /// <summary>A note under the content: 12 px, the contrast-checked grey.</summary>
+    internal static TextBlock Note(string text) => Text(text, NoteFontSize, AppTheme.SubtleText);
+
+    private static ScrollViewer Wrap(FrameworkElement content)
+    {
+        content.Width = ContentWidth;
+        return AppTheme.CreateDialogScroller(content);
+    }
+
+    private static TextBlock Text(string text, double size, Windows.UI.Color colour) => new()
+    {
+        Text = text,
+        FontSize = size,
+        TextWrapping = TextWrapping.Wrap,
+        Foreground = AppTheme.Brush(colour),
+    };
+
+    private static Windows.UI.Color FromSwatch(Rgb s) => ColorHelper.FromArgb(255, s.R, s.G, s.B);
+
+    // The default button otherwise takes the Windows accent colour, which the user can set to anything.
+    private static void UseAccent(ContentDialog dialog, Windows.UI.Color fill, Windows.UI.Color hover, Windows.UI.Color label)
+    {
+        var fillBrush = AppTheme.Brush(fill);
+        var hoverBrush = AppTheme.Brush(hover);
+        var labelBrush = AppTheme.Brush(label);
+        dialog.Resources["AccentButtonBackground"] = fillBrush;
+        dialog.Resources["AccentButtonBackgroundPointerOver"] = hoverBrush;
+        dialog.Resources["AccentButtonBackgroundPressed"] = hoverBrush;
+        dialog.Resources["AccentButtonForeground"] = labelBrush;
+        dialog.Resources["AccentButtonForegroundPointerOver"] = labelBrush;
+        dialog.Resources["AccentButtonForegroundPressed"] = labelBrush;
+        foreach (var key in new[] { "AccentButtonBorderBrush", "AccentButtonBorderBrushPointerOver", "AccentButtonBorderBrushPressed" })
+            dialog.Resources[key] = AppTheme.Brush(Colors.Transparent);
+    }
+}

@@ -183,7 +183,7 @@ public sealed class DictionaryPage : Page
         catch (Exception ex)
         {
             UserFileFailureLog.Error(Logger, ex, "Dictionary export"); // REL-56: the user-chosen path stays out of Sentry
-            await ShowInfoAsync("Export failed", "Sorry, the Dictionary couldn't be exported.\n\n" + ex.Message);
+            await ShowInfoAsync("Export failed", "The Dictionary couldn't be exported.");
         }
     }
 
@@ -207,12 +207,12 @@ public sealed class DictionaryPage : Page
         catch (BackupFileRefusedException ex)
         {
             Logger.Warning("Dictionary import refused: {Reason}", ex.Message); // REL-56: the file was refused, the app did not fail
-            await ShowInfoAsync("Import failed", "Sorry, the Dictionary couldn't be imported.\n\n" + ex.Message);
+            await ShowInfoAsync("Import failed", "The Dictionary couldn't be imported.\n\n" + ex.Message);
         }
         catch (Exception ex)
         {
             UserFileFailureLog.Error(Logger, ex, "Dictionary import"); // REL-56: the user-chosen path stays out of Sentry
-            await ShowInfoAsync("Import failed", "Sorry, the Dictionary couldn't be imported.\n\n" + ex.Message);
+            await ShowInfoAsync("Import failed", "The Dictionary couldn't be imported.");
         }
     }
 
