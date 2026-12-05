@@ -25,6 +25,8 @@ public static class MicrophoneCheckDialog
             {
                 dialog.PrimaryButtonText = panel.ActionText;
                 dialog.DefaultButton = panel.ActionIsMain ? ContentDialogButton.Primary : ContentDialogButton.Close;
+                // AUD-57: WinUI paints the default button only while focus is on it or outside the button row, and a click on Stop leaves focus on the main button.
+                if (!panel.ActionIsMain) AppDialog.FocusClose(dialog);
             }
             SyncAction();
             panel.ActionChanged += SyncAction;

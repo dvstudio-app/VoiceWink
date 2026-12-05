@@ -180,6 +180,11 @@ public sealed class DictionaryPage : Page
             await _viewModel.ExportAsync(path);
             await ShowInfoAsync("Dictionary exported", $"Your Dictionary was exported to:\n{path}");
         }
+        catch (BackupFileRefusedException ex)
+        {
+            Logger.Warning("Dictionary export refused: {Reason}", ex.Message); // REL-57: refused, the app did not fail
+            await ShowInfoAsync("Export failed", "The Dictionary couldn't be exported.\n\n" + ex.Message);
+        }
         catch (Exception ex)
         {
             UserFileFailureLog.Error(Logger, ex, "Dictionary export"); // REL-56: the user-chosen path stays out of Sentry

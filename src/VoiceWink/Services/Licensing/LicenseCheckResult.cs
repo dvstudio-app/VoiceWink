@@ -4,7 +4,7 @@ namespace VoiceWink.Services.Licensing;
 /// Whether a licence check actually reached the server — the fact a UI needs before it may say
 /// anything about WHY nothing changed (LIC-15).
 ///
-/// <para>Three values, not five, and the boundary is deliberate: the UI needs to tell "we never
+/// <para>Three network outcomes, not five (plus the LIC-40 sunset value), and the boundary is deliberate: the UI needs to tell "we never
 /// asked" from "we asked and could not get through" from "we asked and got an answer". What the
 /// answer WAS is already carried by <see cref="LicenseCheckResult.Status"/>, so splitting
 /// <see cref="Completed"/> into validated / refused / discarded would add states the caller cannot
@@ -35,6 +35,9 @@ internal enum LicenseCheckOutcome
     /// answered instead.
     /// </summary>
     Unreachable,
+
+    /// <summary>LIC-40: past the Lemon Squeezy sunset no request is sent and local state answers, whatever the status.</summary>
+    ServerRetired,
 }
 
 /// <summary>

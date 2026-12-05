@@ -991,13 +991,12 @@ internal sealed class GpuWarmup
                     outcome = GpuSelfTestOutcome.Inconclusive;
                     return;
                 }
-                var floorVerdict = await floorTask.ConfigureAwait(false);
+                var (floorVerdict, processorGone) = await floorTask.ConfigureAwait(false);
                 if (floorVerdict == GpuSpeedFloorVerdict.NotMeasured)
                 {
-                    // The processor vanished mid-sample (a reload is under way): nothing to record and
-                    // nothing to mark — a Pass judged before an UNMEASURED floor is never persisted
-                    // (the design's "Pass only after the floor"; self-review A3).
-                    decodedNothing = true;
+                    // Nothing to record and nothing to mark: a Pass judged before an UNMEASURED floor is
+                    // never persisted (the design's "Pass only after the floor"; self-review A3).
+                    decodedNothing = processorGone; // TRN-106: a thrown sample completes the slot Unknown, not "model changed"
                     return;
                 }
                 if (floorVerdict == GpuSpeedFloorVerdict.Slower)
@@ -1092,7 +1091,7 @@ internal sealed class GpuWarmup
     /// (<see cref="GpuSpeedFloor.WhisperWindowSamples"/>) — the work the encoder actually does for
     /// ANY input, the clip included (self-review, fail-open lens). Every sample is logged with its
     /// rate: that line is the re-open trigger for the dropped GPU-vs-CPU A/B (the TRN-64 card).</summary>
-    private async Task<GpuSpeedFloorVerdict> TimeWhisperFloorAsync(WhisperTranscriptionService service, GpuSelfTestClip clip, CancellationTokenSource runCts)
+    internal async Task<(GpuSpeedFloorVerdict Verdict, bool ProcessorGone)> TimeWhisperFloorAsync(WhisperTranscriptionService service, GpuSelfTestClip clip, CancellationTokenSource runCts)
     {
         var run = runCts.Token;
         var work = GpuSpeedFloor.WhisperWindowSamples;
@@ -1117,7 +1116,7 @@ internal sealed class GpuWarmup
                 stopwatch.Stop();
                 if (decoded is null)
                 {
-                    return GpuSpeedFloorVerdict.NotMeasured; // the processor is gone: nothing to time
+                    return (GpuSpeedFloorVerdict.NotMeasured, true); // the processor is gone: nothing to time
                 }
                 samples[i] = stopwatch.Elapsed;
             }
@@ -1127,19 +1126,18 @@ internal sealed class GpuWarmup
             }
             catch (Exception ex)
             {
-                // Kimi diff r1 A1: any OTHER throw used to fault the run into the generic handler,
-                // which completes the slot Unknown — the gate PROCEEDS and the session is marked as
-                // having run. The Parakeet leg treats a failed sample as NotMeasured (no verdict,
-                // the next attempt re-tests) and GpuSpeedFloorVerdict documents that contract; the
-                // two legs now agree.
+                // Kimi diff r1 A1: a failed sample is NotMeasured — no verdict, nothing persisted, as on
+                // the Parakeet leg. The session already counts this model as run, so the waiting
+                // dictation proceeds and the floor is re-tested at the next start (TRN-106).
+                run.ThrowIfCancellationRequested(); // TRN-106: a cancelled run cancels the slot, never completes it Unknown
                 Logger.Information(ex, "Whisper GPU speed floor: sample decode failed - no verdict");
-                return GpuSpeedFloorVerdict.NotMeasured;
+                return (GpuSpeedFloorVerdict.NotMeasured, false);
             }
             Logger.Information("Whisper GPU speed floor sample {Index}/{Count}: {Sample} - floor {FloorMs} ms for whisper.cpp's {WindowSeconds:F0} s window (the clip is {ClipSeconds:F2} s) (TRN-64)",
                 i + 1, samples.Length, GpuSpeedFloor.Describe(samples[i], work, floor),
                 (int)floor.TotalMilliseconds, (double)work / GpuSelfTestClip.SampleRate, (double)clip.Samples.Length / GpuSelfTestClip.SampleRate);
         }
-        return GpuSpeedFloor.Judge(samples, floor);
+        return (GpuSpeedFloor.Judge(samples, floor), false);
     }
 
     /// <summary>TRN-49: warm whisper.cpp's second 30 s window so the first long dictation skips its compile; true only when it decoded.</summary>

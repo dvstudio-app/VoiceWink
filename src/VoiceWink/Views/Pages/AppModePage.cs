@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Serilog;
+using VoiceWink.Controls;
 using VoiceWink.Helpers;
 using VoiceWink.Models;
 using VoiceWink.Services.AIEnhancement;
@@ -153,11 +154,11 @@ public sealed class AppModePage : Page
             Foreground = AppTheme.Brush(AppTheme.TextPrimary)
         };
 
-        // ── Process pattern pills ──
-        var pillsPanel = new StackPanel
+        // ── Process pattern pills ── wrap so many or long patterns never run past a narrow card (UI-48).
+        var pillsPanel = new FlowPanel
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
+            HorizontalSpacing = 6,
+            VerticalSpacing = 6,
             Margin = new Thickness(0, 8, 0, 0)
         };
 
@@ -216,11 +217,11 @@ public sealed class AppModePage : Page
         };
 
         // ── Action buttons (same pattern as Enhancement page) ──
-        var buttonsRow = new StackPanel
+        var buttonsRow = new FlowPanel
         {
-            Orientation = Orientation.Horizontal,
             Margin = new Thickness(0, 10, 0, 0),
-            Spacing = 8
+            HorizontalSpacing = 8,
+            VerticalSpacing = 8
         };
 
         var activateBtn = AppTheme.CreateSecondaryButton(

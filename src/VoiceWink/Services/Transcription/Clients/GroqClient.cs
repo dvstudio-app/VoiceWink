@@ -83,7 +83,8 @@ public sealed class GroqClient : ITranscriptionService
 
         var json = await response.Content.ReadAsStringLimitedAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.TryGetProperty("text", out var textProp) ? textProp.GetString() ?? "" : "";
+        return ProviderResponseGuard.Run(Logger, "Groq", json,
+            () => ProviderResponseGuard.RequireString(doc.RootElement, "text"));
     }
 
     public async Task<ApiKeyCheckResult> CheckKeyAsync(CancellationToken ct = default)

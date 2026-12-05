@@ -97,9 +97,15 @@ public sealed class ElevenLabsClient : ITranscriptionService
 
         TraceDetectedLanguage(doc, language);
 
+        return ProviderResponseGuard.Run(Logger, "ElevenLabs", json, () => ExtractTranscript(doc.RootElement, diarize));
+    }
+
+    /// <summary>Runs inside the response guard (TRN-107): a reply in the wrong shape throws and is logged with its body.</summary>
+    private static string ExtractTranscript(JsonElement root, bool diarize)
+    {
         // When diarization is enabled, group consecutive words by speaker_id
         if (diarize &&
-            doc.RootElement.TryGetProperty("words", out var words) &&
+            root.TryGetProperty("words", out var words) &&
             words.GetArrayLength() > 0)
         {
             var lines = new List<string>();
@@ -121,7 +127,7 @@ public sealed class ElevenLabsClient : ITranscriptionService
                 }
 
                 currentSpeaker = speakerId;
-                currentWords.Add(word.TryGetProperty("text", out var tp) ? tp.GetString() ?? "" : "");
+                currentWords.Add(ProviderResponseGuard.RequireString(word, "text"));
             }
 
             if (currentWords.Count > 0)
@@ -134,7 +140,7 @@ public sealed class ElevenLabsClient : ITranscriptionService
                 return string.Join("\n", lines);
         }
 
-        return doc.RootElement.TryGetProperty("text", out var textProp) ? textProp.GetString() ?? "" : "";
+        return ProviderResponseGuard.RequireString(root, "text");
     }
 
     /// <summary>

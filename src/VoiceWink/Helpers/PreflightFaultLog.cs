@@ -33,11 +33,18 @@ internal static class PreflightFaultLog
     public static LogEventLevel LevelFor(Exception? ex) => ex switch
     {
         null => LogEventLevel.Warning,
-        OperationCanceledException or TimeoutException or HttpRequestException
-            or ModelSourceIOException or ModelSourceEndOfStreamException
+        _ when IsNetworkOrSourceFault(ex) => LogEventLevel.Warning,
+        OperationCanceledException
             or ModelLocalIOException or GpuSelfTestRefusedException
             or UnknownTranscriptionModelException // ONB-6: a stored setting the user fixes on Models
+            or SpeechModelNotReadyException // TRN-109: a user's Cancel, or a load failure logged at Error
             => LogEventLevel.Warning,
         _ => SessionErrorBudget.LevelFor("preflight:" + ex.GetType().Name),
     };
+
+    /// <summary>REL-62: the network and model-source failures every model-download log site keeps
+    /// at Warning — a timeout, an HTTP failure, an interrupted or short source transfer.</summary>
+    public static bool IsNetworkOrSourceFault(Exception ex) =>
+        ex is TimeoutException or HttpRequestException
+            or ModelSourceIOException or ModelSourceEndOfStreamException;
 }

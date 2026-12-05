@@ -240,6 +240,9 @@ public partial class LicenseViewModel : ObservableObject
     internal const string TrialStartNotSavedMessage =
         "The free trial couldn't be saved, so it didn't start. Restart VoiceWink and try again.";
 
+    /// <summary>"Check now" past the Lemon Squeezy sunset, when nothing changed (LIC-40).</summary>
+    internal const string ServerRetiredNoChangeMessage = "Checked on this device — no change.";
+
     private async Task DoCheckAsync(bool force, bool announce)
     {
         if (!TryEnterBusy())
@@ -343,6 +346,10 @@ public partial class LicenseViewModel : ObservableObject
             // No request was sent, so say nothing about the network.
             LicenseCheckOutcome.NotAttempted =>
                 ("This device's stored license couldn't be checked. Activate a license key on this device.", LicenseActivityKind.Failure),
+            // LIC-40: no request was sent and none failed, so the line names neither a server nor the connection.
+            LicenseCheckOutcome.ServerRetired => Status != statusBefore
+                ? ($"Checked on this device — {DescribeChangedStatusForActivityLine(Status)}.", LicenseActivityKind.Success)
+                : (ServerRetiredNoChangeMessage, LicenseActivityKind.Success),
             // A response arrived and was applied. The status carries the verdict, so comparing it is
             // enough — and "no change" is true whether the server validated the key, refused it
             // without changing the verdict, or sent something stale that was discarded. When it DID

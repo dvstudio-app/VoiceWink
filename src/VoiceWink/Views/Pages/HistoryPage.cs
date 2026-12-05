@@ -1173,11 +1173,11 @@ public sealed class HistoryPage : Page
             // Parse "Provider/Model" from EnhancementModelName to pre-select in dialog.
             bool isImage = IsImageHistoryItem(capturedItem);
             // The row's image options are authoritative, Auto included — see PromptForHistoryRedo.
-            var prompt = MainViewModel.PromptForHistoryRedo(
+            var prompt = RedoRetryController.PromptForHistoryRedo(
                 ResolvePromptForItem(capturedItem) ?? _enhancement.GetActivePrompt(),
                 isImage, capturedItem);
             var (prevProvider, prevModel) = ProviderModelLabel.Parse(capturedItem.EnhancementModelName);
-            var ctx = new MainViewModel.RedoContext(
+            var ctx = new RedoContext(
                 RawText: capturedItem.Text ?? "",
                 EnhancedText: capturedItem.EnhancedText,
                 Prompt: prompt,

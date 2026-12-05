@@ -38,9 +38,9 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
     private readonly RetryLanguageSelection _language;
 
     /// <summary>The user's choices, or <c>null</c> until they confirm.</summary>
-    public MainViewModel.TranscriptionRetrySelection? Selection { get; private set; }
+    public TranscriptionRetrySelection? Selection { get; private set; }
 
-    public TranscriptionRetryOptionsDialog(MainViewModel.TranscriptionRetryPickerRequest request)
+    public TranscriptionRetryOptionsDialog(TranscriptionRetryPickerRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -140,7 +140,7 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
             // RetryLanguageSelection exists to prevent. Committing the ask makes the carry restore
             // it, and costs nothing on the run itself: EffectiveTranscriptionLanguage clamps at
             // the wire, so the Parakeet attempt is identical either way.
-            Selection = new MainViewModel.TranscriptionRetrySelection(model.Name, _language.Requested);
+            Selection = new TranscriptionRetrySelection(model.Name, _language.Requested);
         };
     }
 
@@ -195,7 +195,7 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
     /// <see cref="ModelDisplayName.Resolve"/>, which returns "(unrecognised model)" for a
     /// hand-edited id instead of echoing it.
     /// </summary>
-    private static TextBlock UnavailableModelNote(MainViewModel.TranscriptionRetryPickerRequest request) => new()
+    private static TextBlock UnavailableModelNote(TranscriptionRetryPickerRequest request) => new()
     {
         Text = $"{request.RequestedModelDisplayName} can't run right now — pick another model.",
         Foreground = AppTheme.Brush(AppTheme.WarningText),

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Serilog;
 using Serilog.Events;
 
@@ -34,6 +35,14 @@ internal static class ProviderResponseGuard
                 providerName, ex.Message, responseJson.TruncateForLog());
             throw;
         }
+    }
+
+    /// <summary>TRN-107: the named property as a string; absent or non-string throws (call inside <see cref="Run{T}"/>).</summary>
+    public static string RequireString(JsonElement obj, string property)
+    {
+        if (obj.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String)
+            return value.GetString()!;
+        throw new InvalidOperationException($"'{property}' missing or not a string");
     }
 
     public static async Task<T> RunAsync<T>(ILogger logger, string providerName, string responseJson, Func<Task<T>> extract)

@@ -5,7 +5,7 @@ internal enum MicrophoneCheckKind
 {
     /// <summary>No audio arrived: the microphone could not be opened, or it delivered nothing.</summary>
     CaptureFailed,
-    /// <summary>Every sample was an exact zero.</summary>
+    /// <summary>Every sample was an exact zero, for at least the digital-silence evidence bound (AUD-56).</summary>
     NoSound,
     /// <summary>At least one stretch of speech was replaced by exact zeros.</summary>
     SpeechCut,
@@ -97,8 +97,13 @@ internal static class MicrophoneCheckVerdict
 
         var levels = WavLevelAnalyzer.Measure(samples, sampleRate);
         var rms = levels?.ActiveRmsDbfs ?? WavLevelAnalyzer.SilenceSentinelDbfs;
+        // AUD-56: zeros shorter than the evidence bound are an early stop, not a silent microphone (AUD-34's rule).
         if (allZero)
-            return new MicrophoneCheckResult(MicrophoneCheckKind.NoSound, 0, 0, rms, 0, seconds);
+            return new MicrophoneCheckResult(
+                seconds * 1000.0 >= DigitalSilenceVerdict.MinEvidenceMs
+                    ? MicrophoneCheckKind.NoSound
+                    : MicrophoneCheckKind.NotEnoughSpeech,
+                0, 0, rms, 0, seconds);
 
         var runs = ZeroRunClassifier.Classify(samples, sampleRate);
         var speech = counter.SpeechSeconds;

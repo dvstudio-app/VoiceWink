@@ -67,6 +67,9 @@ public sealed partial class MainWindow : Window
     // TRN-100: Transcribe File reads the active prompt's language override; injected so the page adds no service lookup.
     private readonly Services.AIEnhancement.AIEnhancementService _enhancement;
 
+    // LIC-43: Transcribe File passes the dictation licence gate; injected so the page adds no service lookup.
+    private readonly Services.Licensing.LicenseService _license;
+
     // Home shows the recording hotkey (2026-10-14 redesign); the window reads it when it builds the
     // page, so a change made in Settings shows on the next visit.
     private readonly Services.System.SettingsService _settings;
@@ -100,8 +103,10 @@ public sealed partial class MainWindow : Window
     /// </summary>
     public MainWindow(bool deferLicenseRoute, Services.Data.LifetimeMetricsService lifetimeMetrics,
         Services.System.ClipboardService clipboard, Services.AIEnhancement.AIEnhancementService enhancement,
-        Services.Audio.SpeechCutTracker speechCuts, Func<Services.Audio.MicrophoneCheckRecorder> microphoneCheck)
+        Services.Audio.SpeechCutTracker speechCuts, Func<Services.Audio.MicrophoneCheckRecorder> microphoneCheck,
+        Services.Licensing.LicenseService license)
     {
+        _license = license;
         _speechCuts = speechCuts;
         _microphoneCheck = microphoneCheck;
         _lifetimeMetrics = lifetimeMetrics;   // before BuildUI: building the UI navigates to Home
@@ -978,7 +983,7 @@ public sealed partial class MainWindow : Window
             "enhancement" => new EnhancementPage(),
             "dictionary" => new DictionaryPage(),
             "appmode" => new AppModePage(),
-            "transcribe" => new AudioTranscribePage(_enhancement.GetActivePrompt),
+            "transcribe" => new AudioTranscribePage(_enhancement.GetActivePrompt, _license, () => NavigateToPage("license")),
             "metrics" => new MetricsPage(),
             "logviewer" => new LogViewerPage(),
             "license" => new LicensePage(TakeStartupForcedLicenseRefresh),

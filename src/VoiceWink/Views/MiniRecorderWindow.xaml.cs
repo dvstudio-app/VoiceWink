@@ -114,7 +114,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
     //
     // Redo re-runs ENHANCEMENT (or image generation) over text that was ALREADY transcribed; it
     // never re-transcribes, as RedoContext's own comment states — "A redo re-runs ENHANCEMENT on
-    // existing text — it never re-transcribes" (MainViewModel.RedoContext). It previously read
+    // existing text — it never re-transcribes" (RedoContext). It previously read
     // "Transcribe again with a different model", which named the wrong operation AND the wrong
     // model: the picker it opens chooses the ENHANCEMENT/image model, not the transcription one.
     // Wording covers both redo kinds, since AffordanceKind.Redo serves text and image alike.

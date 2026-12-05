@@ -96,17 +96,23 @@ public sealed class DeepgramClient : ITranscriptionService
 
         TraceDetectedLanguage(doc);
 
+        return ProviderResponseGuard.Run(Logger, "Deepgram", json, () => ExtractTranscript(doc.RootElement, diarize));
+    }
+
+    /// <summary>Runs inside the response guard (TRN-107): a reply in the wrong shape throws and is logged with its body.</summary>
+    private static string ExtractTranscript(JsonElement root, bool diarize)
+    {
         if (diarize)
         {
-            var hasUtterances = doc.RootElement.TryGetProperty("results", out var dr)
+            var hasUtterances = root.TryGetProperty("results", out var dr)
                 && dr.TryGetProperty("utterances", out var du) && du.GetArrayLength() > 0;
             Logger.Debug("Deepgram diarization: hasUtterances={Has}, responseKeys={Keys}",
-                hasUtterances, string.Join(",", doc.RootElement.EnumerateObject().Select(p => p.Name)));
+                hasUtterances, string.Join(",", root.EnumerateObject().Select(p => p.Name)));
         }
 
         // When diarization is enabled, use utterances for speaker-labeled output
         if (diarize &&
-            doc.RootElement.TryGetProperty("results", out var diarResults) &&
+            root.TryGetProperty("results", out var diarResults) &&
             diarResults.TryGetProperty("utterances", out var utterances) &&
             utterances.GetArrayLength() > 0)
         {
@@ -114,20 +120,19 @@ public sealed class DeepgramClient : ITranscriptionService
             foreach (var utt in utterances.EnumerateArray())
             {
                 var speaker = utt.TryGetProperty("speaker", out var spProp) ? spProp.GetInt32() + 1 : 0; // 0-indexed → 1-indexed
-                var text = utt.TryGetProperty("transcript", out var txProp) ? txProp.GetString() ?? "" : "";
+                var text = ProviderResponseGuard.RequireString(utt, "transcript");
                 lines.Add($"[Speaker {speaker}]: {text}");
             }
             return string.Join("\n", lines);
         }
 
-        if (doc.RootElement.TryGetProperty("results", out var results) &&
+        if (root.TryGetProperty("results", out var results) &&
             results.TryGetProperty("channels", out var channels) &&
             channels.GetArrayLength() > 0 &&
             channels[0].TryGetProperty("alternatives", out var alternatives) &&
-            alternatives.GetArrayLength() > 0 &&
-            alternatives[0].TryGetProperty("transcript", out var transcript))
+            alternatives.GetArrayLength() > 0)
         {
-            return transcript.GetString() ?? "";
+            return ProviderResponseGuard.RequireString(alternatives[0], "transcript");
         }
 
         throw new InvalidOperationException("Deepgram API response missing 'results.channels[0].alternatives[0].transcript'");

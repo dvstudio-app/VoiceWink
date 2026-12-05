@@ -9,7 +9,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Serilog;
-using VoiceWink.Controls; // FlowPanel (badge row)
+using VoiceWink.Controls; // FlowPanel (badge, trigger-word and button rows)
 using VoiceWink.Helpers;
 using VoiceWink.Models;
 using VoiceWink.Services.AIEnhancement;
@@ -1310,19 +1310,27 @@ public sealed class EnhancementPage : Page
         UIElement? triggerWordsDisplay = null;
         if (prompt.TriggerWords.Count > 0)
         {
-            var triggerPanel = new StackPanel
+            // Wraps so many or long trigger words never run past a narrow card (UI-48).
+            var triggerPanel = new FlowPanel
             {
-                Orientation = Orientation.Horizontal,
-                Spacing = 6,
+                HorizontalSpacing = 6,
+                VerticalSpacing = 6,
                 Margin = new Thickness(0, 6, 0, 0)
             };
-            triggerPanel.Children.Add(new FontIcon
+            // FlowPanel top-aligns each child, so the icon gets a pill's height (an invisible 11 px line plus its padding) to stay centred on the first row (UI-48).
+            var micHeightHolder = new TextBlock { Text = "\u200B", FontSize = 11 };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(
+                micHeightHolder, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+            var micContent = new StackPanel { Orientation = Orientation.Horizontal };
+            micContent.Children.Add(new FontIcon
             {
                 Glyph = "\uE720", // microphone
                 FontSize = 11,
                 Foreground = AppTheme.Brush(AppTheme.AccentBlueText),
                 VerticalAlignment = VerticalAlignment.Center
             });
+            micContent.Children.Add(micHeightHolder);
+            triggerPanel.Children.Add(new Border { Padding = new Thickness(0, 2, 0, 2), Child = micContent });
             foreach (var word in prompt.TriggerWords)
             {
                 var conflicting = FindConflictingPrompt(word, prompt);
@@ -1436,12 +1444,12 @@ public sealed class EnhancementPage : Page
             });
         }
 
-        // Action buttons row
-        var buttonsRow = new StackPanel
+        // Action buttons row — wraps so a narrow window never clips Configure and Delete (UI-47).
+        var buttonsRow = new FlowPanel
         {
-            Orientation = Orientation.Horizontal,
             Margin = new Thickness(0, 10, 0, 0),
-            Spacing = 8
+            HorizontalSpacing = 8,
+            VerticalSpacing = 8
         };
 
         var setActiveBtn = AppTheme.CreateSecondaryButton(

@@ -2,6 +2,7 @@ using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 using Serilog;
 using Windows.ApplicationModel.DataTransfer;
@@ -9,6 +10,7 @@ using VoiceWink.Helpers;
 using VoiceWink.Models;
 using VoiceWink.Services.Audio;
 using VoiceWink.Services.Data;
+using VoiceWink.Services.Licensing;
 using VoiceWink.Services.System;
 using VoiceWink.Services.TextProcessing;
 using VoiceWink.Services.Transcription;
@@ -35,9 +37,14 @@ public sealed class AudioTranscribePage : Page
     private readonly WordReplacementService _wordReplacement;
     // TRN-100: the globally active prompt; its language override applies to a file while AI enhancement is on.
     private readonly Func<CustomPrompt?> _activePrompt;
+    // LIC-43: file transcription passes the same licence gate as dictation; the refusal links to the License page.
+    private readonly LicenseService _license;
+    private readonly Action _openLicensePage;
     private TextBlock? _resultText;
     private ProgressRing? _progress;
     private TextBlock? _statusText;
+    // LIC-43: only the licence refusal ends in a link; any Text write replaces it, so this cannot go stale.
+    private bool IsLicenseRefusalVisible => _statusText?.Inlines.LastOrDefault() is Hyperlink;
     private TextBlock? _modelText;
 
     /// <summary>UI-3: the Select/Cancel toggle. Its face is driven from the same places that used to
@@ -89,9 +96,11 @@ public sealed class AudioTranscribePage : Page
     // App.xaml.cs can wire its probe lambda without going through reflection.
     internal static bool IsTranscribing => _isTranscribing;
 
-    public AudioTranscribePage(Func<CustomPrompt?> activePrompt)
+    public AudioTranscribePage(Func<CustomPrompt?> activePrompt, LicenseService license, Action openLicensePage)
     {
         _activePrompt = activePrompt;
+        _license = license;
+        _openLicensePage = openLicensePage;
         RequestedTheme = AppTheme.ElementTheme;
         _processor = App.Services.GetRequiredService<AudioFileProcessor>();
         _registry = App.Services.GetRequiredService<TranscriptionServiceRegistry>();
@@ -318,7 +327,8 @@ public sealed class AudioTranscribePage : Page
             e.DragUIOverride.IsCaptionVisible = true;
             dropZoneBorder.BorderBrush = highlightBorderBrush;
             dropZoneBorder.Background = highlightBackground;
-            _statusText!.Text = "";
+            if (!IsLicenseRefusalVisible)
+                _statusText!.Text = "";
         };
 
         // DragLeave: restore default appearance when drag exits the zone
@@ -492,9 +502,13 @@ public sealed class AudioTranscribePage : Page
         else
             Logger.Warning("Failed to copy transcription result to clipboard");
         if (_isUnloaded || generation != _copyFeedbackGeneration) return;
-        _statusText!.Text = copied
-            ? "Copied to clipboard."
-            : "Could not copy to clipboard. Try selecting the text above and copying manually.";
+        // LIC-43: the button's own face reports the copy, so a licence refusal keeps the line.
+        if (!IsLicenseRefusalVisible)
+        {
+            _statusText!.Text = copied
+                ? "Copied to clipboard."
+                : "Could not copy to clipboard. Try selecting the text above and copying manually.";
+        }
 
         // The status line sits ABOVE the result card and the button BELOW it — after a two-hour
         // meeting's transcript the two are screens apart, so the line alone reads as nothing
@@ -556,6 +570,14 @@ public sealed class AudioTranscribePage : Page
             return;
         }
 
+        // LIC-43: the dictation gate, before any state changes, for the picker and the drop zone alike.
+        if (!LicenseGate.Allows(_license, out var blockedMessage, out _))
+        {
+            Logger.Information("File transcription blocked by license gate: {Message}", blockedMessage);
+            ShowLicenseRefusal(blockedMessage);
+            return;
+        }
+
         // TRN-76: refused here, before any state changes, for every entry point — the drop zone and
         // the picker (whose filter a typed file name gets past). The converter keeps its own guard as
         // the backstop; this check is what keeps the refusal out of the failure log.
@@ -613,6 +635,7 @@ public sealed class AudioTranscribePage : Page
         // Phase 1: Transcription — errors here are file/model problems.
         string? transcribedText = null;
         string? wavPath = null;
+        var licenseRefused = false;
         try
         {
             // Convert to WAV. The token IS threaded (AUD-9): the decode checks it every second of
@@ -661,6 +684,14 @@ public sealed class AudioTranscribePage : Page
                     if (choice != ContentDialogResult.Primary)
                     {
                         _statusText!.Text = "";
+                        return;
+                    }
+                    // LIC-43: the dialog waits without bound, so the licence is checked again before the upload.
+                    if (!LicenseGate.Allows(_license, out var blockedAfterWarning, out _))
+                    {
+                        Logger.Information("File transcription blocked by license gate: {Message}", blockedAfterWarning);
+                        licenseRefused = true;
+                        ShowLicenseRefusal(blockedAfterWarning);
                         return;
                     }
                     _progress!.IsActive = true;
@@ -908,7 +939,8 @@ public sealed class AudioTranscribePage : Page
             _isTranscribing = false;
             _activeJobLine = null;
             _lastResult = _resultText?.Text;
-            _lastStatus = _statusText?.Text;
+            // LIC-43: a licence refusal stays off the snapshot, so a page rebuilt after activation never shows it.
+            _lastStatus = licenseRefused ? null : _statusText?.Text;
             _progress.IsActive = false;
             SetTranscribing(false);
             _cts?.Dispose();
@@ -924,6 +956,23 @@ public sealed class AudioTranscribePage : Page
                 catch { /* file in use or already gone */ }
             }
         }
+    }
+
+    /// <summary>LIC-43: the refusal on the status line, its "open the License page" tail a link; any later Text write replaces it.</summary>
+    private void ShowLicenseRefusal(string message)
+    {
+        if (_statusText is null) return;
+        // LIC-43: a copy still waiting on the clipboard must not overwrite the refusal when it resumes.
+        ++_copyFeedbackGeneration;
+        RestoreCopyButtonFace();
+        var (lead, linkText) = LicenseGate.SplitForLink(message);
+        _statusText.Inlines.Clear();
+        _statusText.Inlines.Add(new Run { Text = lead });
+        if (linkText is null) return;
+        var link = new Hyperlink { Foreground = AppTheme.Brush(AppTheme.AccentBlueText) };
+        link.Inlines.Add(new Run { Text = linkText });
+        link.Click += (_, _) => _openLicensePage();
+        _statusText.Inlines.Add(link);
     }
 
     /// <summary>

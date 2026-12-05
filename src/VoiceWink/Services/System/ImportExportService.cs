@@ -76,7 +76,7 @@ public sealed class ImportExportService
     private void EnsurePersistenceAvailable(string verb)
     {
         if (_settings.IsPersistenceSuppressed)
-            throw new InvalidOperationException(
+            throw new BackupFileRefusedException( // REL-57: an expected refusal, logged at Warning by the pages
                 $"The backup can't be {verb} right now — persistence is disabled (e.g. a data wipe is in progress). Restart the app and try again.");
     }
 
@@ -240,7 +240,7 @@ public sealed class ImportExportService
         var options = new JsonSerializerOptions { WriteIndented = true };
         var bytes = JsonSerializer.SerializeToUtf8Bytes(filtered, options);
         if (bytes.LongLength > MaxBackupBytes)
-            throw new InvalidOperationException(
+            throw new BackupFileRefusedException( // REL-57: an expected refusal, logged at Warning by the pages
                 $"The backup would be {bytes.LongLength:N0} bytes, more than the {MaxBackupBytes:N0} bytes an import accepts. Nothing was written.");
 
         // Write to a SAME-DIRECTORY temp file, then atomically replace the target — so a write
@@ -691,7 +691,7 @@ public sealed class ImportExportService
         // Durable-or-nothing: provider toggles are read per request, so nothing of the import may
         // reach the store unless all of it reached the disk.
         if (!_settings.TrySetManyAndFlushOrThrow(candidate.Changes))
-            throw new InvalidOperationException(
+            throw new BackupFileRefusedException( // REL-57: persistence was suppressed, an expected refusal
                 "Settings can't be imported right now — persistence is disabled (e.g. a data wipe is in progress). Restart the app and try again.");
 
         // SEC-4: user-chosen source (already projected to its file name).

@@ -1308,7 +1308,8 @@ public partial class App : Application, Services.IAppLifetime
             _mainWindow = new MainWindow(deferLicenseRoute: true, Services.GetRequiredService<LifetimeMetricsService>(),
                 Services.GetRequiredService<ClipboardService>(), Services.GetRequiredService<AIEnhancementService>(),
                 Services.GetRequiredService<Services.Audio.SpeechCutTracker>(),
-                Services.GetRequiredService<Func<Services.Audio.MicrophoneCheckRecorder>>());
+                Services.GetRequiredService<Func<Services.Audio.MicrophoneCheckRecorder>>(),
+                Services.GetRequiredService<Services.Licensing.LicenseService>());
             MainWindow = _mainWindow;
             MainWindowInstance = _mainWindow;
             // Wire OnboardingCompleted so the wizard's last step triggers gated
@@ -1492,7 +1493,7 @@ public partial class App : Application, Services.IAppLifetime
             {
                 try
                 {
-                    MainViewModel.EnhancementDialogSelection? selection;
+                    Models.EnhancementDialogSelection? selection;
                     // UI-5c: the slot first — a wait behind a page dialog holds no scope and no
                     // capture. Released with the dialog, never held through the redo's cloud call.
                     using (await AcquirePickerSlotAsync(ct))
@@ -2822,7 +2823,7 @@ public partial class App : Application, Services.IAppLifetime
             // UI freeze that expires the bounded retirement callback below can never
             // leave the stamp behind (a later completion would have passed the apply
             // gate and re-armed deleted rows' claims). Thread-safe by design.
-            if (MainViewModel.BulkDeleteScopeMatchesArmedRedo(scope, armedWasImageGeneration: true))
+            if (RedoCoordinator.BulkDeleteScopeMatchesArmedRedo(scope, armedWasImageGeneration: true))
                 viewModel.NoteImageHistoryWipeCommitted();
 
             var done = new TaskCompletionSource<IReadOnlyList<string>>(
@@ -3507,10 +3508,10 @@ public partial class App : Application, Services.IAppLifetime
     /// entry passes the PIPELINE token so a Stop tap during "Waiting for image options..."
     /// hides the open dialog (ShowAsync then returns None → callers cancel). The redo /
     /// text-first entries keep the default token — their dialogs have no pipeline to stop.</param>
-    private async Task<MainViewModel.EnhancementDialogSelection?> ShowEnhancementOptionsDialogAsync(
+    private async Task<Models.EnhancementDialogSelection?> ShowEnhancementOptionsDialogAsync(
         FrameworkElement root,
         bool isImageGeneration,
-        MainViewModel.RedoContext capturedContext,
+        Models.RedoContext capturedContext,
         string title,
         string primaryButtonText,
         CancellationToken ct = default)
@@ -4704,7 +4705,7 @@ public partial class App : Application, Services.IAppLifetime
         var selectedCount = ImageBatchPolicy.ClampCount(
             (versionsCombo?.SelectedItem as ComboBoxItem)?.Tag as int? ?? 1);
 
-        return new MainViewModel.EnhancementDialogSelection(
+        return new Models.EnhancementDialogSelection(
             editedText, selectedProvider, selectedModel,
             selectedAspect, selectedSizeTier, selectedQuality,
             // SNAPSHOT, never the working list — the carrier must be immutable

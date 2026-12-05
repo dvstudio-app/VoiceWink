@@ -56,7 +56,7 @@ internal static class AppDialog
 
     /// <summary>
     /// A confirmation: the action on the main button, Cancel beside it. A destructive one (delete, reset)
-    /// has a red action button, and Enter does nothing until a button has focus; Cancel takes focus.
+    /// has a red action button and no default button, and focus never lands on the action unless the user moves it there.
     /// </summary>
     internal static ContentDialog Confirm(string title, string text, string action, bool destructive, XamlRoot xamlRoot)
     {
@@ -71,8 +71,44 @@ internal static class AppDialog
         dialog.DefaultButton = ContentDialogButton.None;
         ColourPrimaryWithoutDefault(dialog);
         UseAccent(dialog, FromSwatch(ThemeSwatches.DangerFill), FromSwatch(ThemeSwatches.DangerFillHover), Colors.White);
-        dialog.Opened += (d, _) => FocusClose(d);
+        // UI-45: WinUI sets its initial focus after Opened, on the first command button (this action) when nothing else takes it.
+        var guard = new InitialFocusGuard();
+        dialog.GettingFocus += (sender, args) => KeepInitialFocusOffAction(sender, args, guard);
         return dialog;
+    }
+
+    /// <summary>The template part name of a ContentDialog's Close (Cancel) button.</summary>
+    internal const string CancelPartName = "CloseButton";
+
+    /// <summary>The template part name of a ContentDialog's main (action) button.</summary>
+    internal const string ActionPartName = "PrimaryButton";
+
+    /// <summary>UI-45: WinUI's initial focus on the action goes to Cancel, and the move is refused if Cancel cannot take it.</summary>
+    private static void KeepInitialFocusOffAction(UIElement sender, Microsoft.UI.Xaml.Input.GettingFocusEventArgs args, InitialFocusGuard guard)
+    {
+        if (!guard.RedirectsToCancel(args.FocusState, (args.NewFocusedElement as FrameworkElement)?.Name)) return;
+        if (AppTheme.FindDescendantByName(sender, CancelPartName) is not Control close || !args.TrySetNewFocusedElement(close))
+            args.Cancel = true;
+    }
+
+    /// <summary>UI-45: redirects only the dialog's first programmatic focus on the action; later moves (Tab, a click, Narrator) are the user's.</summary>
+    internal sealed class InitialFocusGuard
+    {
+        private bool _settled;
+
+        /// <summary>Whether this focus move onto the dialog's element is sent to Cancel instead.</summary>
+        internal bool RedirectsToCancel(FocusState state, string? targetName)
+        {
+            if (_settled) return false;
+            if (state is FocusState.Keyboard or FocusState.Pointer)
+            {
+                _settled = true;
+                return false;
+            }
+            if (state != FocusState.Programmatic || targetName != ActionPartName) return false;
+            _settled = true;
+            return true;
+        }
     }
 
     /// <summary>Paints the main button in the dialog's accent without making it the default, so Enter never presses it (UI-44).</summary>

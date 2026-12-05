@@ -416,6 +416,8 @@ public static class AppDefaults
     /// Same nullable-via-negative-sentinel semantics as <see cref="LicenseActivationLimit"/>.
     /// </summary>
     public const string LicenseActivationUsage = "licenseActivationUsage";
+    /// <summary>LIC-40: set once a working key is read past the Lemon Squeezy sunset, so a later wrong clock cannot reopen the dead API; licensing never clears it.</summary>
+    public const string LicenseLemonSqueezySunsetReachedUtc = "licenseLemonSqueezySunsetReachedUtc";
     public const string CrashReportingOptIn = "crashReportingOptIn";
 
     /// <summary>

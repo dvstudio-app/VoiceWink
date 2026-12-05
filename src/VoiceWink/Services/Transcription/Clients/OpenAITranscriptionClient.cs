@@ -125,7 +125,8 @@ public sealed class OpenAITranscriptionClient : ITranscriptionService
 
         var json = await response.Content.ReadAsStringLimitedAsync(ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(json);
-        return doc.RootElement.TryGetProperty("text", out var textProp) ? textProp.GetString() ?? "" : "";
+        return ProviderResponseGuard.Run(Logger, "OpenAI transcription", json,
+            () => ProviderResponseGuard.RequireString(doc.RootElement, "text"));
     }
 
     /// <summary>

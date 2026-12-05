@@ -17,6 +17,15 @@ https://github.com/dvstudio-app/VoiceWink/releases.
 
 ## [Unreleased]
 
+## [1.135.438] - 2026-12-05
+
+- Dictating with a speech model whose download you cancelled now says so, instead of "Transcription failed".
+- Transcribing an audio file now needs a license or an active free trial, like dictation.
+- Stopping the microphone test right away now says it heard too little speech, not that no sound reached VoiceWink.
+- An activated license keeps working on this PC after Lemon Squeezy closes on 31 March 2027.
+- Redo and Retry now need an active license or free trial, like dictation.
+- A recording that fails to start no longer discards the previous recording you could Retry.
+
 ## [1.134.437] - 2026-12-01
 
 - Image generation shows the provider's error when it gives up on a slow image, instead of retrying until a 5-minute timeout.

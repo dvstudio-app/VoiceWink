@@ -1138,7 +1138,9 @@ public static class AppTheme
     /// the <c>PrimaryVisible</c> visual state — the state a dialog with only <c>PrimaryButtonText</c>
     /// enters — moves the button to <b>column 4</b>, the close column. Both outer columns are <c>*</c>,
     /// so the button stretches across the RIGHT HALF of the dialog. A <c>PrimaryButtonStyle</c> cannot
-    /// fix that: it would centre the button inside that half. The button has to span the columns.</para>
+    /// fix that: it would centre the button inside that half.</para>
+    ///
+    /// <para>UI-46: the state's setter outranks a local Grid.Column, so the footer's other columns are zeroed instead (no state targets them).</para>
     ///
     /// <para>Applied on <see cref="ContentDialog.Opened"/>, when the template has been applied, and
     /// FAIL-SOFT by construction: a template without a <c>PrimaryButton</c> child leaves the dialog
@@ -1149,13 +1151,23 @@ public static class AppTheme
     {
         dialog.Opened += (d, _) =>
         {
+            // A second visible button keeps the template's columns.
+            if (!string.IsNullOrEmpty(d.SecondaryButtonText) || !string.IsNullOrEmpty(d.CloseButtonText)) return;
             if (FindDescendantByName(d, "PrimaryButton") is not Button button) return;
-            Grid.SetColumn(button, 0);
-            Grid.SetColumnSpan(button, 5);
+            if (FindDescendantByName(d, CommandSpacePartName) is not Grid commandSpace
+                || commandSpace.ColumnDefinitions.Count != CommandSpaceColumnCount) return;
+            commandSpace.ColumnDefinitions[PrimaryColumnIndex].Width = new GridLength(0);
+            commandSpace.ColumnDefinitions[SecondSpacerIndex].Width = new GridLength(0);
             button.HorizontalAlignment = HorizontalAlignment.Center;
             button.MinWidth = 160;
         };
     }
+
+    /// <summary>The ContentDialog template's button-row Grid, and the two of its five columns UI-46 collapses.</summary>
+    internal const string CommandSpacePartName = "CommandSpace";
+    internal const int CommandSpaceColumnCount = 5;
+    internal const int PrimaryColumnIndex = 0;
+    internal const int SecondSpacerIndex = 3;
 
     /// <summary>Depth-first search of the applied template for a named element.</summary>
     internal static FrameworkElement? FindDescendantByName(DependencyObject root, string name)

@@ -11,7 +11,7 @@ public static class PartialDecodeNotice
         => lostChunks > 0 && pasteLanded && wavStillExists;
 
     /// <summary>The Retry this notice arms: the recording already passed the no-speech gate, and the first paste already sent any Enter.</summary>
-    public static ViewModels.MainViewModel.TranscriptionRetryContext RetryContextFor(
-        ViewModels.MainViewModel.TranscriptionRetryContext candidate)
+    public static Models.TranscriptionRetryContext RetryContextFor(
+        Models.TranscriptionRetryContext candidate)
         => candidate with { SkipNoSpeechGate = true, WasPushToTalk = false };
 }

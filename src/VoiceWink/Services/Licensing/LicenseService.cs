@@ -51,6 +51,8 @@ public sealed class LicenseService
     // this window to the user, and a page that types its own "30 days" is a second source of truth
     // that goes stale the moment this constant moves (LIC-13).
     internal static readonly TimeSpan OfflineGraceDuration = TimeSpan.FromDays(30);
+    // LIC-40: from this instant the app stops asking Lemon Squeezy, whose API ends 2027-03-31, and reads a stored key from local state.
+    internal static readonly DateTimeOffset LemonSqueezySunsetUtc = new(2027, 3, 24, 0, 0, 0, TimeSpan.Zero);
     // The free trial: 7 days (LIC-21 PR A, owner decision 2026-09-06 — VoiceInk's model; the
     // LNC-6 3650-day tester scaffold that stood here since the friends/testers window is retired,
     // and the 72 h of the earlier LIC-4 plan never shipped). Every sentence derives its length from
@@ -198,7 +200,8 @@ public sealed class LicenseService
     /// periodic revalidation.
     ///
     /// <para>When <paramref name="force"/> is true, the 24-hour cache is bypassed and
-    /// a network validate is always attempted. Use this path for the user-initiated
+    /// a network validate is always attempted (until the LIC-40 sunset, after which no
+    /// check reaches the network). Use this path for the user-initiated
     /// "Check now" button — the label promises a network check and a cached hit leaves
     /// the user with no visible feedback. Ordinary page/lifecycle refreshes should leave
     /// <paramref name="force"/> at false; the LIC-22 startup reconcile and LIC-23's daily
@@ -239,6 +242,16 @@ public sealed class LicenseService
             return NotAsked(LicenseStatus.Invalid);
         }
 
+        var now = _clock();
+
+        // LIC-40: past the sunset the cached classification answers, forced or not, so a forced check cannot skip a verdict.
+        if (IsSunsetReached(now))
+        {
+            var local = ClassifyCachedStatus(now, ReadFirstRunGraceState(now).State);
+            LatchSunsetIfActivated(local, now);
+            return new LicenseCheckResult(local, LicenseCheckOutcome.ServerRetired);
+        }
+
         // 3. Disabled signal persisted from an earlier CheckAsync (LIC-2a). Short-circuit
         //    to DisabledReadOnly without a network call — the server already told us this
         //    license is dead, and until the user activates a new key we shouldn't flap
@@ -276,7 +289,6 @@ public sealed class LicenseService
 
         var instanceId = _settings.GetString(AppDefaults.LicenseInstanceId, "");
         var lastValidatedUtc = GetLastValidatedUtc();
-        var now = _clock();
 
         // 4. Cache still fresh (<24h since last validate): trust it — unless the caller
         //    explicitly asked to force a revalidation (user clicked "Check now"). A
@@ -1272,7 +1284,29 @@ public sealed class LicenseService
         var now = _clock();
         _trialWindow.Observe(now);
         var grace = ReadFirstRunGraceState(now);
-        return (ClassifyCachedStatus(now, grace.State), grace.Remaining, grace.State == FirstRunGraceState.Ended);
+        var status = ClassifyCachedStatus(now, grace.State);
+        LatchSunsetIfActivated(status, now);
+        return (status, grace.Remaining, grace.State == FirstRunGraceState.Ended);
+    }
+
+    /// <summary>LIC-40: the sunset date has passed, or an earlier read recorded it.</summary>
+    private bool IsSunsetReached(DateTimeOffset now) => now >= LemonSqueezySunsetUtc || IsSunsetLatched();
+
+    private bool IsSunsetLatched()
+    {
+        var raw = _settings.GetString(AppDefaults.LicenseLemonSqueezySunsetReachedUtc, "");
+        return !string.IsNullOrEmpty(raw) && DateTimeOffset.TryParse(raw, out _);
+    }
+
+    /// <summary>LIC-40: records the sunset on disk the first time a working key is read past it; only from the unlocked entry points.</summary>
+    private void LatchSunsetIfActivated(LicenseStatus status, DateTimeOffset now)
+    {
+        // Activated only: a blocked or unproven key must stay free to recover online if the clock was wrong.
+        if (status != LicenseStatus.Activated || now < LemonSqueezySunsetUtc || IsSunsetLatched()) return;
+        _settings.SetString(AppDefaults.LicenseLemonSqueezySunsetReachedUtc, now.ToString("O"));
+        try { _settings.Flush(); }
+        catch (Exception ex) { Logger.Warning(ex, "Could not flush the Lemon Squeezy sunset marker to disk"); }
+        Logger.Information("Lemon Squeezy sunset reached: this license is now checked on this device only");
     }
 
     /// <summary>
@@ -1317,6 +1351,9 @@ public sealed class LicenseService
         // startup reconcile's CheckAsync heals it in one online validate.
         if (!BindingProofSatisfied())
             return LicenseStatus.GraceExpired;
+        // LIC-40: past the sunset no server can refresh the stamp, so a proven key with no verdict stays active.
+        if (IsSunsetReached(now))
+            return LicenseStatus.Activated;
 
         var lastValidatedUtc = GetLastValidatedUtc();
         if (lastValidatedUtc.HasValue && now - lastValidatedUtc.Value < RevalidationInterval)

@@ -458,8 +458,9 @@ public partial class ModelManagementViewModel : ObservableObject
             model.DownloadProgress = 0;
             model.ErrorMessage = "Download stalled. Check your connection and try again.";
         }
-        catch (HttpRequestException ex)
+        catch (Exception ex) when (Helpers.PreflightFaultLog.IsNetworkOrSourceFault(ex))
         {
+            // REL-62: also a socket/read failure, a rejected resume range or a short transfer.
             // Warning: download-source/network failures are environmental and fully
             // user-surfaced below — keep them out of Sentry events (Error+ forwards). LOG-1's
             // shape since NET-5c: type + message, never the object (its stack reached the file

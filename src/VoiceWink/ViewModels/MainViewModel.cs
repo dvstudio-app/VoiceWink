@@ -1,4 +1,4 @@
-using CommunityToolkit.Mvvm.ComponentModel;
+﻿using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
@@ -22,7 +22,7 @@ namespace VoiceWink.ViewModels;
 /// Main recording state machine.
 /// States: Idle → Starting → Recording → Transcribing → Done → Idle.
 /// </summary>
-public partial class MainViewModel : ObservableObject
+public partial class MainViewModel : ObservableObject, IRedoRetryHost
 {
     private static ILogger Logger => Log.ForContext<MainViewModel>();
 
@@ -144,19 +144,11 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty]
     private string _downloadModelName = "";
 
-    [ObservableProperty]
-    private bool _isRedoAvailable;
+    /// <summary>Whether the redo affordance is armed — <see cref="RedoCoordinator.IsRedoAvailable"/>, re-raised here.</summary>
+    public bool IsRedoAvailable => _redoCoordinator.IsRedoAvailable;
 
-    /// <summary>
-    /// Whether a failed transcription's retry affordance is armed (REL-12): a retained
-    /// WAV + <see cref="TranscriptionRetryContext"/> exist on the coordinator. Mirrors
-    /// <see cref="IsRedoAvailable"/>'s role for App.xaml.cs's PropertyChanged-driven
-    /// pill rendering. Flipped LAST in <see cref="ArmRetry"/> (after StatusText /
-    /// RetryStatusText / ArmedAffordance) so the availability-triggered snapshot is
-    /// always internally consistent.
-    /// </summary>
-    [ObservableProperty]
-    private bool _isRetryAvailable;
+    /// <summary>Whether the retry affordance is armed (REL-12) — <see cref="RedoCoordinator.IsRetryAvailable"/>, re-raised here.</summary>
+    public bool IsRetryAvailable => _redoCoordinator.IsRetryAvailable;
 
     /// <summary>
     /// Friendly name of the paste-target app captured at recording start / redo
@@ -209,56 +201,22 @@ public partial class MainViewModel : ObservableObject
 
     public DateTime? RecordingStartedAtUtc { get; private set; }
 
-    /// <summary>
-    /// Presentation tone of the armed redo pill: Success (green — everything worked),
-    /// Warning (amber — the paste was declined but the content is safely on the clipboard),
-    /// Error (red — the attempt actually failed). Set BEFORE <see cref="IsRedoAvailable"/> in
-    /// <see cref="ArmRedo"/> so App.xaml.cs's IsRedoAvailable-triggered snapshot always reads
-    /// a fresh tone; also raises its own PropertyChanged (App observes both — belt and braces
-    /// per the Codex final check).
-    /// </summary>
-    public MiniRecorderTone RedoTone
-    {
-        get => _redoTone;
-        private set => SetProperty(ref _redoTone, value);
-    }
-    private MiniRecorderTone _redoTone;
+    /// <summary>Tone of the armed redo pill — <see cref="RedoCoordinator.RedoTone"/>, re-raised here.</summary>
+    public MiniRecorderTone RedoTone => _redoCoordinator.RedoTone;
 
-    /// <summary>
-    /// Which affordance (redo/retry) armed MOST RECENTLY — the recency selector for
-    /// both the pill (App reads it on each <c>AffordanceArmed</c> event to publish the winner to
-    /// <c>MiniRecorderPresentationController</c>) and the redo-last hotkey routing when BOTH are
-    /// armed (a History-page redo can arm redo while a failed dictation's retry stays armed; a fixed
-    /// precedence is wrong in one direction or the other — Codex round-2/3). Plain property (no
-    /// PropertyChanged): App reads it inside the AffordanceArmed handler.
-    /// Written FIRST in each Arm method so an interior apply (affordance set,
-    /// availability not yet flipped) falls through to the benign VisibleState/Hidden
-    /// branches instead of rendering a half-armed pill.
-    /// </summary>
-    public ArmedAffordance ArmedAffordance { get; private set; }
+    /// <summary>Which affordance armed most recently — <see cref="RedoCoordinator.ArmedAffordance"/>.</summary>
+    public ArmedAffordance ArmedAffordance => _redoCoordinator.ArmedAffordance;
 
-    /// <summary>
-    /// The redo pill's OWN status text, captured at <see cref="ArmRedo"/> time. The
-    /// armed-affordance pill kinds must never render the shared <see cref="StatusText"/> —
-    /// an older armed affordance re-surfacing after the newer one clears would wear
-    /// whatever unrelated text was written since (Codex round-3). Plain property,
-    /// written before the availability flip.
-    /// </summary>
-    public string? RedoStatusText { get; private set; }
+    /// <summary>The redo pill's own text — <see cref="RedoCoordinator.RedoStatusText"/>.</summary>
+    public string? RedoStatusText => _redoCoordinator.RedoStatusText;
 
-    /// <summary>Retry counterpart of <see cref="RedoStatusText"/> — the error message
-    /// captured at <see cref="ArmRetry"/> time.</summary>
-    public string? RetryStatusText { get; private set; }
+    /// <summary>The retry pill's own text — <see cref="RedoCoordinator.RetryStatusText"/>.</summary>
+    public string? RetryStatusText => _redoCoordinator.RetryStatusText;
 
-    /// <summary>Tone of the retry pill (PRM-4): Error for real failures (REL-12
-    /// default), Warning for the echo-block retain — "possible echo" is a suspicion,
-    /// not a failure, and must render amber (owner UAT 2026-07-18). Written BEFORE
-    /// the <see cref="IsRetryAvailable"/> flip, like <see cref="RedoTone"/>.</summary>
-    public MiniRecorderTone RetryTone { get; private set; } = MiniRecorderTone.Error;
+    /// <summary>Tone of the retry pill — <see cref="RedoCoordinator.RetryTone"/>.</summary>
+    public MiniRecorderTone RetryTone => _redoCoordinator.RetryTone;
 
-    // Redo state (_lastRedoContext + dismiss timer) lives on RedoCoordinator now.
-    // IsRedoAvailable and RedoTone stay here because WinUI binding paths
-    // (App.xaml.cs) subscribe to this VM's PropertyChanged.
+    // REL-51: the affordance state lives on RedoCoordinator; the constructor re-raises its PropertyChanged here, where App subscribes.
 
     private string? _currentRecordingPath;
     private CancellationTokenSource? _transcriptionCts;
@@ -524,9 +482,7 @@ public partial class MainViewModel : ObservableObject
     /// <summary>REL-20: shows the two-choice dialog; null = cancelled. The token ends a stale slot wait (UI-5d).</summary>
     public event Func<CancellationToken, Task<Helpers.RedoChoice?>>? ShowRedoChoiceRequested;
 
-    // REL-20: the open AI picker's ticket (one picker at a time — the _enhancementPickerActive CAS).
-    private long _pickerGeneration;
-    private bool _pickerFromChooser;
+    private readonly RedoRetryController _redoRetry;
 
     // UI-5d: cancels a picker's wait for the dialog slot once its request has gone stale.
     private readonly Helpers.PickerWaitCancellation _pickerWait = new();
@@ -547,7 +503,7 @@ public partial class MainViewModel : ObservableObject
     /// Raised when the user taps Retry on a failed transcription (TRN-17). The handler shows
     /// <c>TranscriptionRetryOptionsDialog</c> and RETURNS the choice — the shape of
     /// <see cref="ShowImageOptionsPickerRequested"/>, not of <see cref="ShowModelPickerRequested"/>:
-    /// after the pick, <see cref="RetryTranscriptionAsync"/> must re-run REL-12's volatile guards
+    /// after the pick, <see cref="RedoRetryController.RetryTranscriptionAsync()"/> must re-run REL-12's volatile guards
     /// and consume the retained WAV itself, and moving that into App would put the guard order in
     /// the hub.
     ///
@@ -635,6 +591,8 @@ public partial class MainViewModel : ObservableObject
         _hotkeyService = hotkeyService;
         _appModeManager = appModeManager;
         _redoCoordinator = redoCoordinator;
+        // REL-51: App subscribes here, so the coordinator's IsRedoAvailable / IsRetryAvailable / RedoTone changes are re-raised inline.
+        _redoCoordinator.PropertyChanged += (_, e) => OnPropertyChanged(e);
         _wavLedger = wavLedger;
         _deviceLedger = deviceLedger;
         _lastRecording = lastRecording;
@@ -642,6 +600,11 @@ public partial class MainViewModel : ObservableObject
         _imageJob = imageJob;
         _voiceActivityDetection = voiceActivityDetection;
         _audioPreparation = audioPreparation;
+
+        // REL-51: built here from this view model's own instances, so nothing new is registered or looked up.
+        _redoRetry = new RedoRetryController(
+            this, _redoCoordinator, _lastRecording, _pickerWait, _redoFocusRetention, _focusSlot,
+            _settings, _referencePersistence, _enhancement, _historyWriter, _imageJob, _customVocabulary);
 
         // ERR-PERSIST controller refactor (2026-07-21): the pill's dismiss timing, pause/resume, and
         // dismissal all moved to MiniRecorderPresentationController (single owner). The VM no longer
@@ -768,6 +731,7 @@ public partial class MainViewModel : ObservableObject
             // the backstop when the release wins the race to this line).
             Logger.Information("Hotkey pressed during {State} — ignored (use stop button to cancel)", RecordingState);
             _hotkeyService.InvalidateRecordingGesture("hotkey ignored while pipeline busy");
+            _pendingPromptOverride = null; // PRM-10: this press records nothing, so its prompt must not reach the next dictation.
         }
         else if (RecordingState == RecordingState.Idle)
         {
@@ -817,98 +781,12 @@ public partial class MainViewModel : ObservableObject
     /// The message is routed to the PILL ONLY, via <see cref="EmitLicenseRefusalPill"/> — never to
     /// <see cref="StatusText"/>, which nothing recomputes and which therefore kept the refusal on
     /// screen after the user activated a license (LIC-29; that method's remarks carry the why).
-    /// <para>Fail-closed on exception: if the license check itself throws (settings IO
-    /// fault, fingerprint computation hiccup, etc.) we block the recording rather than
-    /// letting the gate fall through open. The user gets the generic
-    /// <see cref="LicenseStatusUnknownMessage"/> and the exception is logged so the
-    /// underlying issue is observable.</para>
+    /// <para>The check itself is the shared <see cref="LicenseGate.Allows"/> (LIC-43), fail-closed on a
+    /// throwing read; the Audio Transcribe page calls the same one.</para>
     /// </summary>
     private bool IsLicenseAllowingRecording(out string blockedMessage, out bool trialEnded)
     {
-        LicenseStatus status;
-        bool storedKeyExpired;
-        trialEnded = false;
-        try
-        {
-            status = _license.GetCachedStatus();
-            // Expired-key nuance (LIC-4): Invalid + a persisted-past LS expiry means "the
-            // key ran out" — the pill should say so instead of generic invalid-key
-            // copy. Only computed on the (rare) Invalid path, keeping the extra DPAPI read
-            // off the per-press hot path.
-            storedKeyExpired = status == LicenseStatus.Invalid && _license.IsStoredKeyExpired();
-            // Ended-trial nuance (LIC-21 PR A): Unlicensed + a free trial that ran out on this
-            // device is the state every ordinary user reaches without ever owning a key, and
-            // "License required" told them nothing about WHY. Read only on the blocked path.
-            trialEnded = status == LicenseStatus.Unlicensed && _license.HasFirstRunGraceEnded();
-        }
-        catch (Exception ex)
-        {
-            // Every press is refused while this throws, and the read is our own code (settings,
-            // DPAPI, fingerprint) — a defect by definition, so its cause reaches Sentry: Error the
-            // first time per exception type in this run, Warning after (2026-10-17; it was Warning
-            // only, so a PC whose license read failed was invisible).
-            Logger.Write(Helpers.SessionErrorBudget.LevelFor("license-gate-threw:" + ex.GetType().Name), ex,
-                "License gate: GetCachedStatus threw — failing closed and blocking recording");
-            blockedMessage = LicenseStatusUnknownMessage;
-            return false;
-        }
-
-        if (!LicenseService.IsRecordingBlocked(status))
-        {
-            blockedMessage = string.Empty;
-            return true;
-        }
-
-        blockedMessage = MessageForBlockedStatus(status, storedKeyExpired, trialEnded);
-        return false;
-    }
-
-    /// <summary>
-    /// Shared copy for "we can't tell what the license is" — the read threw, or a status
-    /// reached the gate that this switch doesn't classify. Both are the same situation to a
-    /// user (we don't know, go look), so they must not read as two different problems.
-    /// </summary>
-    private const string LicenseStatusUnknownMessage = "License status unknown — open the License page";
-
-    /// <summary>
-    /// Map a blocked <see cref="LicenseStatus"/> to a user-visible message for the gate.
-    /// Extracted as <c>internal static</c> so unit tests can pin the classification
-    /// without instantiating a full <see cref="MainViewModel"/> (which carries 20
-    /// constructor dependencies). The default branch is a loud log — a new
-    /// <see cref="LicenseStatus"/> added without updating this switch surfaces the
-    /// gap in production logs rather than silently falling through to generic copy.
-    /// </summary>
-    internal static string MessageForBlockedStatus(LicenseStatus status, bool storedKeyExpired = false, bool trialEnded = false)
-    {
-        switch (status)
-        {
-            // The free trial ends as Unlicensed (LIC-21: the local window is the only try path), so
-            // the trialEnded flag is what turns the generic line into the reason (PR A).
-            case LicenseStatus.Unlicensed:
-                return trialEnded
-                    ? "Your free trial has ended — open the License page"
-                    : "License required — open the License page";
-            // GraceExpired covers both "offline too long" and "cache aged out on a freshly-
-            // launched session before reconcile finishes" — keep the copy neutral so it's
-            // not misleading in the second case.
-            case LicenseStatus.GraceExpired:
-                return "License needs revalidation — open the License page";
-            // Expired keys collapse to Invalid (LIC-4, no extra enum state) — the
-            // storedKeyExpired flag restores the honest explanation on the blocked path. It names
-            // the KEY, not the free trial: since LIC-21 the free trial is the local window, which
-            // ends as Unlicensed above, while an expiring key is a refunded one or an old trial key.
-            case LicenseStatus.Invalid:
-                return storedKeyExpired
-                    ? "Your license key has expired — open the License page"
-                    : "License invalid — open the License page";
-            case LicenseStatus.DisabledReadOnly:
-                return "License disabled — open the License page";
-            default:
-                // A status this switch does not classify is a missing arm — our defect (2026-10-17).
-                Logger.Write(Helpers.SessionErrorBudget.LevelFor("license-gate-unclassified:" + status),
-                    "License gate: unclassified blocked status {Status} — using generic message", status);
-                return LicenseStatusUnknownMessage;
-        }
+        return LicenseGate.Allows(_license, out blockedMessage, out trialEnded);
     }
 
     /// <summary>
@@ -1051,6 +929,7 @@ public partial class MainViewModel : ObservableObject
         if (RecordingState == RecordingState.Starting)
         {
             _activeAppModeConfig = null; // Clear App Mode override on cancel
+            _pendingPromptOverride = null; // PRM-10: a start cancelled before recording must not hand its prompt to the next one.
             ClearRedoState();
             MarkTerminalPresentation(); // IMG-BG epoch fence — terminal presentation
             RecordingState = RecordingState.Idle;
@@ -1113,37 +992,21 @@ public partial class MainViewModel : ObservableObject
     /// availability flags, start (or PERSIST) the dismiss timer. Lifetime follows the tone via
     /// <see cref="MiniRecorderTimings.DeadlineFor"/>: Success and Warning both 10 s, Error = no timer
     /// (the pill persists with a corner × — ERR-PERSIST 2026-07-20).
-    /// ORDER MATTERS: <see cref="RedoTone"/> is set BEFORE <see cref="IsRedoAvailable"/>
-    /// so App.xaml.cs's availability-triggered snapshot never reads a stale tone.
+    /// ORDER MATTERS: the claims, context, text, tone and availability writes are
+    /// <see cref="RedoCoordinator.ArmRedo"/>'s, in that order.
     /// </summary>
     private void ArmRedo(RedoContext context, MiniRecorderTone tone)
     {
         // IMG-BG: an arm IS a terminal presentation — a pending image completion older than
         // this arm must never later overwrite it (epoch fence, Codex plan rounds 2–3).
         MarkTerminalPresentation();
-        // ENH-6e claim-before-publish: the armed live claims must exist before any
-        // observer can reach the context — a history delete racing this arm would
-        // otherwise delete a reference copy out from under the just-armed redo.
-        _referencePersistence.SetArmedLiveReferences(PathsOf(context.References));
-        _redoCoordinator.LastContext = context;
-        // Recency + per-slot text FIRST (plain properties, no PropertyChanged), then
-        // tone, then availability — every interior apply the two observable writes
-        // trigger sees either a not-yet-armed redo (benign fallthrough) or the fully
-        // consistent final state (REL-12 / Codex round-3).
-        ArmedAffordance = ArmedAffordance.Redo;
-        RedoStatusText = StatusText;
-        RedoTone = tone;
-        IsRedoAvailable = true;
+        _redoCoordinator.ArmRedo(context, StatusText, tone);
         // AffordanceArmed fires on EVERY arm (order: state/text/tone/availability set FIRST so App reads
         // a consistent snapshot). App (re)publishes the controller affordance from ArmedAffordance —
         // this covers a re-arm while IsRedoAvailable was already true, which no availability transition
         // would signal. The controller owns the pill's lifetime + its pause behind an image job.
         AffordanceArmed?.Invoke();
     }
-
-    /// <summary>ENH-6f: project a reference-selection list to its paths for the claims registry.</summary>
-    private static IReadOnlyList<string?>? PathsOf(IReadOnlyList<ReferenceImageSelection>? references)
-        => references?.Select(r => r.Path).ToArray();
 
     /// <summary>
     /// A user-initiated BULK history deletion committed — retire an armed redo whose
@@ -1161,24 +1024,11 @@ public partial class MainViewModel : ObservableObject
     /// <see cref="ClearRedoState"/> is redo-only by design (REL-12). Returns the paths
     /// BEFORE clearing, because after the clear the context is gone. UI-thread only.</para>
     /// </summary>
-    /// <summary>The scope-match rule, extracted pure so the matrix is test-pinned:
-    /// "Delete images" must never retire an armed TEXT redo (and vice versa); an
-    /// unknown/future scope retires nothing rather than something.</summary>
-    internal static bool BulkDeleteScopeMatchesArmedRedo(
-        Services.Data.TranscriptionHistoryService.BulkDeleteScope scope, bool armedWasImageGeneration)
-        => scope switch
-        {
-            Services.Data.TranscriptionHistoryService.BulkDeleteScope.All => true,
-            Services.Data.TranscriptionHistoryService.BulkDeleteScope.Images => armedWasImageGeneration,
-            Services.Data.TranscriptionHistoryService.BulkDeleteScope.Text => !armedWasImageGeneration,
-            _ => false,
-        };
-
     internal IReadOnlyList<string> RetireRedoForBulkHistoryDelete(
         Services.Data.TranscriptionHistoryService.BulkDeleteScope scope)
     {
         List<string>? retired = null;
-        var coversImages = BulkDeleteScopeMatchesArmedRedo(scope, armedWasImageGeneration: true);
+        var coversImages = RedoCoordinator.BulkDeleteScopeMatchesArmedRedo(scope, armedWasImageGeneration: true);
 
         // The BLUNT wipe rule (owner decision 2026-07-29 — see the plan trail's
         // 12-owner-decision file): discard the pending completion UNCONDITIONALLY and
@@ -1192,7 +1042,7 @@ public partial class MainViewModel : ObservableObject
         {
             if (_pendingImageCompletion is { } pending)
             {
-                CollectReferencePaths(ref retired, pending.RedoContext.References);
+                RedoCoordinator.CollectReferencePaths(ref retired, pending.RedoContext.References);
                 _pendingImageCompletion = null;
                 pending.Dispose();
                 Logger.Information(
@@ -1201,74 +1051,24 @@ public partial class MainViewModel : ObservableObject
         }
 
         // LAI-32: the late AI version belongs to a text row this delete covers.
-        if (BulkDeleteScopeMatchesArmedRedo(scope, armedWasImageGeneration: false))
+        if (RedoCoordinator.BulkDeleteScopeMatchesArmedRedo(scope, armedWasImageGeneration: false))
             RetireFirstUseFollowUp();
 
-        var armed = _redoCoordinator.LastContext;
-        if (armed != null && BulkDeleteScopeMatchesArmedRedo(scope, armed.WasImageGeneration))
-        {
-            var before = retired?.Count ?? 0;
-            CollectReferencePaths(ref retired, armed.References);
-            ClearRedoState();
-            Logger.Information(
-                "Retired the armed redo after a bulk history delete ({Scope}); released {Count} reference claim(s)",
-                scope, (retired?.Count ?? 0) - before);
-        }
-
-        // UI-5d: a redo picker or chooser on History content this delete covers is stale, keyed on its own context.
-        if (_pickerWait.TripRedoPicker(isImage => BulkDeleteScopeMatchesArmedRedo(scope, isImage)))
-        {
-            _redoCoordinator.InvalidatePending();
-            Logger.Information("Cancelled a redo picker or chooser after a bulk history delete ({Scope})", scope);
-        }
+        _redoRetry.RetireRedoForBulkHistoryDelete(scope, ref retired);
 
         return (IReadOnlyList<string>?)retired ?? Array.Empty<string>();
     }
 
-    private static void CollectReferencePaths(
-        ref List<string>? into, IReadOnlyList<ReferenceImageSelection>? references)
-    {
-        if (references == null) return;
-        foreach (var reference in references)
-        {
-            if (!string.IsNullOrWhiteSpace(reference.Path))
-                (into ??= new List<string>()).Add(reference.Path);
-        }
-    }
-
     /// <summary>
-    /// Clear all REDO state: coordinator context + redo timer, observable flags.
+    /// Clear all REDO state: coordinator context + claims, observable flags
+    /// (<see cref="RedoCoordinator.ClearRedo"/> owns the write order).
     /// Deliberately redo-only (REL-12): History-page redo flows (picker cancel, redo
     /// start) route here and must never tear down an armed retry — retry teardown is
     /// <see cref="ClearRetryState"/>, called from exactly three places.
     /// </summary>
     private void ClearRedoState()
     {
-        _redoCoordinator.Clear();
-        // ENH-6e: the armed context is gone — release its live claims (the release
-        // cleanup deletes a reference copy only when no row and no other claim —
-        // e.g. an in-flight redo's lease — still references it).
-        _referencePersistence.SetArmedLiveReferences(null);
-        // Write order is load-bearing (zombie pill №2, 2026-07-11): each observable
-        // write triggers an INLINE window re-render via App's PropertyChanged handler,
-        // so the redo affordance must be retired BEFORE the tone resets — the old
-        // order (RedoTone first) exposed a snapshot (IsRedoAvailable=true,
-        // RedoTone=Success, stale RedoStatusText) that rendered a green pill still
-        // wearing the previous failure's error text. Mirror of ArmRedo's deliberate
-        // tone-BEFORE-availability order: arming reveals last, teardown retires first.
-        if (ArmedAffordance == ArmedAffordance.Redo)
-        {
-            // Clearing redo re-exposes a still-armed retry as the recency winner (App's
-            // RetireAffordance(Redo, fallback: retry) surfaces it on the controller); else None.
-            ArmedAffordance = _redoCoordinator.LastRetryContext != null
-                ? ArmedAffordance.Retry
-                : ArmedAffordance.None;
-        }
-        // IsRedoAvailable last: App observes the true→false transition and calls
-        // controller.RetireAffordance(Redo, IsRetryAvailable ? retry-fallback : null).
-        IsRedoAvailable = false;
-        RedoStatusText = null;
-        RedoTone = MiniRecorderTone.Success;
+        _redoCoordinator.ClearRedo();
     }
 
     /// <summary>
@@ -1280,28 +1080,22 @@ public partial class MainViewModel : ObservableObject
     /// the default Error retry pill PERSISTS with a corner × (ERR-PERSIST); the PRM-4 echo-block
     /// Warning and a user-cancel Warning keep the timed attention lifetime.
     /// </summary>
-    private void ArmRetry(TranscriptionRetryContext context, MiniRecorderTone tone = MiniRecorderTone.Error)
+    /// <param name="statusText">The pill text when it is not <see cref="StatusText"/>: a re-arm keeps the original failure's text (REL-59).</param>
+    private void ArmRetry(TranscriptionRetryContext context, MiniRecorderTone tone = MiniRecorderTone.Error, string? statusText = null)
     {
         MarkTerminalPresentation(); // IMG-BG epoch fence — see ArmRedo
-        _redoCoordinator.LastRetryContext = context;
-        ArmedAffordance = ArmedAffordance.Retry;
-        RetryTone = tone;           // BEFORE the availability flip — see RedoTone ordering
-        RetryStatusText = StatusText;
-        IsRetryAvailable = true;
+        _redoCoordinator.ArmRetry(context, tone, statusText ?? StatusText);
         // Fires on every arm — App (re)publishes from ArmedAffordance; covers a re-arm while already
         // available (Codex r2 #1). See ArmRedo.
         AffordanceArmed?.Invoke();
     }
 
     /// <summary>
-    /// Explicit retry teardown (REL-12). EXACTLY two callers: recording start
-    /// (<paramref name="deleteWav"/> = true — a new recording supersedes the retained
-    /// failure) and the retry entry point (false — WAV ownership transfers to the
-    /// retry pipeline run). Shutdown does NOT come through here — both exit paths
-    /// drain the <see cref="RetainedWavLedger"/> from DI directly. The WAV delete is
-    /// fire-and-forget — recording start is the latency-sensitive hotkey path and
-    /// must not pay synchronous file IO; the ledger keeps the path tracked until the
-    /// delete is CONFIRMED, so an exit racing the async delete still drains it.
+    /// Explicit retry teardown (REL-12): clears the affordance, never the WAV. Callers: recording
+    /// start (which holds the context and disposes its WAV only once no failed start can need it
+    /// back — REL-59, <see cref="DisposeSupersededRetryWav"/>) and the retry entry point (WAV
+    /// ownership transfers to the retry pipeline run). Shutdown does NOT come through here — both
+    /// exit paths drain the <see cref="RetainedWavLedger"/> from DI directly.
     ///
     /// <para><b>Since TRN-17 this is no longer "the" double-invocation guard</b> — that role now
     /// splits three ways and the old single-sentence claim would be false. The
@@ -1309,22 +1103,20 @@ public partial class MainViewModel : ObservableObject
     /// confirm→pipeline leg, and <c>_stopSingleFlight</c> in <c>StopAndTranscribeAsync</c> is the
     /// real backstop for two overlapping stops.</para>
     /// </summary>
-    private void ClearRetryState(bool deleteWav)
+    private void ClearRetryState()
     {
-        var wavPath = _redoCoordinator.LastRetryContext?.WavPath;
         _redoCoordinator.ClearRetry();
-        RetryStatusText = null;
-        if (ArmedAffordance == ArmedAffordance.Retry)
-            ArmedAffordance = _redoCoordinator.LastContext != null
-                ? ArmedAffordance.Redo
-                : ArmedAffordance.None;
-        IsRetryAvailable = false;
-
-        if (deleteWav && wavPath != null)
-            // REL-17: the superseded retained WAV honors the keep-recordings setting too.
-            RetainedWavDisposal.DisposeInBackground(
-                wavPath, _wavLedger, _settings.GetBool(AppDefaults.KeepRecordingsForDebug, false), "superseded");
     }
+
+    /// <summary>REL-20: whether the Redo last hotkey can reach a kept recording — the hook's own rule, an unparsable string is no hotkey.</summary>
+    private bool IsRedoLastHotkeyBound()
+        => Helpers.HotkeyBinding.TryParse(_settings.GetString(AppDefaults.RedoLastHotkeyModifier, ""), out _, out _);
+
+    /// <summary>A new recording supersedes the retained failure: fire-and-forget, never sync IO on the hotkey path; the
+    /// ledger keeps the path until the delete is confirmed (REL-12; REL-17 honours keep-recordings).</summary>
+    private void DisposeSupersededRetryWav(string wavPath)
+        => RetainedWavDisposal.DisposeInBackground(
+            wavPath, _wavLedger, _settings.GetBool(AppDefaults.KeepRecordingsForDebug, false), "superseded");
 
     /// <summary>
     /// REL-17 executor for <see cref="Helpers.RecordingEndDisposition.RetainForDebug"/>:
@@ -1454,8 +1246,8 @@ public partial class MainViewModel : ObservableObject
         public required string? LastTranscriptionText { get; init; }
         public required int? HistoryId { get; init; }
         /// <summary>True (success) assigns HistoryId even when null — the success paths
-        /// deliberately clear a stale id when history is disabled; failure keeps the
-        /// only-when-present semantics of the failure paths.</summary>
+        /// deliberately clear a stale id when history is disabled; false (failure or
+        /// partial) assigns nothing, so the id stays with the text it names (HIS-22).</summary>
         public required bool AssignHistoryIdUnconditionally { get; init; }
         /// <summary>HIS-4 blunt wipe rule (owner decision 2026-07-29):
         /// <see cref="_imageHistoryWipeStamp"/> captured ONCE when this completion's job
@@ -1551,7 +1343,7 @@ public partial class MainViewModel : ObservableObject
 
     /// <summary>
     /// LNC-11: the recording gate's once-per-session automatic navigation. Only the hotkey/record
-    /// path calls this (the two image-generation gates emit their pill and return — a History redo
+    /// path calls this (the picker, redo and Retry gates emit their pill and return — a History redo
     /// is not the moment the trial ends under the user's hands); only a TRIAL-ENDED refusal claims.
     /// </summary>
     private void RequestLicensePageOnFirstTrialEndBlock(bool trialEnded)
@@ -1825,9 +1617,8 @@ public partial class MainViewModel : ObservableObject
             // is cosmetic and self-healing: Home may point at a deleted row until the
             // next dictation or delete (whose own sync clears it). Do not re-add without
             // solving the publication-versioning problem at its source.
+            // HIS-22: the id moves only with the text, so a failure row never stands for an older dictation.
             if (pending.AssignHistoryIdUnconditionally)
-                _lastTranscriptionHistoryId = pending.HistoryId;
-            else if (pending.HistoryId.HasValue)
                 _lastTranscriptionHistoryId = pending.HistoryId;
 
             StatusText = pending.StatusText;
@@ -2404,590 +2195,18 @@ public partial class MainViewModel : ObservableObject
             failedPersist.FreshCopyClaim);
     }
 
-    /// <summary>
-    /// Public wrapper for ClearRedoState. Called from App.xaml.cs when the model picker
-    /// dialog is cancelled or cannot show models.
-    /// </summary>
-    public void ClearRedoStatePublic()
-    {
-        ClearRedoState();
-        // If the redo picker was cancelled after capturing UIA focus, there will be no
-        // RedoEnhancementAsync finally block to release the borrowed element.
-        ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-        // PST-11: same reasoning for the retained recording element — the redo was abandoned, so
-        // its finally will never run. Note this is the PUBLIC wrapper (picker cancel / no models),
-        // NOT ClearRedoState itself: that one runs at redo START, before the paste that needs the
-        // element, and releasing there would ship the whole feature as a silent no-op.
-        _redoFocusRetention.Release();
-        // Zombie-pill guard (2026-07-11 incident): opening the picker STOPPED the redo
-        // dismiss timer, so after a cancel nothing else will ever hide the pill — and
-        // the rehydration decision maps visible+idle+unarmed to VisibleState, not
-        // Hidden. The cancel itself must dismiss the pill when nothing owns it.
-        if (ShouldHideOrphanedPill(RecordingState, ArmedAffordance, IsMiniRecorderVisible))
-            IsMiniRecorderVisible = false;
-    }
-
-    /// <summary>REL-20: the AI picker's confirm. A recording started (or the pill dismissed) while
-    /// it was open makes it stale: the captured target is released and nothing else changes.</summary>
+    // REL-51: the redo and retry flows live in RedoRetryController; these are its entry points for App and the History page.
     public Task ConfirmModelPickerAsync(string modelId, AIProvider? providerOverride, RedoContext ctx)
-    {
-        _pickerWait.EndRedoPicker(); // UI-5d: the dialog has answered; a later trip must not reach the redo it starts
-        if (!_redoCoordinator.IsCurrent(_pickerGeneration))
-        {
-            Logger.Information("AI picker confirmed after its request went stale — abandoning");
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            return Task.CompletedTask;
-        }
-        // The chooser's re-run arms a new redo; it stays paired with the held recording, so ↻ keeps the chooser.
-        var heldWav = _pickerFromChooser ? _lastRecording.Current?.WavPath : null;
-        return RedoEnhancementAsync(modelId, providerOverride, ctx, heldWav);
-    }
+        => _redoRetry.ConfirmModelPickerAsync(modelId, providerOverride, ctx);
 
-    /// <summary>REL-20: pairs the redo just armed with the held recording it re-ran, if still held.</summary>
-    private void PairChooserRedo(string? heldWav)
-    {
-        if (heldWav != null && _redoCoordinator.LastContext is { } redo)
-            _lastRecording.PairIfHeld(heldWav, redo);
-    }
+    public void CancelModelPicker() => _redoRetry.CancelModelPicker();
 
-    /// <summary>REL-20: the AI picker's cancel (or no root / no models / a fault). Backing out of the
-    /// chooser's second step, or a stale picker, changes nothing but the captured target.</summary>
-    public void CancelModelPicker()
-    {
-        _pickerWait.EndRedoPicker(); // UI-5d
-        if (_pickerFromChooser || !_redoCoordinator.IsCurrent(_pickerGeneration))
-        {
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            return;
-        }
-        ClearRedoStatePublic();
-    }
+    public Task RedoOrRetryLastAsync() => _redoRetry.RedoOrRetryLastAsync();
 
-    /// <summary>
-    /// Pure rule for the picker-cancel teardown: hide the pill iff it is visible with
-    /// nothing left to own it — pipeline idle AND no armed affordance (a retry that
-    /// took the surface over stays; an active pipeline's state always wins). The
-    /// App-side transient error pill is unaffected by the resulting visibility flip:
-    /// <c>MiniRecorderLifecycleState.DecideRehydration</c> checks ActiveError BEFORE
-    /// visibility, so an unexpired error keeps rendering.
-    /// (2026-07-11 zombie-pill incident №1: error redo pill → picker opened → timer
-    /// stopped → cancel cleared state but nothing hid the window → a permanently
-    /// visible, success-toned redo button with a null context.)
-    /// The dead-redo-click sweep in <see cref="RequestModelPicker"/> deliberately does
-    /// NOT use this predicate since zombie №2 (2026-07-11): the visibility conjunct
-    /// reads the ViewModel flag, and that flag being desynced (false while the window
-    /// shows) is exactly the state the click-time sweep must recover from — the click
-    /// itself is the visibility evidence there.
-    /// </summary>
-    internal static bool ShouldHideOrphanedPill(
-        RecordingState recordingState,
-        ArmedAffordance armedAffordance,
-        bool isMiniRecorderVisible)
-        => recordingState == RecordingState.Idle
-           && armedAffordance == ArmedAffordance.None
-           && isMiniRecorderVisible;
+    public void DiscardLastRecording() => _redoRetry.DiscardLastRecording();
 
-    /// <summary>
-    /// Re-run transcription from the failure-retained WAV (REL-12). Entered from the
-    /// retry pill's button and from the redo-last hotkey (via
-    /// <see cref="RedoOrRetryLastAsync"/>). Re-reads CURRENT settings (keys, global
-    /// model, vocabulary) so fix-key / switch-provider works; the failed attempt's
-    /// App-Mode overrides ride the context (matching what a fresh recording in the
-    /// same target app would resolve). Guard order matters: the update-apply refusal
-    /// leaves the retry ARMED (the user can retry after the update restart is
-    /// declined... the retained WAV is drained at update-quit either way), while the
-    /// missing-file case tears it down.
-    ///
-    /// <para><b>TRN-17: this now opens a picker first</b> — model + recognition language, for this
-    /// re-run only. Three consequences worth stating here rather than only at the sites: the paste
-    /// target and focus element are captured BEFORE the dialog (showing it foregrounds VoiceWink,
-    /// and the capture is <c>GetForegroundWindow</c>); the volatile guards run TWICE, because the
-    /// dialog is open for an unbounded time and a recording started under it deletes this WAV; and
-    /// a CANCEL deliberately changes nothing at all.</para>
-    /// </summary>
-    public Task RetryTranscriptionAsync() => RetryTranscriptionAsync(RetrySource.Failure, targetAlreadyCaptured: false);
+    public void RequestNewImageGeneration() => _redoRetry.RequestNewImageGeneration();
 
-    /// <summary>REL-20: which retained recording a transcription re-run reads.</summary>
-    internal enum RetrySource { Failure, LastRecording }
-
-    /// <param name="targetAlreadyCaptured">The chooser captured the paste target before its own
-    /// dialog; every return before the confirm then releases that capture (REL-20).</param>
-    internal async Task RetryTranscriptionAsync(RetrySource source, bool targetAlreadyCaptured)
-    {
-        var fromFailure = source == RetrySource.Failure;
-        void ReleaseChooserCapture()
-        {
-            if (targetAlreadyCaptured) ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-        }
-        // REL-20: a failure retry gives up its slot; the last recording is discarded (the file is gone).
-        void DropMissingRecording()
-        {
-            if (fromFailure) ClearRetryState(deleteWav: false);
-            else _lastRecording.Discard("missing");
-        }
-
-        var ctx = fromFailure ? _redoCoordinator.LastRetryContext : _lastRecording.Current;
-        if (ctx == null)
-        {
-            Logger.Information(fromFailure
-                ? "Retry requested but no retry context is armed"
-                : "Transcribe-again requested but no recording is kept");
-            ReleaseChooserCapture();
-            return;
-        }
-        var held = ctx;
-
-        if (App.IsExclusiveMaintenanceActive())
-        {
-            const string updateMsg = "Update in progress — please wait";
-            Logger.Information("Retry blocked: an update is being applied.");
-            // A transient maintenance refusal, not a failure — a Warning auto-hides so it can't
-            // linger indefinitely if the apply ends without another pill (Codex review 2026-07-20).
-            ReleaseChooserCapture();
-            EmitMiniRecorderError(updateMsg, MiniRecorderTone.Warning);
-            return;
-        }
-
-        if (RecordingState != RecordingState.Idle)
-        {
-            Logger.Information("Retry blocked — pipeline is busy (state={State})", RecordingState);
-            ReleaseChooserCapture();
-            return;
-        }
-
-        // A retry is user work like a recording or an Audio Transcribe start: a speech speed check
-        // for this retry's own model would otherwise hold the model while the retry queues behind
-        // its decode (Kimi diff round). The prepare below offers the check again later.
-        Services.Transcription.SpeechSpeedCheck.Current?.CancelForUserWork();
-
-        // Moved AHEAD of ClearRetryState by TRN-17 (it used to sit just after). Same observable
-        // outcome — torn down, Error pill — only earlier, because there is now a dialog in
-        // between and opening one over a recording that no longer exists is a dead end.
-        if (!File.Exists(ctx.WavPath))
-        {
-            Logger.Warning("Retry requested but the retained recording is gone");
-            ReleaseChooserCapture();
-            DropMissingRecording();
-            EmitMiniRecorderError("Recording no longer available", MiniRecorderTone.Error);
-            return;
-        }
-
-        // NET-7: resolved here, ahead of the runnable list, because the list now offers this
-        // model when it still has to download.
-        var attemptModel = Helpers.RetryAttemptResolution.Model(
-            userPick: ctx.UserModelPick,
-            appModeOverride: ctx.ModelOverride,
-            globalSelectedModel: _settings.GetString(
-                AppDefaults.SelectedModelName, AppDefaults.DefaultWhisperModel));
-
-        // TRN-17: what this retry COULD run with, decided before the dialog slot is taken so a
-        // refusal never holds it.
-        //
-        // In its own try because it is the one leg here that touches the filesystem
-        // (GetDownloadedModels enumerates the Models directory) and the one that can throw from a
-        // catalogue fault (TryResolve throws when two runtimes claim a name). This whole method is
-        // fire-and-forget from the pill, so an escaping exception would be swallowed with nothing
-        // logged and no pill (both diff reviewers).
-        IReadOnlyList<TranscriptionModelInfo> runnable;
-        try
-        {
-            // Health, not ownership: a downloaded Parakeet on a build with the lever off (or a
-            // CPU under its floor) is installed and cannot run, and PrepareOutcome.Unavailable
-            // only arrives after the user has picked it.
-            Func<TranscriptionModelInfo, bool> isHealthy =
-                m => _localModels.TryResolve(m.Name)?.Runtime.IsAvailable ?? false;
-            runnable = Helpers.RunnableTranscriptionModels.WithRetryTarget(
-                Helpers.RunnableTranscriptionModels.Resolve(
-                    _modelDownloader.GetDownloadedModels(), _transcriptionRegistry.HasKeyFor, isHealthy),
-                attemptModel,
-                isHealthy);
-        }
-        catch (Exception ex)
-        {
-            Logger.Error(ex, "Could not determine which transcription models can run — retry stays armed");
-            ReleaseChooserCapture();
-            EmitMiniRecorderError("Couldn't list transcription models", MiniRecorderTone.Warning);
-            return;
-        }
-
-        if (runnable.Count == 0)
-        {
-            // A TRANSIENT refusal, so Warning — the house rule the maintenance refusal above
-            // follows for the same reason. An Error pill PERSISTS until dismissed
-            // (MiniRecorderTimings.DeadlineFor), and it would sit over the still-armed Retry
-            // button, which is the user's route back once they add a key or download a model.
-            // (An earlier revision used Error and claimed parity with the maintenance refusal —
-            // which is Warning. Kimi caught the comment asserting the opposite of the code.)
-            Logger.Warning("Retry blocked — no transcription model can run (nothing runnable, no API key)");
-            ReleaseChooserCapture();
-            EmitMiniRecorderError("No transcription model available", MiniRecorderTone.Warning);
-            return;
-        }
-
-        // One ContentDialog per XamlRoot, so this shares the enhancement picker's gate. Taken
-        // BEFORE any state mutation, for the reason recorded at the field: by the time a
-        // second entrant could be refused downstream it has already overwritten the focus and
-        // target state the OPEN dialog still owns.
-        if (Interlocked.CompareExchange(ref _enhancementPickerActive, 1, 0) != 0)
-        {
-            Logger.Information("Retry picker request ignored — another dialog is open");
-            ReleaseChooserCapture();
-            return;
-        }
-
-        TranscriptionRetrySelection? selection;
-        var waitToken = _pickerWait.Begin(onLastRecording: !fromFailure);
-        try
-        {
-            // Recency (REL-12): opening the retry picker IS the user's most recent intent, so the
-            // redo-last hotkey routes here and then no-ops on the CAS above rather than launching
-            // the OTHER affordance behind the open dialog. IsRetryAvailable stays true — unlike
-            // the redo path, nothing here is hiding a pill. A last-recording re-run arms nothing.
-            if (fromFailure) ArmedAffordance = ArmedAffordance.Retry;
-
-            // Capture BEFORE the dialog: showing it calls RestoreMainWindow(), and the capture is
-            // GetForegroundWindow() (TRN-17). The chooser has already done this (REL-20).
-            if (!targetAlreadyCaptured) CapturePickerPasteTarget(ctx.TargetWindow);
-
-            var attemptLanguage = Helpers.RetryAttemptResolution.Language(
-                userPick: ctx.UserLanguagePick,
-                capturedLanguage: ctx.LanguageOverride,
-                globalLanguage: _settings.GetString(AppDefaults.SelectedLanguage, "auto"));
-
-            var handler = ShowTranscriptionRetryPickerRequested;
-            if (handler == null)
-            {
-                // Unreachable in production (App subscribes at startup); reached by tests and by a
-                // teardown race. Retrying with today's semantics beats a dead pill — the owner's
-                // "always open the dialog" rule is about the shipped path, not about refusing to
-                // work when the UI layer is gone.
-                Logger.Warning("No retry picker handler — retrying with the current settings");
-                selection = null;
-            }
-            else
-            {
-                selection = await handler.Invoke(new TranscriptionRetryPickerRequest(
-                    Models: runnable,
-                    PreselectedModelName: Helpers.RunnableTranscriptionModels.Preselect(runnable, attemptModel),
-                    RequestedModelDisplayName: Helpers.ModelDisplayName.Resolve(attemptModel),
-                    PreselectedLanguage: attemptLanguage), waitToken);
-
-                if (selection == null)
-                {
-                    // CANCEL DOES NOTHING, and that asymmetry with the redo picker's
-                    // ClearRedoStatePublic() is deliberate — do not "fix" it by adding a teardown,
-                    // which would destroy the user's only copy of the recording. The redo cancel
-                    // exists because opening THAT picker stops the redo dismiss timer, so nothing
-                    // else would ever hide its pill (the 2026-07-11 zombie-pill incident). This
-                    // picker stops no timer: an Error-tone retry pill is UntilDismissed.
-                    //
-                    // Residual, same as the redo picker's: a WARNING-tone retry pill (echo block,
-                    // no-speech block) is TimedVisible 10 s, so a dialog left open longer lets it
-                    // auto-dismiss; the retry stays armed and reachable via the redo-last hotkey.
-                    Logger.Information("Retry picker cancelled — retry stays armed");
-                    ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-                    return;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            // The pill path is fire-and-forget (App discards the task), so an escaping exception
-            // is a real surface. Treated as a cancel: armed, WAV intact, capture released.
-            Logger.Error(ex, "Retry picker failed — retry stays armed");
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            return;
-        }
-        finally
-        {
-            _pickerWait.End(waitToken);
-            Interlocked.Exchange(ref _enhancementPickerActive, 0);
-        }
-
-        // OWNERSHIP FIRST, ahead of every other post-dialog guard. The dialog was open for an
-        // unbounded time; a recording started under it clears this retry and, if it fails, arms a
-        // DIFFERENT one. Everything below acts on shared state — the retry slot, the paste target,
-        // the focus slot — so a stale completion must touch none of it.
-        //
-        // File.Exists is NOT a freshness check and cannot stand in for this (Codex diff review):
-        // ClearRetryState's delete is fire-and-forget on a thread pool task, so our WAV can still
-        // be on disk while a newer retry owns the slot. Clearing then would retire the user's most
-        // recent failed dictation, and proceeding would run our audio against the newer retry's
-        // paste target. Identity, not value equality — a re-armed value-equal context is a
-        // different arming.
-        if (!(fromFailure
-                ? ReferenceEquals(_redoCoordinator.LastRetryContext, held)
-                : ReferenceEquals(_lastRecording.Current, held)))
-        {
-            Logger.Information("Retry picker completed for a superseded retry — abandoning");
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            return;
-        }
-
-        // Re-run the VOLATILE guards: all three can have changed while the dialog was open (the
-        // RedoEnhancementAsync precedent). The File.Exists re-check is not redundant with the one
-        // before the dialog — a recording started under it deletes this very WAV.
-        if (App.IsExclusiveMaintenanceActive())
-        {
-            Logger.Information("Retry blocked after the picker: an update is being applied.");
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            EmitMiniRecorderError("Update in progress — please wait", MiniRecorderTone.Warning);
-            return;
-        }
-
-        if (RecordingState != RecordingState.Idle)
-        {
-            Logger.Information("Retry blocked after the picker — pipeline is busy (state={State})", RecordingState);
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            return;
-        }
-
-        if (!File.Exists(ctx.WavPath))
-        {
-            Logger.Warning("The retained recording went away while the retry picker was open");
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            DropMissingRecording();
-            EmitMiniRecorderError("Recording no longer available", MiniRecorderTone.Error);
-            return;
-        }
-
-        // REL-20: the slot hands the recording over only while it still holds this exact context
-        // (read before the copy below); the run's own end-of-life disposition then decides its fate.
-        if (!fromFailure && !_lastRecording.TryTake(held))
-        {
-            Logger.Information("Transcribe-again completed for a superseded recording — abandoning");
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            return;
-        }
-
-        if (selection != null)
-            ctx = ctx with { UserModelPick = selection.ModelName, UserLanguagePick = selection.Language };
-
-        // REL-20: a re-run of delivered text never sends Enter, like an AI redo (no second chat message).
-        if (!fromFailure)
-            ctx = ctx with { WasPushToTalk = false };
-
-        // Hand the Redo-owned capture to the run that consumes it: the pipeline's finally does an
-        // owner-scoped Release(Recording), which would not free a Redo-owned slot.
-        _focusSlot.AdoptForRecording();
-
-        // Double-invocation guard for the confirm→pipeline leg; the WAV's ownership transfers to
-        // this pipeline run (deleteWav: false — the run's finally / catch decides its fate). The
-        // dialog window itself is guarded by the CAS above, and _stopSingleFlight in
-        // StopAndTranscribeAsync remains the backstop for overlapping stops.
-        if (fromFailure) ClearRetryState(deleteWav: false);
-
-        // UI-7: a retry never runs StartRecordingAsync, so the latch would still carry the PREVIOUS
-        // recording's answer. The retry decides its own target above (TRN-17 zeroes it when
-        // VoiceWink is in front), and the outcome would be right either way — but the pill would
-        // read "Dialog was open" about a dialog that closed minutes ago (Kimi round 3). The latch
-        // describes one capture; a capture that did not happen owns no value.
-        _pasteSuppressedByPicker = false;
-
-        Logger.Information(fromFailure
-            ? "Retrying transcription from retained recording"
-            : "Transcribing the last recording again");
-        await StopAndTranscribeAsync(ctx);
-    }
-
-    /// <summary>
-    /// Redo-last hotkey router (REL-12): recency-first with existence fallback.
-    /// Whichever affordance armed LAST wins (a user who ignored a failure and then
-    /// did History redos gets the hotkey back on their redo — an armed-forever retry
-    /// must not capture the hotkey unboundedly); the other remains the fallback while
-    /// it still exists.
-    /// </summary>
-    public async Task RedoOrRetryLastAsync()
-    {
-        var redo = _redoCoordinator.LastContext;
-        var paired = _lastRecording.PairedRedo;
-        var action = Helpers.RedoLastRouting.Decide(
-            ArmedAffordance,
-            retryArmed: _redoCoordinator.LastRetryContext != null,
-            redoArmed: redo != null,
-            lastHeld: _lastRecording.Current != null,
-            redoPairedWithHeld: redo != null && ReferenceEquals(redo, paired));
-
-        switch (action)
-        {
-            case Helpers.RedoLastAction.Retry:
-                await RetryTranscriptionAsync();
-                break;
-            case Helpers.RedoLastAction.RetranscribeLast:
-                await RetryTranscriptionAsync(RetrySource.LastRecording, targetAlreadyCaptured: false);
-                break;
-            case Helpers.RedoLastAction.Chooser:
-                await OpenRedoChoiceAsync();
-                break;
-            default:
-                RequestModelPicker(); // logs "no recent enhancement" when nothing is armed
-                break;
-        }
-    }
-
-    /// <summary>
-    /// REL-20: after a delivered dictation whose run armed a redo, ask which re-run the user wants.
-    /// The paste target is captured once, before this dialog; the chosen entry inherits it and
-    /// re-checks its own ownership, since a recording can start while the dialog is open.
-    /// </summary>
-    private async Task OpenRedoChoiceAsync()
-    {
-        var held = _lastRecording.Current;
-        var pairedRedo = _lastRecording.PairedRedo;
-        if (held == null) return;
-        if (App.IsExclusiveMaintenanceActive())
-        {
-            EmitMiniRecorderError("Update in progress — please wait", MiniRecorderTone.Warning);
-            return;
-        }
-        if (RecordingState != RecordingState.Idle)
-        {
-            Logger.Information("Redo choice blocked — pipeline is busy (state={State})", RecordingState);
-            return;
-        }
-        if (!File.Exists(held.WavPath))
-        {
-            // The text re-run is still possible; only the audio choice is gone.
-            _lastRecording.Discard("missing");
-            RequestModelPicker();
-            return;
-        }
-        var handler = ShowRedoChoiceRequested;
-        if (handler == null)
-        {
-            RequestModelPicker();
-            return;
-        }
-        if (Interlocked.CompareExchange(ref _enhancementPickerActive, 1, 0) != 0)
-        {
-            Logger.Information("Redo choice ignored — another dialog is open");
-            return;
-        }
-
-        Helpers.RedoChoice? choice;
-        // UI-5d: a History delete that retires the paired redo leaves this chooser with a dead "Run AI again".
-        var waitToken = pairedRedo != null ? _pickerWait.BeginRedoChoice(pairedRedo.WasImageGeneration) : _pickerWait.Begin(onLastRecording: true);
-        try
-        {
-            CapturePickerPasteTarget(held.TargetWindow);
-            choice = await handler.Invoke(waitToken);
-        }
-        catch (Exception ex)
-        {
-            Logger.Error(ex, "Redo choice dialog failed");
-            choice = null;
-        }
-        finally
-        {
-            _pickerWait.End(waitToken);
-            Interlocked.Exchange(ref _enhancementPickerActive, 0);
-        }
-
-        // A recording finished while the dialog was open replaces the slot and the redo.
-        var stillHeld = ReferenceEquals(_lastRecording.Current, held);
-        switch (choice)
-        {
-            case Helpers.RedoChoice.Transcribe when stillHeld:
-                await RetryTranscriptionAsync(RetrySource.LastRecording, targetAlreadyCaptured: true);
-                break;
-            case Helpers.RedoChoice.Enhance when stillHeld
-                && _redoCoordinator.LastContext is { } redo && ReferenceEquals(redo, pairedRedo):
-                RequestModelPickerWithContext(redo, fromChooser: true, targetAlreadyCaptured: true);
-                break;
-            default:
-                Logger.Information(choice == null
-                    ? "Redo choice cancelled — both stay available"
-                    : "Redo choice abandoned — a newer recording replaced it");
-                ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-                break;
-        }
-    }
-
-    /// <summary>REL-20: the pill's × on a success affordance — the kept recording goes, and an
-    /// open AI picker can no longer act on it.</summary>
-    public void DiscardLastRecording()
-    {
-        // Only the chooser's AI picker belongs to the dismissed recording; a History picker stays valid.
-        if (_pickerFromChooser) _redoCoordinator.InvalidatePending();
-        _lastRecording.Discard("dismissed");
-        // UI-5e: a chooser, Retry or AI picker on the dismissed recording would still open once the dialog slot frees.
-        if (_pickerWait.TripLastRecording())
-            Logger.Information("Cancelled a picker on the dismissed recording");
-    }
-
-    /// <summary>
-    /// Request the model picker dialog. Called from the pill's redo action (via App →
-    /// <see cref="RedoOrRetryLastAsync"/>) and from the redo-last hotkey. The dialog is shown on the
-    /// main window (which has XamlRoot).
-    ///
-    /// <para>The old "orphaned/zombie pill" recovery is gone with the ERR-PERSIST controller refactor:
-    /// the redo button is visible only while the controller holds the affordance slot, which is
-    /// armed iff <c>LastContext</c> is set — a dead redo click with nothing armed can no longer
-    /// happen (button-visible ⟺ armed), so a null context is simply a hotkey no-op.</para>
-    /// </summary>
-    public void RequestModelPicker()
-    {
-        var ctx = _redoCoordinator.LastContext;
-        if (ctx == null)
-        {
-            Logger.Information("Redo requested but no recent enhancement available");
-            return;
-        }
-
-        RequestModelPickerWithContext(ctx);
-    }
-
-    /// <summary>
-    /// IMG-1: open the image-generation dialog with an EMPTY prompt — the text-first
-    /// entry point (tray menu, AI Enhancement page button, generate-image hotkey).
-    /// Reuses the regenerate dialog + pipeline via a synthetic context: no lineage,
-    /// zero TargetWindow (result goes to clipboard + Images + History, no paste
-    /// attempt — same semantics as a History-page redo). Provider/model/options
-    /// default to the current image-generation selections. All picker guards apply
-    /// (pipeline-busy, one-dialog reentrancy, cancel teardown incl. the orphan hide).
-    /// </summary>
-    public void RequestNewImageGeneration()
-    {
-        // Same LIC-3 gate as the recording entry (Codex IMG-1 review): image generation
-        // consumes provider APIs, so a blocked license blocks this entry too — the
-        // startup redirect alone doesn't cover mid-session tray/button/hotkey use.
-        if (!IsLicenseAllowingRecording(out var blockedMessage, out _))
-        {
-            Logger.Information("New image generation blocked by license gate: {Message}", blockedMessage);
-            EmitLicenseRefusalPill(blockedMessage);
-            return;
-        }
-
-        RequestModelPickerWithContext(new RedoContext(
-            RawText: "",
-            EnhancedText: null,
-            Prompt: null,
-            WasImageGeneration: true,
-            TargetWindow: IntPtr.Zero,
-            WasPushToTalk: false,
-            TranscriptionModelName: "",
-            // IMG-1 text-first entry: no transcription behind this chain, so there is no
-            // language to report. Stated explicitly rather than defaulted.
-            TranscriptionLanguage: null,
-            IsNewGeneration: true),
-            fromChooser: false, targetAlreadyCaptured: false,
-            // UI-5d: the only picker with no History content behind it, so no History delete cancels it.
-            onHistory: false);
-    }
-
-    /// <summary>
-    /// ENH-6: open the image-generation dialog pre-seeded with a reference image from
-    /// the app's own Images folder (History page "Iterate" on a successful image row).
-    /// Same synthetic-context semantics as <see cref="RequestNewImageGeneration"/> —
-    /// empty prompt, no lineage, clipboard-only result. The path is validated HERE as
-    /// an AppImages-origin selection (MediaPathPolicy containment + existence) so a
-    /// stale or corrupt history row degrades to the plain no-reference dialog instead
-    /// of carrying a dead path; the service re-validates at generation time either way.
-    /// ENH-6d (2026-07-12): the source row's generation settings ride the synthetic
-    /// context as Previous* so the dialog takes over the EXACT provider, model,
-    /// aspect, size, and quality that produced the source image — "another one like
-    /// this" must start from this one's settings, not the current defaults.
-    /// </summary>
     public void RequestNewImageGenerationWithReference(
         string imagePath,
         AIProvider? previousProvider = null,
@@ -2996,643 +2215,11 @@ public partial class MainViewModel : ObservableObject
         string? previousImageSizeTier = null,
         string? previousImageQuality = null,
         string? previousImageThinking = null)
-    {
-        if (!IsLicenseAllowingRecording(out var blockedMessage, out _))
-        {
-            Logger.Information("New image generation blocked by license gate: {Message}", blockedMessage);
-            EmitLicenseRefusalPill(blockedMessage);
-            return;
-        }
+        => _redoRetry.RequestNewImageGenerationWithReference(
+            imagePath, previousProvider, previousModel,
+            previousImageAspect, previousImageSizeTier, previousImageQuality, previousImageThinking);
 
-        IReadOnlyList<ReferenceImageSelection>? references = null;
-        if (Helpers.ReferenceImagePolicy.IsUsableAppImagePath(imagePath, AppPaths.ImagesDir, out var fullPath))
-        {
-            references = new[] { new ReferenceImageSelection(fullPath, ReferenceImageOrigin.AppImages) };
-        }
-        else
-        {
-            Logger.Information("Iterate requested but the source image is unusable — opening without a reference");
-        }
-
-        RequestModelPickerWithContext(BuildNewGenerationContext(
-            previousProvider, previousModel,
-            previousImageAspect, previousImageSizeTier, previousImageQuality, previousImageThinking,
-            references));
-    }
-
-    /// <summary>
-    /// The prompt a History redo of an image row runs with: a CLONE carrying the row's own aspect,
-    /// size, quality and thinking level, Auto (null) included. The redo dialog seeds each option row
-    /// from <c>PreviousImageX ?? Prompt.ImageX</c>, so a row that ran on Auto under a prompt whose
-    /// saved value is, say, High quality would otherwise redo at High — a value that row never used,
-    /// and quality, size and thinking are billed (Codex diff r1, PR #1202, which fixed thinking alone).
-    /// The saved prompt itself is never mutated. Text rows and a null prompt pass through unchanged.
-    /// </summary>
-    internal static CustomPrompt? PromptForHistoryRedo(
-        CustomPrompt? prompt, bool isImageRow, Models.Entities.TranscriptionRecord row)
-    {
-        if (!isImageRow || prompt == null) return prompt;
-        var copy = prompt.Clone();
-        copy.ImageAspect = row.ImageAspect;
-        copy.ImageSizeTier = row.ImageSizeTier;
-        copy.ImageQuality = row.ImageQuality;
-        copy.ImageThinking = row.ImageThinking;
-        return copy;
-    }
-
-    /// <summary>
-    /// ENH-6d: the pure synthetic-context mapping for the reference-seeded new-image
-    /// entry — internal static so a test can pin that EVERY source-row setting
-    /// (provider, model, aspect, size, quality) and the references actually land on
-    /// the context the dialog reads its Previous* seeds from. The reference list is
-    /// SNAPSHOTTED here (ENH-6f boundary rule, Codex diff review): a caller-retained
-    /// mutable list mutated later would desynchronize the armed live claims from what
-    /// the generation reads and break index pairing.
-    /// </summary>
-    internal static RedoContext BuildNewGenerationContext(
-        AIProvider? previousProvider,
-        string? previousModel,
-        string? previousImageAspect,
-        string? previousImageSizeTier,
-        string? previousImageQuality,
-        string? previousImageThinking,
-        IReadOnlyList<ReferenceImageSelection>? references)
-        => new(
-            RawText: "",
-            EnhancedText: null,
-            Prompt: null,
-            WasImageGeneration: true,
-            TargetWindow: IntPtr.Zero,
-            WasPushToTalk: false,
-            TranscriptionModelName: "",
-            // IMG-1 text-first entry: no transcription behind this chain, so there is no
-            // language to report. Stated explicitly rather than defaulted.
-            TranscriptionLanguage: null,
-            PreviousProvider: previousProvider,
-            PreviousModel: previousModel,
-            PreviousImageAspect: previousImageAspect,
-            PreviousImageSizeTier: previousImageSizeTier,
-            PreviousImageQuality: previousImageQuality,
-            IsNewGeneration: true,
-            References: references?.ToArray(),
-            PreviousImageThinking: previousImageThinking);
-
-    /// <summary>
-    /// Open the model picker dialog with an explicit context.
-    /// Used by History page redo to share the same dialog as MiniRecorder/hotkey redo.
-    /// </summary>
-    public void RequestModelPickerWithContext(RedoContext ctx)
-        => RequestModelPickerWithContext(ctx, fromChooser: false, targetAlreadyCaptured: false);
-
-    private void RequestModelPickerWithContext(RedoContext ctx, bool fromChooser, bool targetAlreadyCaptured, bool onHistory = true)
-    {
-        void ReleaseChooserCapture()
-        {
-            if (targetAlreadyCaptured) ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-        }
-
-        // F19: redo / new-image generation writes SQLite rows, Images, and References —
-        // refuse to START it while an exclusive maintenance op (update apply or data erasure)
-        // is in flight, same as the recording/transcribe/model-download start paths.
-        if (App.IsExclusiveMaintenanceActive())
-        {
-            Logger.Information("Redo/new-image blocked — exclusive maintenance in progress");
-            ReleaseChooserCapture();
-            return;
-        }
-
-        // Don't open the picker while a pipeline is active — redo must not interrupt work
-        if (RecordingState != RecordingState.Idle)
-        {
-            Logger.Information("Redo blocked — pipeline is busy (state={State})", RecordingState);
-            ReleaseChooserCapture();
-            return;
-        }
-
-        // IMG-BG: one image job at a time (owner decision 2026-07-16). Refuse the IMAGE-
-        // flavored picker while a job runs — text redo is never job-gated. Check-then-recheck:
-        // DispatchImageRedo re-reserves at dispatch, so a job starting while the dialog
-        // sits open is still refused there.
-        if (ctx.WasImageGeneration && _imageJob.IsRunning)
-        {
-            ReleaseChooserCapture();
-            RequestImageJobRefusalNotice();
-            return;
-        }
-
-        // Reentrancy gate BEFORE any state mutation (Codex review 2026-07-10): WinUI
-        // allows one ContentDialog per XamlRoot, so a duplicate request while the picker
-        // is open/opening must be a true no-op. A later (App-side) guard is not enough —
-        // by then this method has already overwritten the redo context, target label,
-        // and captured focus slot the OPEN dialog still owns, so a second retry click
-        // could redirect the first dialog's paste. Released when the handler's dialog
-        // task completes (any outcome), below.
-        if (Interlocked.CompareExchange(ref _enhancementPickerActive, 1, 0) != 0)
-        {
-            Logger.Information("Model picker request ignored — another enhancement dialog is open");
-            ReleaseChooserCapture();
-            return;
-        }
-
-        // REL-20: the ticket the confirm and cancel are checked against (one picker at a time — the CAS above).
-        _pickerGeneration = _redoCoordinator.Generation;
-        _pickerFromChooser = fromChooser;
-
-        // Set context so RedoEnhancementAsync can use it. (The pill's own dismiss timing is the
-        // controller's now — if the picker sits open past the affordance's TimedVisible window the
-        // pill simply auto-dismisses; the captured context here still drives the redo either way.)
-        // ENH-6e claim-before-publish, placed AFTER the reentrancy CAS above so a
-        // rejected duplicate request stays a true no-op (it must not displace the
-        // open dialog's armed claims).
-        _referencePersistence.SetArmedLiveReferences(PathsOf(ctx.References));
-        _redoCoordinator.LastContext = ctx;
-        // Opening a redo picker IS the user's most recent intent (REL-12 recency):
-        // without this, a stale armed retry would capture the redo-last hotkey while
-        // the picker is open and launch an unrelated retry pipeline that then blocks
-        // the picker's own redo. IsRedoAvailable stays false, so rendering is
-        // unaffected (the affordance branch requires both); a picker cancel falls the
-        // affordance back via ClearRedoState (→ Retry if one is still armed).
-        ArmedAffordance = ArmedAffordance.Redo;
-
-        // PILL-1 invariant: clear the target label BEFORE the conditional capture
-        // below. A History-page redo passes a zero target, skips the capture, and
-        // still shows the pill (Enhancing) — it must not wear the PREVIOUS
-        // recording's app name. Redo-with-target re-resolves inside the capture;
-        // the generation bump fences out any still-running resolver.
-        // Capture fresh UIA focus at redo invocation time. Redo pastes wherever the
-        // user is now; this avoids threading the original recording focus through
-        // RedoContext and mirrors the normal recording-start capture. The chooser has
-        // already captured, label included (REL-20).
-        if (!targetAlreadyCaptured)
-        {
-            ResetPasteTargetAppName();
-            if (ctx.TargetWindow != IntPtr.Zero)
-                CapturePickerPasteTarget(ctx.TargetWindow);
-        }
-
-        // Fire-and-forget: handler has its own try/catch.
-        var handler = ShowModelPickerRequested;
-        if (handler == null)
-        {
-            Interlocked.Exchange(ref _enhancementPickerActive, 0);
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            return;
-        }
-        var waitToken = _pickerWait.BeginRedoPicker(ctx.WasImageGeneration, onHistory, fromChooser);
-        try
-        {
-            var task = handler.Invoke(ctx.WasImageGeneration, ctx, waitToken);
-            if (task == null)
-            {
-                _pickerWait.End(waitToken);
-                Interlocked.Exchange(ref _enhancementPickerActive, 0);
-            }
-            else
-            {
-                // Release the picker gate when the dialog task completes — success,
-                // cancel, or fault alike (fault keeps the pre-gate Error log).
-                _ = task.ContinueWith(t =>
-                {
-                    _pickerWait.End(waitToken);
-                    Interlocked.Exchange(ref _enhancementPickerActive, 0);
-                    if (t.Exception != null)
-                        Logger.Error(t.Exception, "Unhandled exception in ShowModelPickerRequested handler");
-                }, TaskContinuationOptions.ExecuteSynchronously);
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Error(ex, "ShowModelPickerRequested handler threw synchronously");
-            _pickerWait.End(waitToken);
-            Interlocked.Exchange(ref _enhancementPickerActive, 0);
-            // Same teardown as a picker cancel — clear + release + orphan-hide (the
-            // dismiss timer was already stopped above, so this path would otherwise
-            // leave the same zombie pill; Codex diff review 2026-07-11).
-            ClearRedoStatePublic();
-        }
-    }
-
-    /// <summary>
-    /// Re-run enhancement with a different model. Called from the model picker dialog.
-    /// Accepts an optional captured context to avoid a timer race with the coordinator.
-    /// </summary>
-    public async Task RedoEnhancementAsync(string modelId, AIProvider? providerOverride = null, RedoContext? capturedContext = null,
-        string? pairWithHeldWav = null)
-    {
-        var ctx = capturedContext ?? _redoCoordinator.LastContext;
-        if (ctx == null)
-        {
-            Logger.Warning("Redo requested but no RedoContext available");
-            return;
-        }
-
-        // Don't start redo if a pipeline is already active
-        if (RecordingState != RecordingState.Idle)
-        {
-            Logger.Information("Redo blocked — pipeline is busy (state={State})", RecordingState);
-            return;
-        }
-
-        // F19: re-check exclusivity HERE, not only at the picker (RequestModelPickerWithContext).
-        // The picker's check-then-await-dialog leaves a window where an erasure / update apply can
-        // start before this executes — and this is where the DB/Images/References writes begin. The
-        // redo context stays armed (no ClearRedoState yet) so the affordance survives the refusal.
-        if (App.IsExclusiveMaintenanceActive())
-        {
-            Logger.Information("Redo/new-image blocked — exclusive maintenance in progress");
-            return;
-        }
-
-        // IMG-BG: the image arm DISPATCHES to the background job instead of running inline —
-        // a multi-minute regenerate must not hold RecordingState.Enhancing. A refusal inside
-        // the dispatch (lost the reservation race) keeps the armed redo intact, mirroring the
-        // F19 refusal above. Text redo continues below, unchanged and never job-gated.
-        if (ctx.WasImageGeneration)
-        {
-            DispatchImageRedo(ctx, modelId, providerOverride, pairWithHeldWav);
-            return;
-        }
-
-        // ENH-6e: hold ONE composite in-flight claim on the context's references for
-        // the WHOLE run — taken BEFORE ClearRedoState releases the armed claims
-        // (gapless handoff), spanning the CTS work and both catch handlers (the
-        // ENH-6c failed-retention re-reads must still find the files after a mid-run
-        // row delete), released at method exit. Fresh copies persisted during the run
-        // arrive with their own claims (collected below, disposed in the finally).
-        // (Text-redo contexts normally carry no references — the lease is a no-op then.)
-        using var referenceLease = _referencePersistence.BeginInFlightLiveReferences(PathsOf(ctx.References));
-        var freshCopyClaims = new List<IDisposable>(2);
-
-        // Clear redo state immediately to prevent double-invocation
-        ClearRedoState();
-
-        // The token is hoisted ABOVE the try: the failure catch below needs it for
-        // failed-attempt retention and for routing a retention OCE through the same
-        // cancellation cleanup as the sibling catch (Codex final check R2/R3).
-        _transcriptionCts?.Cancel();
-        _transcriptionCts?.Dispose();
-        _transcriptionCts = new CancellationTokenSource();
-        var ct = _transcriptionCts.Token;
-
-        // Text-redo paste presentation. Hoisted ABOVE the try (PST-6, Codex round-4 C2)
-        // so the cancellation catch can preserve a declined paste's warning instead of
-        // replacing it with "Redo cancelled" — the post-paste bookkeeping is what got
-        // cancelled, and the delivery warning is exactly what the user must still see.
-        var redoTextPasteLanded = true;
-        string? redoClipboardFallback = null;
-        // Tone rides WITH the fallback message (Codex final check): computed once at the
-        // paste/copy site from the actual result, never re-derived downstream.
-        var redoTextTone = MiniRecorderTone.Success;
-
-        try
-        {
-            RecordingState = RecordingState.Enhancing;
-            StatusText = "Re-enhancing...";
-            IsMiniRecorderVisible = true;
-
-            // Resolve actual provider for logging/history
-            var effectiveProvider = providerOverride ?? _enhancement.SelectedProvider;
-
-            var redoTargetWindow = ResolveRedoTargetWindow(ctx.TargetWindow, _targetWindowHandle);
-            var focusedElement = await _focusSlot.ResolveAsync();
-            // Back to "Done" (owner, 2026-08-10), reversing the 2026-07-25 artifact-naming
-            // rename to "Text pasted": the success path is frequent and expected, so this is
-            // a confirmation, not a report of what happened.
-            //
-            // THE RULE: "Done" means delivery is CERTAIN — the paste landed. Every outcome
-            // that only reached the clipboard keeps naming the destination ("Text copied" in
-            // the no-target branch below, "Image on clipboard"), because there the wording is
-            // the user's only hint that a manual Ctrl+V is still needed. So exactly one arm
-            // says "Done" — this one (a generated image is never pasted, so it never does).
-            //
-            // Keep this, the plain-success branch, and the ResolvePostPasteRedoPresentation
-            // default in step.
-            var redoTextSuccessStatus = "Done";
-
-            var vocabularyTerms = (await _customVocabulary.GetVocabularyContextAsync(ct)).Terms;
-            var enhanced = await _enhancement.EnhanceWithModelAsync(
-                ctx.RawText, ctx.Prompt, modelId, vocabularyTerms, providerOverride, ct);
-
-            // Whitespace check (redo path) — same reasoning as the main pipeline.
-            if (string.IsNullOrWhiteSpace(enhanced))
-                enhanced = ctx.RawText;
-
-            LastTranscription = enhanced;
-
-            if (redoTargetWindow != IntPtr.Zero)
-            {
-                // Paste at cursor (normal redo flow with valid target window)
-                var appendSpace = _settings.GetBool(AppDefaults.AppendTrailingSpace, true);
-                var textToPaste = appendSpace ? enhanced + " " : enhanced;
-
-                IsMiniRecorderVisible = false;
-                await Task.Delay(100);
-
-                // PST-11 (owner decision, 2026-08-16): a redo NEVER sends Enter.
-                //
-                // The hazard is only reachable BECAUSE this card fixes the paste. Dictate into a
-                // chat with push-to-talk + send-Enter, the message goes out with a flaw, redo — and
-                // a rescued paste would now land in the composer and SEND A SECOND MESSAGE to the
-                // recipient. Today's clipboard decline is what has been shielding the user from
-                // that, so restoring the paste without this line would ship a new way to send
-                // something nobody re-read.
-                //
-                // Chosen over "suppress only when the retained element was used": that would make
-                // redo behave differently depending on an internal path the user cannot see. A
-                // correction gets reviewed before it goes out — the one keystroke is cheap, an
-                // unintended send is not.
-                var redoPaste = await PasteWithOptionalEnterAsync(
-                    textToPaste, willSendEnter: false, redoTargetWindow, focusedElement,
-                    fallbackFocusedElement: _redoFocusRetention.ElementFor(redoTargetWindow));
-                if (!redoPaste.Succeeded)
-                {
-                    // PILL-3: don't early-return a short pill. Capture message + tone and
-                    // fall through to arm an attention redo (which is also the retry
-                    // affordance) — mirroring the main pipeline. Declines are amber
-                    // warnings; a clipboard-set failure stays a red error.
-                    redoTextPasteLanded = false;
-                    (redoClipboardFallback, redoTextTone) = Helpers.PasteResultPresentation.Present(redoPaste);
-                }
-            }
-            else
-            {
-                // No target window (e.g. history redo) — copy to clipboard only. Keeps naming
-                // the destination: "Done" is reserved for a paste that actually LANDED (owner,
-                // 2026-08-10), and nothing was pasted here. Same rule as "Image on clipboard".
-                redoTextSuccessStatus = "Text copied";
-                if (!await _clipboard.SetClipboardForPasteAsync(enhanced))
-                {
-                    // Copy-only failure: the text is NOT on the clipboard — a real error.
-                    // Shares the paste path's constant so the same failure never reads two ways.
-                    redoTextPasteLanded = false;
-                    redoClipboardFallback = Helpers.PasteResultPresentation.ClipboardFailedMessage;
-                    redoTextTone = MiniRecorderTone.Error;
-                }
-            }
-
-            var completedAtUtc = DateTime.UtcNow;
-            await RecordLifetimeMetricsAsync(enhanced, completedAtUtc, ct);
-
-            _lastTranscriptionHistoryId = await _historyWriter.TryWriteAsync(
-                new Models.Entities.TranscriptionRecord
-                {
-                    Text = ctx.RawText,
-                    EnhancedText = enhanced,
-                    WasEnhanced = true,
-                    PromptUsed = ctx.Prompt?.Id,
-                    Timestamp = completedAtUtc,
-                    ModelName = ctx.TranscriptionModelName,
-                    EnhancementModelName = $"{effectiveProvider}/{modelId}",
-                    // The ORIGINAL attempt's language. A redo re-runs enhancement on existing text
-                    // and never re-transcribes, so re-reading the LIVE setting recorded a different
-                    // value the moment any override applied — or the moment the user changed the
-                    // setting between recording and redo.
-                    Language = ctx.TranscriptionLanguage
-                }, ct);
-
-            // Ensure MiniRecorder is visible for the redo state. (Inert bookkeeping since the ERR-PERSIST
-            // controller refactor — the redo pill actually appears when ArmRedo below fires
-            // AffordanceArmed → the controller publishes the affordance; the pipeline was hidden pre-paste.)
-            IsMiniRecorderVisible = true;
-
-            // Set up redo context so the user can redo again with a different model.
-            // Present via the shared PILL-3 helper so a declined text paste is a
-            // warning-toned attention redo, not a success-looking one (and a clipboard
-            // failure stays a red error).
-            var (redoStatus, redoToneResolved) =
-                ResolvePostPasteRedoPresentation(redoTextPasteLanded, redoClipboardFallback, redoTextTone, redoTextSuccessStatus);
-            StatusText = redoStatus;
-            RecordingState = RecordingState.Idle;
-
-            ArmRedo(new RedoContext(
-                RawText: ctx.RawText,
-                EnhancedText: enhanced,
-                Prompt: ctx.Prompt,
-                WasImageGeneration: false,
-                TargetWindow: redoTargetWindow,
-                WasPushToTalk: ctx.WasPushToTalk,
-                TranscriptionModelName: ctx.TranscriptionModelName,
-                TranscriptionLanguage: ctx.TranscriptionLanguage,
-                PreviousProvider: providerOverride,
-                PreviousModel: modelId,
-                PreviousImageAspect: ctx.Prompt?.ImageAspect,
-                PreviousImageSizeTier: ctx.Prompt?.ImageSizeTier,
-                PreviousImageQuality: ctx.Prompt?.ImageQuality,
-                References: ctx.References,
-                PreviousImageThinking: ctx.Prompt?.ImageThinking
-            ), redoToneResolved);
-            PairChooserRedo(pairWithHeldWav);
-            Logger.Information("Redo enhancement completed with model {Model}", modelId);
-        }
-        catch (OperationCanceledException)
-        {
-            Logger.Information("Redo enhancement cancelled");
-            MarkTerminalPresentation(); // IMG-BG epoch fence
-            RecordingState = RecordingState.Idle;
-
-            // PST-6 (Codex round-4 C2): same shield as the main pipeline — a paste that
-            // already ran and was declined must keep its warning; only the post-paste
-            // bookkeeping was cancelled.
-            if (redoClipboardFallback != null)
-            {
-                StatusText = redoClipboardFallback;
-                EmitMiniRecorderError(redoClipboardFallback, redoTextTone);
-                IsMiniRecorderVisible = true;
-            }
-            else
-            {
-                StatusText = "Redo cancelled";
-                IsMiniRecorderVisible = false;
-            }
-        }
-        catch (Exception ex)
-        {
-            try
-            {
-                // Cloud-API failures already logged the response body on the line above
-                // (see HttpResponseExtensions / client error paths) — drop the redundant
-                // stack trace for those, keep it for unexpected exceptions.
-                // TimeoutException carries a self-explanatory message from the client and
-                // would otherwise be lumped into the generic stack-trace branch below.
-                // Warning for the provider-shaped branch: these are environmental (outages,
-                // safety blocks, timeouts), fully handled with user-facing feedback, and the
-                // Sentry sub-logger forwards Error+ — VOICEWINK-2 was 169 events of one 520
-                // storm. Unexpected exceptions are Error once per type per run, so real bugs still reach Sentry (ENH-16).
-                // The only enhancement-failure line: the service logs none (ENH-42).
-                if (ex is HttpRequestException or InvalidOperationException or TimeoutException
-                    or Helpers.InvalidApiKeyFormatException)
-                    Logger.Warning("Redo enhancement failed: {ErrorType}: {ErrorMessage}", ex.GetType().Name, ex.Message);
-                else
-                    Logger.Write(AIEnhancementService.UnexpectedFailureLevel(ex), ex, "Redo enhancement failed");
-
-                // Save the failed attempt to history so the user can see it and retry.
-                // (IMG-BG: this catch serves the TEXT arm only — the image arm dispatches to
-                // the background job, whose PersistFailedImageJobAsync twin carries the
-                // ENH-6/6f sanitation + ENH-6c reference retention. Text-redo contexts carry
-                // no references, so retention routes through with null.)
-                var failedPersist = await _referencePersistence.PersistFailedAttemptWithRowAsync(
-                    null,
-                    _settings.GetBool(AppDefaults.IsHistoryEnabled, true),
-                    referencePath => _historyWriter.TryWriteAsync(
-                        new Models.Entities.TranscriptionRecord
-                        {
-                            Text = ctx.RawText,
-                            EnhancedText = "[Enhancement failed]",
-                            WasEnhanced = true,
-                            PromptUsed = ctx.Prompt?.Id,
-                            Timestamp = DateTime.UtcNow,
-                            ModelName = ctx.TranscriptionModelName,
-                            EnhancementModelName = $"{providerOverride ?? _enhancement.SelectedProvider}/{modelId}",
-                            // Same rule as the success path above: the original attempt's language.
-                            Language = ctx.TranscriptionLanguage,
-                            ReferenceImagePath = referencePath
-                        }, ct), ct);
-                // Preserve pre-extraction semantics: only update _lastTranscriptionHistoryId
-                // when the save actually succeeded; leave it unchanged on history-disabled
-                // or save-failure (unlike the success paths which explicitly null it).
-                if (failedPersist.HistoryId.HasValue)
-                    _lastTranscriptionHistoryId = failedPersist.HistoryId.Value;
-                // ENH-6e: independent ownership per claim — a success-persist followed
-                // by a presentation throw lands BOTH claims in the list (never
-                // overwritten), and the finally releases both.
-                if (failedPersist.FreshCopyClaim != null)
-                    freshCopyClaims.Add(failedPersist.FreshCopyClaim);
-
-                RecordingState = RecordingState.Idle;
-
-                // PILL-3: one attention surface, not two. The error-styled redo pill IS the
-                // prominent error (Error-toned via ArmRedo → PERSISTS with a corner ×, ERR-PERSIST;
-                // a reply the app refused is amber and timed instead — LAI-17, EnhancementFallbackTone)
-                // AND the retry affordance — no separate ShowMiniRecorderError that would stack two
-                // surfaces. ArmRedo sets the coordinator context, so the redo hotkey works immediately.
-                // ENH-1: prefer the provider's structured error text over the status-only message — but
-                // never a typed 401's body, which is credential prose (see ProviderPillSafeText).
-                var redoMsg = ProviderPillTextForRedo(ex);
-                StatusText = redoMsg;
-                IsMiniRecorderVisible = true;
-                var rearmCtx = ctx with
-                {
-                    // Carry the JUST-ATTEMPTED provider/model (not ctx's prior selection) so the next
-                    // redo dialog pre-selects what was tried — mirrors the success arm (F17 review).
-                    PreviousProvider = providerOverride,
-                    PreviousModel = modelId,
-                };
-                ArmRedo(rearmCtx, EnhancementFallbackTone(ex));
-                PairChooserRedo(pairWithHeldWav);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // Retention hit the (already-cancelled) token mid-failure-handling. An OCE
-                // thrown from inside a catch block BYPASSES sibling catches — without this
-                // route it would escape and strand RecordingState (Codex final check R2/R3).
-                // Mirror the sibling cancellation catch's cleanup exactly.
-                Logger.Information("Redo failure handling cancelled");
-                MarkTerminalPresentation(); // IMG-BG epoch fence
-                RecordingState = RecordingState.Idle;
-                StatusText = "Redo cancelled";
-                IsMiniRecorderVisible = false;
-            }
-        }
-        finally
-        {
-            // ENH-6e: release the fresh-copy claims AFTER any re-arm above — the
-            // release cleanup then finds the re-armed copy in the armed slot (or its
-            // committed row) and retains it, while a copy whose row was deleted
-            // mid-run is removed here, at its last pointer's release. The method-scoped
-            // referenceLease disposes after this block, same rule.
-            foreach (var claim in freshCopyClaims)
-                claim.Dispose();
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-
-            // PST-11: the retained element has had its one use. Releasing here rather than
-            // carrying it into the re-armed redo above is deliberate — a redo CHAIN would
-            // otherwise keep re-offering an ever-older element, compounding staleness, while the
-            // next redo's own fresh capture is often perfectly good. Pinned by a test so the
-            // choice reads as a decision rather than an omission.
-            _redoFocusRetention.Release();
-        }
-    }
-
-    /// <summary>
-    /// IMG-BG: dispatch an image redo/regenerate/new-image to the background job. Order is
-    /// load-bearing (Codex plan round 2): RESERVE first — a refusal leaves the armed redo and
-    /// the focus slot untouched — then transfer resources (in-flight lease BEFORE
-    /// ClearRedoState releases the armed claims, gapless ENH-6e handoff; any redo focus
-    /// capture released owner-scoped — an image is never pasted), then Start. The job's own CTS replaces the old `_transcriptionCts`
-    /// reset — a subsequent recording can no longer cancel/dispose the token under a running
-    /// generation.
-    /// </summary>
-    private void DispatchImageRedo(RedoContext ctx, string modelId, AIProvider? providerOverride, string? pairWithHeldWav = null)
-    {
-        var reservation = _imageJob.TryReserve();
-        if (reservation == null)
-        {
-            RequestImageJobRefusalNotice();
-            return;
-        }
-
-        // Gate the picker's model BEFORE any resource transfer, same as the voice twin. The model is
-        // an explicit user choice here (PickerSelection), so a refusal never rewrites settings — it
-        // just declines to spend a call on a model that cannot return an image.
-        var redoProvider = providerOverride
-            ?? (ctx.Prompt != null ? ResolvePromptProvider(ctx.Prompt) : _enhancement.SelectedImageProvider);
-        if (!GateImageModelOrRefuse(
-                new Helpers.ImageModelResolution(modelId, Helpers.ImageModelSource.PickerSelection),
-                redoProvider,
-                reservation))
-            return;
-
-        IDisposable? referenceLease = null;
-        try
-        {
-            referenceLease = _referencePersistence.BeginInFlightLiveReferences(PathsOf(ctx.References));
-            ClearRedoState();
-
-            // IMG-3: the dialog wrote its confirmed count onto the context
-            // (PreviousImageCount — dialog-authoritative, like References).
-            var count = Helpers.ImageBatchPolicy.ClampCount(ctx.PreviousImageCount ?? 1);
-            // A generated image is never pasted, so no focus element rides the job — release
-            // any redo capture owner-scoped (a newer owner's capture is untouched).
-            ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-
-            // Prompt snapshot + the dispatch-time route — see the voice dispatch twin. The
-            // picker's modelId is nonblank by construction; ResolvedProvider mirrors the old
-            // effectiveProvider rule (null prompt = image redo without a prompt record —
-            // ResolvePromptProvider's null path would fall back to the TEXT provider).
-            var promptSnapshot = ctx.Prompt?.Clone();
-            var request = new ImageGenJobRequest(
-                Text: ctx.RawText,
-                Prompt: promptSnapshot,
-                ResolvedProvider: providerOverride
-                    ?? (promptSnapshot != null ? ResolvePromptProvider(promptSnapshot) : _enhancement.SelectedImageProvider),
-                ResolvedModel: modelId,
-                References: ctx.References,
-                TranscriptionModelName: ctx.TranscriptionModelName,
-                // The ORIGINAL transcription's language, not the live setting. This is the image
-                // sibling of the two text redo history writes: BuildImageRow persists req.Language,
-                // and re-reading Settings here stamped a weeks-old record with whatever the user
-                // has selected today. Null stays null for a text-first chain — no transcription
-                // happened, so there is no language to report.
-                Language: ctx.TranscriptionLanguage,
-                WasPushToTalk: ctx.WasPushToTalk,
-                IsNewGeneration: ctx.IsNewGeneration,
-                Count: count,
-                ReferenceLease: referenceLease,
-                PairWithHeldWav: pairWithHeldWav,
-                DurationSeconds: 0); // HIS-10: redo, regenerate and new image record nothing, so there is no recording length
-
-            reservation.Start(jobCt => RunImageGenerationJobAsync(request, jobCt));
-            Logger.Information("Image redo dispatched to background job (model {Model})", modelId);
-        }
-        catch (Exception ex)
-        {
-            // Preparation failed — free the slot + every transferred resource (plan rule).
-            reservation.Dispose();
-            referenceLease?.Dispose();
-            Logger.Error(ex, "Image redo dispatch failed");
-            EmitMiniRecorderError("Image redo failed", MiniRecorderTone.Error);
-        }
-    }
+    public void RequestModelPickerWithContext(RedoContext ctx) => _redoRetry.RequestModelPickerWithContext(ctx);
 
     /// <summary>
     /// Release the UIA-element RCW captured for recording or redo. Single owner pattern:
@@ -4233,40 +2820,6 @@ public partial class MainViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Which window a redo should paste into — the FRESHLY captured foreground, or nothing.
-    ///
-    /// <para><b>There is no historical fallback, and its removal is the point (UI-7, Codex round
-    /// 4).</b> This used to substitute the redo context's stored <c>TargetWindow</c> when the fresh
-    /// capture came back zero. But a zero capture also means <c>_pasteTargetSnapshot</c> is null,
-    /// and <c>PasteTargetValidation</c> returns <c>NotApplicable</c> on a null snapshot — so the
-    /// stored handle reached the paste path with the identity gate DISARMED. Shipped scenario: an
-    /// enhanced dictation targets window A; A closes and Windows recycles its HWND to unrelated
-    /// window B; the fresh capture fails; the fallback selects A's stale numeric handle; VoiceWink
-    /// activates B and pastes private text into it.</para>
-    ///
-    /// <para>A test pinned that fallback, which is why an earlier revision of this card preserved
-    /// it as "deliberate". It was pinning the fail-open, not making it safe — a distinction worth
-    /// remembering the next time a test looks like permission.</para>
-    ///
-    /// <para>The picker-suppression case needs no special handling: suppression zeroes
-    /// <c>_targetWindowHandle</c>, which IS <paramref name="capturedRedoTargetWindow"/>, so it
-    /// takes the same clipboard-only answer as any other failed capture. The explicit flag this
-    /// method carried for one round is gone with the branch that needed it.</para>
-    /// </summary>
-    internal static IntPtr ResolveRedoTargetWindow(IntPtr contextTargetWindow, IntPtr capturedRedoTargetWindow)
-    {
-        // History-page redo deliberately passes a zero context target and must remain
-        // clipboard-only even though VoiceWink is foreground while the picker is open.
-        if (contextTargetWindow == IntPtr.Zero)
-            return IntPtr.Zero;
-
-        // MiniRecorder/hotkey redo captures the current foreground before the picker activates the
-        // main window. A zero here means we do not know where the user is; the honest answer is the
-        // clipboard, never a handle remembered from before the dialog opened.
-        return capturedRedoTargetWindow;
-    }
-
-    /// <summary>
     /// Pill status line for the fallback-failure redo state (ENH-1). Two rules:
     /// (a) honest about the paste outcome — the branch runs whether or not Ctrl+V
     /// landed, and "pasted" on a failed paste would misreport; (b) the REASON gets
@@ -4370,6 +2923,7 @@ public partial class MainViewModel : ObservableObject
             // LNC-11: the first trial-ended refusal of the session also OPENS the page the pill
             // names (once); every later one is the pill alone, whose click reopens it.
             RequestLicensePageOnFirstTrialEndBlock(trialEnded);
+            _pendingPromptOverride = null; // PRM-10: a refused start records nothing.
             ResetHotkeyState?.Invoke();
             return;
         }
@@ -4386,6 +2940,7 @@ public partial class MainViewModel : ObservableObject
             // Transient maintenance refusal → Warning (auto-hides), not a persistent red pill
             // (Codex review 2026-07-20).
             EmitMiniRecorderError(updateMsg, MiniRecorderTone.Warning);
+            _pendingPromptOverride = null; // PRM-10: a refused start records nothing.
             ResetHotkeyState?.Invoke();
             return;
         }
@@ -4416,15 +2971,22 @@ public partial class MainViewModel : ObservableObject
         // AudioRecorderService.StartRecordingAsync created via WaveFileWriter
         // BEFORE its pre-StartRecording cancellation/failure observation point.
         string? startupRecordingPath = null;
+        // REL-59: the kept Retry and last recording are held, not dropped, until a new recording exists.
+        TranscriptionRetryContext? heldRetry = null, heldLast = null;
+        string? heldRetryText = null;
+        var heldRetryTone = MiniRecorderTone.Error;
         try
         {
             ClearRedoState();
-            // A new recording supersedes any failure-retained retry (REL-12) — the
-            // retained WAV is deleted fire-and-forget (never sync IO on this hot path).
-            ClearRetryState(deleteWav: true);
+            // A new recording supersedes any failure-retained retry (REL-12); the finally disposes its WAV.
+            heldRetry = _redoCoordinator.LastRetryContext;
+            heldRetryText = RetryStatusText;
+            heldRetryTone = RetryTone;
+            ClearRetryState();
             // REL-20: the new recording replaces the last one, and an open AI picker goes stale.
             _redoCoordinator.InvalidatePending();
-            _lastRecording.Discard("superseded");
+            heldLast = _lastRecording.Current;
+            if (heldLast != null && !_lastRecording.TryTake(heldLast)) heldLast = null;
             // UI-5d: a picker still waiting for the dialog slot would open for a request just made stale.
             _pickerWait.TripAll();
 
@@ -4886,6 +3448,7 @@ public partial class MainViewModel : ObservableObject
             else
                 Logger.Warning("Recording start failed: audio device contention. {Message}", ex.Message);
             HandleStartRecordingFailureCleanup(startupRecordingPath);
+            RestoreHeldRecordings(); // REL-59: before the message — arming an affordance clears the message slot
             StatusText = ex.NoMicrophone ? NoMicrophonePillMessage : "Microphone unavailable";
             // EmitMiniRecorderError publishes a message pill, whose render shows the pill; an
             // Error-tone pill PERSISTS (no auto-hide) until the corner × or a newer presentation
@@ -4918,6 +3481,8 @@ public partial class MainViewModel : ObservableObject
             var engineUnavailable = ex as Services.Transcription.LocalEngineUnavailableException;
             // ONB-6: the selected model is one nothing serves — the third nameable cause.
             var unknownModel = ex is Services.Transcription.UnknownTranscriptionModelException;
+            // TRN-109: a cancelled download or a model that would not load after one — the fourth.
+            var notReady = ex as Services.Transcription.SpeechModelNotReadyException;
             var logLevel = StartFailureLogLevel(ex, startupCts?.IsCancellationRequested == true);
             if (diskFull)
                 Logger.Warning("Failed to start recording, disk full: {ErrorType}: {ErrorMessage}",
@@ -4927,11 +3492,17 @@ public partial class MainViewModel : ObservableObject
                     engineUnavailable.Cause?.ToString() ?? "unknown");
             else if (unknownModel)
                 Logger.Warning("Failed to start recording, selected speech model unknown");
+            else if (notReady is not null)
+                Logger.Warning("Failed to start recording, speech model not ready: {Reason}", notReady.Reason);
+            else if (logLevel == Serilog.Events.LogEventLevel.Warning) // REL-58/62: a stalled or short model download, a network failure
+                Logger.Warning("Failed to start recording: {ErrorType}: {ErrorMessage}",
+                    ex.GetType().Name, ex.Message);
             else if (logLevel == Serilog.Events.LogEventLevel.Information)
                 Logger.Information("Recording start cancelled ({ErrorType})", ex.GetType().Name);
             else
                 Logger.Error(ex, "Failed to start recording");
             HandleStartRecordingFailureCleanup(startupRecordingPath);
+            RestoreHeldRecordings(); // REL-59: before the message — arming an affordance clears the message slot
 
             // Deliberately cause-NEUTRAL: this catch also covers model download/load failures
             // (EnsureModelLoadedAsync runs inside the same try), so naming the microphone here
@@ -4942,6 +3513,7 @@ public partial class MainViewModel : ObservableObject
                 : diskFull ? DiskFullPillMessage
                 : engineUnavailable is not null ? engineUnavailable.Message
                 : unknownModel ? Helpers.UnusableModelSelection.PillMessage
+                : notReady is not null ? notReady.Message
                 : "Recording failed";
             // One string for both surfaces — a longer window-status variant would only restate
             // the pill in a second style (copy review 2026-07-25).
@@ -4967,6 +3539,25 @@ public partial class MainViewModel : ObservableObject
             // cannot touch the measurement of the attempt that replaced it.
             if (!startedOk)
                 RecordingStartLatencyProbe.Instance.Disarm(startProbeToken);
+            // REL-59: whatever no failed start took back is superseded — a started or superseding recording.
+            if (heldRetry != null) DisposeSupersededRetryWav(heldRetry.WavPath);
+            if (heldLast != null) _lastRecording.Release(heldLast, "superseded");
+        }
+
+        // REL-59: a start that failed with no newer session gives back what it held; never over a newer arm.
+        void RestoreHeldRecordings()
+        {
+            if (heldRetry != null && _redoCoordinator.LastRetryContext == null)
+            {
+                ArmRetry(heldRetry, heldRetryTone, heldRetryText);
+                heldRetry = null;
+            }
+            // The start cleared ↻, so only the Redo last hotkey can still reach it (the REL-20 keep rule).
+            if (heldLast != null && _lastRecording.Current == null && IsRedoLastHotkeyBound())
+            {
+                _lastRecording.Retain(heldLast, pairedRedo: null);
+                heldLast = null;
+            }
         }
     }
 
@@ -5403,6 +3994,7 @@ public partial class MainViewModel : ObservableObject
     private void HandleStartRecordingFailureCleanup(string? startupRecordingPath)
     {
         _activeAppModeConfig = null;
+        _pendingPromptOverride = null; // PRM-10: only the non-superseded failure paths reach here, so a newer session's prompt survives.
         _currentRecordingPath = null;
         MarkTerminalPresentation(); // IMG-BG epoch fence — terminal presentation
         RecordingState = RecordingState.Idle;
@@ -5459,6 +4051,9 @@ public partial class MainViewModel : ObservableObject
         if (stopLease is null)
         {
             Logger.Information("Stop already in progress — ignored");
+            // PRM-10: the in-flight stop already took its prompt, so one set since is from a press that records nothing.
+            if (retry == null)
+                _pendingPromptOverride = null;
             return;
         }
         _cancelRequestedDuringStop = false; // HKY-11: only a cancel during THIS stop counts
@@ -5550,10 +4145,7 @@ public partial class MainViewModel : ObservableObject
                 }
             }
 
-            _transcriptionCts?.Cancel();
-            _transcriptionCts?.Dispose();
-            _transcriptionCts = new CancellationTokenSource();
-            var ct = _transcriptionCts.Token;
+            var ct = ResetTranscriptionCancellation();
             pipelineCt = ct;
 
             RecordingState = RecordingState.Transcribing;
@@ -5724,7 +4316,7 @@ public partial class MainViewModel : ObservableObject
                 if (digitallySilent)
                     _standingCapture.NotifyRecordingWasDigitallySilent();
 
-                var blockedContext = BuildRetryContext(
+                var blockedContext = TranscriptionRetryContext.Build(
                     recordingPath, modelOverride, languageOverride, linkedEnhancementId,
                     hotkeyOverride, _targetWindowHandle, wasPushToTalk,
                     consumedRetry: retry, armFromNoSpeechBlock: true);
@@ -5768,12 +4360,12 @@ public partial class MainViewModel : ObservableObject
             // would otherwise lose the recording (Codex round-3 [V4]).
             // Both gate-bypass flags CARRY from the consumed retry (PRM-4 round 4): if a
             // bypassing retry fails again and re-arms from THIS candidate, the next
-            // Retry must still bypass — the carry rules live in BuildRetryContext.
+            // Retry must still bypass — the carry rules live in TranscriptionRetryContext.Build.
             // AUD-36: a DEFERRED block is a block for retry purposes — a Retry armed from any
             // failure on this run (an engine fault, a model-prep error) skips the gate exactly as
             // a Retry from the ordinary block does, instead of re-running a gate that already said
             // no and, on a Whisper/cloud pick in the picker, blocking a second time.
-            retryCandidate = BuildRetryContext(
+            retryCandidate = TranscriptionRetryContext.Build(
                 recordingPath, modelOverride, languageOverride, linkedEnhancementId,
                 hotkeyOverride, _targetWindowHandle, wasPushToTalk,
                 consumedRetry: retry, armFromNoSpeechBlock: noSpeechDeferredToEngine);
@@ -6306,10 +4898,12 @@ public partial class MainViewModel : ObservableObject
                     pairWithHeldWav: recordingPath);
                 if (handledByImageBranch) return;
                 // IMG-BG: the ONLY fall-through is a REFUSAL (a background image job is
-                // already running, or exclusive maintenance). The words are handled as a
+                // already running, exclusive maintenance, or another enhancement dialog
+                // open — IMG-32). The words are handled as a
                 // PLAIN dictation below — ImagePromptGate suppresses enhancement for image
                 // intents, the history row is a normal text row (no ImageFailedMarker), and
-                // the refusal notice renders inside the GeneratingImage pill. Generation
+                // a job-running refusal's notice renders inside the GeneratingImage pill (the
+                // IMG-32 refusal has no job pill, so it shows none). Generation
                 // FAILURES never fall through — they surface minutes later on the job's own
                 // error-toned pill.
                 prompt = null;
@@ -6763,9 +5357,7 @@ public partial class MainViewModel : ObservableObject
             {
                 // Kept only where ↻ (an armed redo, or the image job's) or the Redo last hotkey can reach it.
                 var delivered = deliveredRecording != null && File.Exists(recordingPath)
-                    && (deliveredRedo != null || deliveredViaImage
-                        // The hook's own rule: a string it cannot parse is no hotkey.
-                        || Helpers.HotkeyBinding.TryParse(_settings.GetString(AppDefaults.RedoLastHotkeyModifier, ""), out _, out _));
+                    && (deliveredRedo != null || deliveredViaImage || IsRedoLastHotkeyBound());
                 var disposition = Helpers.RecordingDisposition.Decide(
                     keepWavForRetry,
                     userCancelledPipeline,
@@ -6850,7 +5442,11 @@ public partial class MainViewModel : ObservableObject
             // 2026-10-17 adds LocalEngineUnavailableException: its cause-bearing event was sent once
             // per session by ParakeetUnavailableReporter; an Error here would add one per dictation.
             // ONB-6 adds UnknownTranscriptionModelException: a stored setting the user fixes on Models.
-            if (ex is HttpRequestException or TimeoutException or Helpers.InvalidApiKeyFormatException
+            // TRN-109 adds SpeechModelNotReadyException: a user's Cancel, or a load failure already logged at Error.
+            // REL-58 adds the stalled or short model download, as PreflightFaultLog does (REL-62: one predicate).
+            if (Helpers.PreflightFaultLog.IsNetworkOrSourceFault(ex)
+                || ex is Helpers.InvalidApiKeyFormatException
+                or Services.Transcription.SpeechModelNotReadyException
                 or Helpers.GpuSelfTestRefusedException or Services.Transcription.ModelLocalIOException
                 or Services.Transcription.LocalEngineUnavailableException
                 or Services.Transcription.UnknownTranscriptionModelException)
@@ -6954,10 +5550,6 @@ public partial class MainViewModel : ObservableObject
             }
         }
     }
-
-    /// <summary>What a dictation says when its model's download was cancelled on the Downloads card.</summary>
-    internal const string DownloadCancelledMessage =
-        "That model's download was cancelled. Download it on Home or the Models page.";
 
     /// <summary>
     /// Ensure the selected LOCAL model is downloaded and loaded — Whisper or Parakeet; the runtime
@@ -7067,7 +5659,8 @@ public partial class MainViewModel : ObservableObject
             // until a Download button asks for it again (Codex diff r1). A plain failure, not a
             // cancellation, so the recording reports it and keeps the audio for Retry.
             if (downloads.WasCancelledByUser(modelInfo.Name))
-                throw new InvalidOperationException(DownloadCancelledMessage);
+                throw new Services.Transcription.SpeechModelNotReadyException(
+                    Services.Transcription.SpeechModelNotReadyReason.DownloadCancelled);
             using var cardCancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
             using var relay = downloads.Begin(modelInfo.Name, displayName, modelInfo.FileSizeBytes, cancel: () =>
             {
@@ -7083,7 +5676,8 @@ public partial class MainViewModel : ObservableObject
                 }
                 catch (OperationCanceledException) when (cardCancel.IsCancellationRequested && !ct.IsCancellationRequested)
                 {
-                    throw new InvalidOperationException(DownloadCancelledMessage);
+                    throw new Services.Transcription.SpeechModelNotReadyException(
+                        Services.Transcription.SpeechModelNotReadyReason.DownloadCancelled);
                 }
                 // Only persist model name if this is a user-initiated download, not an App Mode override
                 if (modelNameOverride == null)
@@ -7127,8 +5721,8 @@ public partial class MainViewModel : ObservableObject
         if (afterDownload != Services.Transcription.PrepareOutcome.Loaded)
         {
             Logger.Error("Model still unavailable after a completed download");
-            throw new InvalidOperationException(
-                "That transcription model couldn't be loaded. Try downloading it again from the Models page.");
+            throw new Services.Transcription.SpeechModelNotReadyException(
+                Services.Transcription.SpeechModelNotReadyReason.NotLoadedAfterDownload);
         }
         IsModelLoaded = true;
     }
@@ -7336,7 +5930,8 @@ public partial class MainViewModel : ObservableObject
     /// the route and the reference lease, by value), and starts the detached job — the pipeline
     /// returns to Idle immediately, so the hotkey records again while the image generates.
     /// Returns true when handled (dispatched, or picker-cancelled); false ONLY on a REFUSAL
-    /// (a job already running / exclusive maintenance / lost the reservation race) — the
+    /// (a job already running / exclusive maintenance / another enhancement dialog open /
+    /// lost the reservation race) — the
     /// caller then treats the words as a PLAIN dictation. Generation failures no longer fall
     /// through to a text paste: they surface minutes later on the job's own error pill (a
     /// deliberate behavior change — a failure-time paste would land wherever focus is THEN).
@@ -7396,27 +5991,26 @@ public partial class MainViewModel : ObservableObject
                 PreviousImageQuality: prompt.ImageQuality,
                 PreviousImageThinking: prompt.ImageThinking);
 
-            // Same picker gate as RequestModelPickerWithContext: if a redo picker is
-            // already open, showing this dialog would throw (one ContentDialog per
-            // XamlRoot) — fall into the existing cancel path instead.
+            // IMG-32: another enhancement dialog open is a refusal — the words become a plain dictation, not a cancel.
+            if (Interlocked.CompareExchange(ref _enhancementPickerActive, 1, 0) != 0)
+            {
+                Logger.Information("Image options picker unavailable — another enhancement dialog is open; handling the words as a plain dictation");
+                return false;
+            }
+
             EnhancementDialogSelection? picked;
-            IsWaitingForImageOptions = true; // UI-5f: before the flip, so the first Enhancing pill already names the wait
             try
             {
-                RecordingState = RecordingState.Enhancing;
-                StatusText = "Waiting for image options...";
-                if (Interlocked.CompareExchange(ref _enhancementPickerActive, 1, 0) != 0)
+                IsWaitingForImageOptions = true; // UI-5f: before the flip, so the first Enhancing pill already names the wait
+                try
                 {
-                    Logger.Information("Image options picker unavailable — another enhancement dialog is open; cancelling image generation");
-                    picked = null;
+                    RecordingState = RecordingState.Enhancing;
+                    StatusText = "Waiting for image options...";
+                    picked = await ShowImageOptionsPickerRequested.Invoke(pickerContext, ct);
                 }
-                else
-                {
-                    try { picked = await ShowImageOptionsPickerRequested.Invoke(pickerContext, ct); }
-                    finally { Interlocked.Exchange(ref _enhancementPickerActive, 0); }
-                }
+                finally { IsWaitingForImageOptions = false; }
             }
-            finally { IsWaitingForImageOptions = false; }
+            finally { Interlocked.Exchange(ref _enhancementPickerActive, 0); }
             // A dialog resolving with a selection just as Stop fires must still route through
             // the cancel path — the user asked to stop, not to generate (F20).
             if (ct.IsCancellationRequested)
@@ -7495,7 +6089,7 @@ public partial class MainViewModel : ObservableObject
             // below releases the reservation + transferred resources, and the outer OCE
             // handler presents the normal "Cancelled" teardown.
             ct.ThrowIfCancellationRequested();
-            referenceLease = _referencePersistence.BeginInFlightLiveReferences(PathsOf(references));
+            referenceLease = _referencePersistence.BeginInFlightLiveReferences(RedoCoordinator.PathsOf(references));
             // promptSnapshot / resolvedProvider / imageModel were resolved and gated ABOVE, before
             // any resource transfer. The snapshot matters for the same reason as before: the direct
             // path would otherwise carry the LIVE cached instance a settings edit can mutate
@@ -7960,7 +6554,8 @@ public partial class MainViewModel : ObservableObject
     internal const string NoMicrophonePillMessage = "No microphone found";
 
     /// <summary>REL-42: the level a failed recording start logs at — Error is what the Sentry sink
-    /// forwards. A full disk is environmental (NET-5c, Warning). A cancel of THIS start — the
+    /// forwards. A full disk is environmental (NET-5c, Warning), and so is a stalled or short
+    /// model download (REL-58) or a network failure (REL-62). A cancel of THIS start — the
     /// push-to-talk release, Esc or the pill's × while still Starting — is the user's own action
     /// and already shows as "Recording cancelled", so it logs at Information. An
     /// <see cref="OperationCanceledException"/> whose start was NOT cancelled stays Error: nothing
@@ -7973,6 +6568,8 @@ public partial class MainViewModel : ObservableObject
         Services.Transcription.ModelLocalIOException => Serilog.Events.LogEventLevel.Warning,
         Services.Transcription.LocalEngineUnavailableException => Serilog.Events.LogEventLevel.Warning,
         Services.Transcription.UnknownTranscriptionModelException => Serilog.Events.LogEventLevel.Warning,
+        Services.Transcription.SpeechModelNotReadyException => Serilog.Events.LogEventLevel.Warning, // TRN-109
+        _ when Helpers.PreflightFaultLog.IsNetworkOrSourceFault(ex) => Serilog.Events.LogEventLevel.Warning, // REL-58/62
         OperationCanceledException when startCancelled => Serilog.Events.LogEventLevel.Information,
         _ => Serilog.Events.LogEventLevel.Error,
     };
@@ -8009,6 +6606,8 @@ public partial class MainViewModel : ObservableObject
         // ONB-6: the selected model is one nothing serves (the registry's throw too); the message
         // never echoes the stored name.
         Services.Transcription.UnknownTranscriptionModelException => Helpers.UnusableModelSelection.PillMessage,
+        // TRN-109: a cancelled download or a model that would not load; app-authored.
+        Services.Transcription.SpeechModelNotReadyException notReady => notReady.Message,
         // REL-22: a 401 the PROVIDER labelled as credit exhaustion in a structured field is not a
         // credential failure. ElevenLabs answers an empty balance with 401, so the arm below sent a
         // user with a perfectly good key off to regenerate it. Must precede that arm; app-authored
@@ -8138,163 +6737,68 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    /// <summary>
-    /// Captures all data needed to re-run an enhancement without re-recording.
-    /// </summary>
-    public sealed record RedoContext(
-        string RawText,              // processed transcript (post text-pipeline, pre-enhancement)
-        string? EnhancedText,        // the result from the first enhancement (for reference/logging)
-        CustomPrompt? Prompt,        // prompt that was used (may be null for default)
-        bool WasImageGeneration,     // true = GenerateImageAsync path, false = EnhanceAsync path
-        IntPtr TargetWindow,         // handle of the window to paste into after redo
-        bool WasPushToTalk,          // capture for correct send-enter-after-paste on redo
-        string TranscriptionModelName, // original Whisper model used for transcription
-        // The language the ORIGINAL transcription actually recognised with (TRN-1 step 3, PR A).
-        // A redo re-runs ENHANCEMENT on existing text — it never re-transcribes — so its history row
-        // must carry the original attempt's language. The two redo history writes previously
-        // re-read the LIVE global setting, which is a different value the moment any override
-        // applied, or the moment the user changed the setting between recording and redo.
-        // The recognition language of the transcription this chain descends from. Null ONLY for a
-        // chain with no transcription behind it (IMG-1 text-first entry) — and it stays null there
-        // rather than falling back to the live setting, because inventing today's setting records
-        // a fact that never happened.
-        //
-        // REQUIRED, deliberately un-defaulted. A default let a re-arm site omit it and compile
-        // silently, so the first redo carried the language and the second dropped it back to the
-        // live setting — the very bug this field exists to kill, one redo deeper. Required makes
-        // every construction site state its answer, and a text-first chain says `null` out loud.
-        string? TranscriptionLanguage,
-        AIProvider? PreviousProvider = null,  // provider used in previous generation (for pre-selection)
-        string? PreviousModel = null,         // model used in previous generation (for pre-selection)
-        string? PreviousImageAspect = null,   // aspect ratio used in previous generation (for pre-selection)
-        string? PreviousImageSizeTier = null, // size tier used in previous generation (for pre-selection)
-        string? PreviousImageQuality = null,  // image quality used in previous generation (for pre-selection)
-        int? PreviousImageCount = null,       // IMG-3: seeds the next dialog's Versions picker AND carries the confirmed run count back to dispatch (dialog-authoritative on confirm, like References); null = fresh chain, seed 1
-        bool IsNewGeneration = false,         // IMG-1 text-first entry: no lineage — dialog says "Generate Image"/"Generate", not "Regenerate"/"Run"
-        IReadOnlyList<ReferenceImageSelection>? References = null, // ENH-6/6f: reference images riding this generation, selection order (dialog is authoritative — its confirm overwrites this; ALWAYS an immutable snapshot, null ≡ empty)
-        string? PreviousImageThinking = null  // image thinking level used in previous generation (for pre-selection)
-    );
+    // REL-51: what RedoRetryController reaches on this view model; explicit, so nothing new is public.
+    RecordingState IRedoRetryHost.RecordingState { get => RecordingState; set => RecordingState = value; }
+    string IRedoRetryHost.StatusText { set => StatusText = value; }
+    bool IRedoRetryHost.IsMiniRecorderVisible { get => IsMiniRecorderVisible; set => IsMiniRecorderVisible = value; }
+    string IRedoRetryHost.LastTranscription { set => LastTranscription = value; }
+    IntPtr IRedoRetryHost.TargetWindowHandle => _targetWindowHandle;
+    int? IRedoRetryHost.LastTranscriptionHistoryId { set => _lastTranscriptionHistoryId = value; }
+    bool IRedoRetryHost.PasteSuppressedByPicker { set => _pasteSuppressedByPicker = value; }
+    Func<bool, RedoContext, CancellationToken, Task>? IRedoRetryHost.ShowModelPickerRequested => ShowModelPickerRequested;
+    Func<CancellationToken, Task<Helpers.RedoChoice?>>? IRedoRetryHost.ShowRedoChoiceRequested => ShowRedoChoiceRequested;
+    Func<TranscriptionRetryPickerRequest, CancellationToken, Task<TranscriptionRetrySelection?>>? IRedoRetryHost.ShowTranscriptionRetryPickerRequested
+        => ShowTranscriptionRetryPickerRequested;
+    bool IRedoRetryHost.TryEnterPickerDialogGate() => Interlocked.CompareExchange(ref _enhancementPickerActive, 1, 0) == 0;
+    void IRedoRetryHost.ExitPickerDialogGate() => Interlocked.Exchange(ref _enhancementPickerActive, 0);
+    bool IRedoRetryHost.IsExclusiveMaintenanceActive() => App.IsExclusiveMaintenanceActive();
+    bool IRedoRetryHost.IsLicenseAllowingRecording(out string blockedMessage, out bool trialEnded)
+        => IsLicenseAllowingRecording(out blockedMessage, out trialEnded);
+    void IRedoRetryHost.EmitLicenseRefusalPill(string message) => EmitLicenseRefusalPill(message);
+    void IRedoRetryHost.EmitMiniRecorderError(string message, MiniRecorderTone tone) => EmitMiniRecorderError(message, tone);
+    void IRedoRetryHost.MarkTerminalPresentation() => MarkTerminalPresentation();
+    void IRedoRetryHost.ArmRedo(RedoContext context, MiniRecorderTone tone) => ArmRedo(context, tone);
+    void IRedoRetryHost.ClearRedoState() => ClearRedoState();
+    void IRedoRetryHost.ClearRetryState() => ClearRetryState();
+    void IRedoRetryHost.ReleaseCapturedFocusedElement(CapturedFocusOwner? expectedOwner) => ReleaseCapturedFocusedElement(expectedOwner);
+    void IRedoRetryHost.CapturePickerPasteTarget(IntPtr originalTarget) => CapturePickerPasteTarget(originalTarget);
+    void IRedoRetryHost.ResetPasteTargetAppName() => ResetPasteTargetAppName();
+    Task IRedoRetryHost.StopAndTranscribeAsync(TranscriptionRetryContext? retry) => StopAndTranscribeAsync(retry);
+    Task<PasteResult> IRedoRetryHost.PasteWithOptionalEnterAsync(string textToPaste, bool willSendEnter, IntPtr targetWindow,
+        object? focusedElement, object? fallbackFocusedElement)
+        => PasteWithOptionalEnterAsync(textToPaste, willSendEnter, targetWindow, focusedElement, fallbackFocusedElement);
+    Task<bool> IRedoRetryHost.SetClipboardForPasteAsync(string text) => _clipboard.SetClipboardForPasteAsync(text);
+    Task IRedoRetryHost.RecordLifetimeMetricsAsync(string metricsText, DateTime timestampUtc, CancellationToken ct)
+        => RecordLifetimeMetricsAsync(metricsText, timestampUtc, ct);
+    void IRedoRetryHost.RequestImageJobRefusalNotice() => RequestImageJobRefusalNotice();
+    bool IRedoRetryHost.GateImageModelOrRefuse(Helpers.ImageModelResolution resolution, AIProvider provider,
+        Services.AIEnhancement.ImageGenerationJobService.JobReservation reservation)
+        => GateImageModelOrRefuse(resolution, provider, reservation);
+    AIProvider IRedoRetryHost.ResolvePromptProvider(CustomPrompt? prompt) => ResolvePromptProvider(prompt);
+    Task IRedoRetryHost.RunImageGenerationJobAsync(ImageGenJobRequest req, CancellationToken ct) => RunImageGenerationJobAsync(req, ct);
 
-    /// <summary>
-    /// Everything a failed transcription's retry needs to re-run the pipeline from the
-    /// retained WAV (REL-12). Captures the RECORDING-SCOPED inputs of the failed
-    /// attempt; everything else (API keys, globally selected model, vocabulary,
-    /// formatting settings) is deliberately re-read live at retry time so a fix-key /
-    /// switch-provider retry works. The App-Mode overrides are captured — NOT
-    /// re-resolved — matching what a fresh recording in the same target app resolves
-    /// (`GetService(modelOverride)` prefers the override unconditionally); editing the
-    /// App Mode config frees only NEW recordings (documented edge, plan v3 [R3]).
-    ///
-    /// <para>TRN-17 added <c>UserModelPick</c> / <c>UserLanguagePick</c>, which OUTRANK those
-    /// captured App-Mode overrides — the user chose them against the failure they can see, having
-    /// been shown what the attempt would otherwise use, which is later evidence than a config
-    /// resolved at recording start. The precedence itself lives in
-    /// <see cref="Helpers.RetryAttemptResolution"/>, shared with the picker that pre-selects.</para>
-    /// </summary>
-    public sealed record TranscriptionRetryContext(
-        string WavPath,                       // the failure-retained recording
-        string? ModelOverride,                // App-Mode transient model override, if any
-        string? LanguageOverride,             // App-Mode transient language override, if any
-        string? LinkedEnhancementId,          // App-Mode linked enhancement, if any
-        CustomPrompt? HotkeyPromptOverride,   // the hotkey prompt override the attempt consumed
-        IntPtr TargetWindow,                  // original target (gates the fresh recapture, like redo)
-        bool WasPushToTalk,                   // send-enter-after-paste must not read live hotkey state
-        bool SkipEchoGate = false,            // PRM-4: retry armed FROM an echo block — the user's
-                                              // explicit "I really said that"; the re-run bypasses
-                                              // both echo gates so it can't loop into the same drop
-        bool SkipNoSpeechGate = false,        // VAD gate sibling: retry armed FROM a no-speech block —
-                                              // the user's explicit "I really spoke"; the re-run
-                                              // bypasses the VAD gate (and its RMS fallback) entirely
-        string? UserModelPick = null,         // TRN-17: the retry picker's per-run model choice.
-                                              // OUTRANKS ModelOverride and the global setting
-                                              // (RetryAttemptResolution). Deliberately a SEPARATE
-                                              // field: ModelOverride means "what App Mode resolved
-                                              // for the failed attempt", and overloading it would
-                                              // rewrite that meaning on every re-arm. NEVER written
-                                              // back to settings — this is per-run only (owner rule)
-        string? UserLanguagePick = null);     // ditto for the recognition language
+    IReadOnlyList<TranscriptionModelInfo> IRedoRetryHost.ResolveRunnableTranscriptionModels(string attemptModel)
+    {
+        // Health, not ownership: a downloaded Parakeet on a build with the lever off (or a
+        // CPU under its floor) is installed and cannot run, and PrepareOutcome.Unavailable
+        // only arrives after the user has picked it.
+        Func<TranscriptionModelInfo, bool> isHealthy =
+            m => _localModels.TryResolve(m.Name)?.Runtime.IsAvailable ?? false;
+        return Helpers.RunnableTranscriptionModels.WithRetryTarget(
+            Helpers.RunnableTranscriptionModels.Resolve(
+                _modelDownloader.GetDownloadedModels(), _transcriptionRegistry.HasKeyFor, isHealthy),
+            attemptModel,
+            isHealthy);
+    }
 
-    /// <summary>
-    /// The ONLY pipeline construction point for <see cref="TranscriptionRetryContext"/> —
-    /// the gate-bypass carry rules live here so the no-speech block handler and the
-    /// pipeline's retry candidate can never diverge. Both Skip flags CARRY from the
-    /// consumed retry (PRM-4 round 4: a bypassing retry that fails at a LATER stage must
-    /// re-arm still-bypassing, or the same audio gets re-blocked on the next Retry); a
-    /// no-speech block additionally SETS its own bypass — the armed retry IS the user's
-    /// explicit "I really spoke". internal for test pinning (InternalsVisibleTo).
-    /// </summary>
-    internal static TranscriptionRetryContext BuildRetryContext(
-        string wavPath,
-        string? modelOverride,
-        string? languageOverride,
-        string? linkedEnhancementId,
-        CustomPrompt? hotkeyPromptOverride,
-        IntPtr targetWindow,
-        bool wasPushToTalk,
-        TranscriptionRetryContext? consumedRetry,
-        bool armFromNoSpeechBlock = false)
-        => new(wavPath, modelOverride, languageOverride, linkedEnhancementId,
-            hotkeyPromptOverride, targetWindow, wasPushToTalk,
-            SkipEchoGate: consumedRetry?.SkipEchoGate ?? false,
-            SkipNoSpeechGate: armFromNoSpeechBlock || (consumedRetry?.SkipNoSpeechGate ?? false),
-            // TRN-17: the picks carry too, and for a reason the Skip flags do not share. They do not
-            // change what the NEXT attempt does — the dialog always opens and always returns a fresh
-            // pick — they are what that dialog PRE-SELECTS. Without the carry, a second failure
-            // re-opens defaulted back to the global setting the user just chose against.
-            UserModelPick: consumedRetry?.UserModelPick,
-            UserLanguagePick: consumedRetry?.UserLanguagePick);
+    CancellationToken IRedoRetryHost.ResetTranscriptionCancellation() => ResetTranscriptionCancellation();
 
-    /// <summary>
-    /// The user's selections from the shared enhancement-options dialog
-    /// (<c>ShowEnhancementOptionsDialogAsync</c>) — returned by both the redo/regenerate flow
-    /// and the initial image-generation options picker. Aspect/SizeTier/Quality are null for
-    /// text enhancement (or when an image control is collapsed = "auto").
-    /// </summary>
-    public sealed record EnhancementDialogSelection(
-        string EditedText,
-        AIProvider? Provider,
-        string? Model,
-        string? Aspect,
-        string? SizeTier,
-        string? Quality,
-        IReadOnlyList<ReferenceImageSelection>? References = null, // ENH-6/6f: the dialog's reference strip (null/empty = none; snapshot, never the dialog's working list)
-        int Count = 1, // IMG-3: the Versions picker (image dialogs only; text dialogs pass 1) — per-run choice, clamped at dispatch
-        string? Thinking = null); // image thinking level (Gemini-direct; null = Auto) — the ask, like Quality
-
-    /// <summary>
-    /// What the transcription-retry picker needs to render (TRN-17). Plain data, resolved before
-    /// the dialog opens, so the dialog itself resolves no services and locates nothing.
-    /// </summary>
-    /// <param name="Models">
-    /// The models that can run right now (<see cref="Helpers.RunnableTranscriptionModels"/>) —
-    /// NON-EMPTY by construction: the empty case is refused before the dialog slot is taken, since
-    /// an empty picker is a dead end the caller already knew about.
-    /// </param>
-    /// <param name="PreselectedModelName">
-    /// The catalogue name to select, or <c>null</c> when the attempt's model is no longer runnable.
-    /// Null leaves the combo UNSELECTED and the confirm button disabled — never index 0, which
-    /// would silently commit whatever presentation order puts at the top.
-    /// </param>
-    /// <param name="RequestedModelDisplayName">
-    /// What the attempt would otherwise have used, for the "can't run right now" line. Already
-    /// resolved through <see cref="Helpers.ModelDisplayName"/>, so no raw id can reach the dialog.
-    /// </param>
-    /// <param name="PreselectedLanguage">The language the attempt would request — an ISO code or <c>"auto"</c>.</param>
-    public sealed record TranscriptionRetryPickerRequest(
-        IReadOnlyList<TranscriptionModelInfo> Models,
-        string? PreselectedModelName,
-        string RequestedModelDisplayName,
-        string PreselectedLanguage);
-
-    /// <summary>
-    /// The retry picker's result (TRN-17). Per-run only — it rides the retry context and is NEVER
-    /// written back to <c>selectedModelName</c> / <c>selectedLanguage</c> (owner decision).
-    ///
-    /// <para><see cref="Language"/> is the user's ASK, not what the chosen model will recognise
-    /// with: a model that cannot offer the asked language clamps the combo's DISPLAY to Auto while
-    /// the ask survives, so switching to a model that CAN offer it restores it — across dialog
-    /// sessions as well as within one. <c>EffectiveTranscriptionLanguage</c> still clamps at the
-    /// wire, so committing the ask cannot make a run request something its model rejects.</para>
-    /// </summary>
-    public sealed record TranscriptionRetrySelection(string ModelName, string Language);
+    // REL-51: one cancel-and-renew for a dictation's transcription and a redo.
+    private CancellationToken ResetTranscriptionCancellation()
+    {
+        _transcriptionCts?.Cancel();
+        _transcriptionCts?.Dispose();
+        _transcriptionCts = new CancellationTokenSource();
+        return _transcriptionCts.Token;
+    }
 }

@@ -1190,6 +1190,11 @@ public sealed class SettingsPage : Page
             await App.Services.GetRequiredService<ImportExportService>().ExportAsync(path, BackupParts.All);
             await ShowInfoAsync("Backup exported", $"Your preferences and Dictionary were exported to:\n{path}");
         }
+        catch (BackupFileRefusedException ex)
+        {
+            Logger.Warning("Settings export refused: {Reason}", ex.Message); // REL-57: refused, the app did not fail
+            await ShowInfoAsync("Export failed", "The export couldn't be completed.\n\n" + ex.Message);
+        }
         catch (Exception ex)
         {
             UserFileFailureLog.Error(Logger, ex, "Settings export"); // REL-56: the user-chosen path stays out of Sentry

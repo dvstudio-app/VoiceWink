@@ -1,19 +1,19 @@
-using VoiceWink.ViewModels;
+using VoiceWink.Models;
 
 namespace VoiceWink.Helpers;
 
 /// <summary>
 /// REL-20: holds at most ONE successfully delivered recording so it can be transcribed again
-/// with another model. Ledger-tracked while held; emptied at the next recording start, on an
-/// explicit dismiss and by the quit drain. DI singleton.
+/// with another model. Ledger-tracked while held; emptied by the next recording start that does not
+/// fail (REL-59), on an explicit dismiss and by the quit drain. DI singleton.
 /// </summary>
 public sealed class LastRecordingSlot
 {
     private readonly RetainedWavLedger _ledger;
     private readonly Action<string, string> _dispose;
     private readonly object _lock = new();
-    private MainViewModel.TranscriptionRetryContext? _held;
-    private MainViewModel.RedoContext? _pairedRedo;
+    private TranscriptionRetryContext? _held;
+    private RedoContext? _pairedRedo;
 
     /// <param name="dispose">Disposes a WAV no longer held: (path, reason).</param>
     public LastRecordingSlot(RetainedWavLedger ledger, Action<string, string> dispose)
@@ -22,14 +22,14 @@ public sealed class LastRecordingSlot
         _dispose = dispose;
     }
 
-    public MainViewModel.TranscriptionRetryContext? Current { get { lock (_lock) return _held; } }
+    public TranscriptionRetryContext? Current { get { lock (_lock) return _held; } }
 
     /// <summary>The redo the same run armed, or null; the chooser opens only for this redo.</summary>
-    public MainViewModel.RedoContext? PairedRedo { get { lock (_lock) return _pairedRedo; } }
+    public RedoContext? PairedRedo { get { lock (_lock) return _pairedRedo; } }
 
-    public void Retain(MainViewModel.TranscriptionRetryContext context, MainViewModel.RedoContext? pairedRedo)
+    public void Retain(TranscriptionRetryContext context, RedoContext? pairedRedo)
     {
-        MainViewModel.TranscriptionRetryContext? previous;
+        TranscriptionRetryContext? previous;
         lock (_lock)
         {
             previous = _held;
@@ -43,7 +43,7 @@ public sealed class LastRecordingSlot
 
     /// <summary>Hands the held recording to a re-run iff the slot still holds <paramref name="held"/>.
     /// The WAV stays tracked; the run's own end-of-life disposition decides its fate.</summary>
-    public bool TryTake(MainViewModel.TranscriptionRetryContext held)
+    public bool TryTake(TranscriptionRetryContext held)
     {
         lock (_lock)
         {
@@ -55,7 +55,7 @@ public sealed class LastRecordingSlot
     }
 
     /// <summary>Pairs a redo armed after the run ended (an image job's) iff the slot still holds that WAV.</summary>
-    public bool PairIfHeld(string wavPath, MainViewModel.RedoContext redo)
+    public bool PairIfHeld(string wavPath, RedoContext redo)
     {
         lock (_lock)
         {
@@ -65,9 +65,12 @@ public sealed class LastRecordingSlot
         }
     }
 
+    /// <summary>Disposes a recording taken with <see cref="TryTake"/> that nobody re-ran (REL-59: a held start that succeeded).</summary>
+    public void Release(TranscriptionRetryContext taken, string reason) => _dispose(taken.WavPath, reason);
+
     public void Discard(string reason)
     {
-        MainViewModel.TranscriptionRetryContext? previous;
+        TranscriptionRetryContext? previous;
         lock (_lock)
         {
             previous = _held;
@@ -77,6 +80,6 @@ public sealed class LastRecordingSlot
         if (previous != null) _dispose(previous.WavPath, reason);
     }
 
-    private static bool SamePath(MainViewModel.TranscriptionRetryContext a, MainViewModel.TranscriptionRetryContext b)
+    private static bool SamePath(TranscriptionRetryContext a, TranscriptionRetryContext b)
         => string.Equals(a.WavPath, b.WavPath, StringComparison.OrdinalIgnoreCase);
 }
