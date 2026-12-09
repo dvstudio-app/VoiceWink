@@ -17,7 +17,9 @@ public sealed class CsvExportService
         var sb = new StringBuilder();
         // HIS-18: the stored clock is UTC (History shows local time), so the header says so; the value format stays for existing parsers.
         // HIS-11: the two microphone columns are appended last, so existing column positions hold.
-        sb.AppendLine("Id,Timestamp (UTC),Duration(s),TranscriptionModel,EnhancementModel,Language,Text,EnhancedText,WasEnhanced,Microphone,MicrophoneId");
+        // HIS-25: the image columns follow them, for the same reason; tags as stored, empty = Auto.
+        sb.AppendLine("Id,Timestamp (UTC),Duration(s),TranscriptionModel,EnhancementModel,Language,Text,EnhancedText,WasEnhanced,Microphone,MicrophoneId,"
+            + "ImageAspect,ImageSize,ImageQuality,ImageThinking,ImageFormat,ImageAsked,ImageVersions,ReferenceImages");
 
         foreach (var t in transcriptions)
         {
@@ -35,7 +37,15 @@ public sealed class CsvExportService
                 EscapeCsv(t.EnhancedText ?? ""),
                 t.WasEnhanced,
                 EscapeCsv(t.CaptureDeviceName ?? ""),
-                EscapeCsv(t.CaptureDeviceTag ?? "")));
+                EscapeCsv(t.CaptureDeviceTag ?? ""),
+                EscapeCsv(t.ImageAspect ?? ""),
+                EscapeCsv(t.ImageSizeTier ?? ""),
+                EscapeCsv(t.ImageQuality ?? ""),
+                EscapeCsv(t.ImageThinking ?? ""),
+                EscapeCsv(t.ImageFormat ?? ""),
+                EscapeCsv(t.ImageAsked ?? ""),
+                t.ImageVersionCount?.ToString(CultureInfo.InvariantCulture) ?? "",
+                ReferenceCount(t.ReferenceImagePath)));
         }
 
         return sb.ToString();
@@ -47,6 +57,13 @@ public sealed class CsvExportService
         await File.WriteAllTextAsync(filePath, csv, Encoding.UTF8).ConfigureAwait(false);
         // SEC-4: user-chosen destination — see LogPathProjection.
         Logger.Information("Exported transcriptions: filePath={UserFilePath}", Helpers.LogPathProjection.FileNameOnly(filePath));
+    }
+
+    // HIS-25: a count, never the paths — the export leaves the reference files' names out.
+    private static string ReferenceCount(string? encoded)
+    {
+        var count = Helpers.ReferencePathList.Decode(encoded).Count;
+        return count == 0 ? "" : count.ToString(CultureInfo.InvariantCulture);
     }
 
     private static string EscapeCsv(string value)

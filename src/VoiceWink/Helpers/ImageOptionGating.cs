@@ -24,11 +24,13 @@ namespace VoiceWink.Helpers;
 /// Thinking levels to offer (Gemini-direct only, <see cref="ImageOptions.SupportedThinkingFor"/>).
 /// Empty or null ⇒ hide the thinking row entirely.
 /// </param>
+/// <param name="Formats">IMG-35: output formats to offer (Gemini-direct only). Empty or null ⇒ hide the row.</param>
 public readonly record struct ImageOptionGating(
     IReadOnlyList<string> Aspects,
     IReadOnlyList<string> Tiers,
     IReadOnlyList<string> Qualities,
-    IReadOnlyList<string>? Thinking = null)
+    IReadOnlyList<string>? Thinking = null,
+    IReadOnlyList<string>? Formats = null)
 {
     /// <summary>
     /// Hide the aspect row when the model publishes no <c>aspect_ratio</c> — today the
@@ -59,6 +61,12 @@ public readonly record struct ImageOptionGating(
     /// <summary>The thinking levels to offer, never null (null-safe view of <see cref="Thinking"/>).</summary>
     public IReadOnlyList<string> ThinkingLevels => Thinking ?? global::System.Array.Empty<string>();
 
+    /// <summary>IMG-35: same rule for the output-format row.</summary>
+    public bool ShowFormat => Formats is { Count: > 0 };
+
+    /// <summary>The formats to offer, never null.</summary>
+    public IReadOnlyList<string> FormatTags => Formats ?? global::System.Array.Empty<string>();
+
     /// <summary>
     /// Decide from the model the run will ACTUALLY use and what that model publishes.
     ///
@@ -74,7 +82,8 @@ public readonly record struct ImageOptionGating(
             ImageOptions.SupportedAspectsFor(provider, model, capabilities),
             ImageOptions.SupportedTiersFor(provider, model, capabilities),
             ImageOptions.SupportedQualitiesFor(provider, model, capabilities),
-            ImageOptions.SupportedThinkingFor(provider, model));
+            ImageOptions.SupportedThinkingFor(provider, model),
+            ImageOptions.SupportedFormatsFor(provider, model));
 
     /// <summary>
     /// IMG-21: where <see cref="Decide"/>'s answer came from, in words for the options dialog's

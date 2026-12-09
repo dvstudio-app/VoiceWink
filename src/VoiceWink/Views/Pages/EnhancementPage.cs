@@ -2111,12 +2111,36 @@ public sealed class EnhancementPage : Page
                 thinkingAsk.NoteUserPick(AppTheme.SelectedIndicatorTag(thinkingCombo));
             };
 
+            // ── Output format (IMG-35, Gemini-direct image models) ──────────
+            // Built like the Thinking row; shown only for a model that takes it (ImageOptions.SupportedFormatsFor).
+            var formatLabel = new TextBlock
+            {
+                Text = "Format",
+                FontSize = 13,
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
+                Margin = new Thickness(0, 12, 0, 6),
+                Visibility = Visibility.Collapsed
+            };
+            var formatCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
+            AppTheme.AllowParentScroll(formatCombo);
+            var formatAsk = new QualitySelectionTracker(prompt.ImageFormat);
+            using (formatAsk.BeginPopulate())
+            {
+                AppTheme.PopulateImageFormatComboWithIndicators(formatCombo, prompt.ImageFormat);
+            }
+            formatCombo.SelectionChanged += (_, _) =>
+            {
+                if (formatAsk.IsPopulating) return;
+                formatAsk.NoteUserPick(AppTheme.SelectedIndicatorTag(formatCombo));
+            };
+
             // UI-19: same guard as the options dialog — the closed box is re-asserted after every
             // dropdown close, and what it held before is logged.
             ComboSelectionBoxGuard.Attach(aspectCombo, "aspect");
             ComboSelectionBoxGuard.Attach(sizeCombo, "size");
             ComboSelectionBoxGuard.Attach(qualityCombo, "quality", () => qualityAsk.BeginPopulate());
             ComboSelectionBoxGuard.Attach(thinkingCombo, "thinking", () => thinkingAsk.BeginPopulate());
+            ComboSelectionBoxGuard.Attach(formatCombo, "format", () => formatAsk.BeginPopulate());
 
             var qualityHint = new TextBlock
             {
@@ -2147,7 +2171,7 @@ public sealed class EnhancementPage : Page
 
             // UI-19: RefreshModelOptions re-gates after its fetch, which can land while one of
             // these rows has its dropdown open; the replay waits for that close (ComboDropDownGate).
-            ComboDropDownGate.Watch(aspectCombo, sizeCombo, qualityCombo, thinkingCombo);
+            ComboDropDownGate.Watch(aspectCombo, sizeCombo, qualityCombo, thinkingCombo, formatCombo);
 
             // Re-filter the aspect / size / quality dropdowns based on the resolved provider+model.
             // Also toggles visibility of the Size + Quality sub-sections when the model doesn't
@@ -2156,7 +2180,7 @@ public sealed class EnhancementPage : Page
             {
                 if (typeCombo.SelectedIndex != 1) return; // only meaningful on the image branch
                 if (ComboDropDownGate.TryDefer(() => { if (!dialogClosed) RefreshImageOptionGating(); },
-                        aspectCombo, sizeCombo, qualityCombo, thinkingCombo)) return;
+                        aspectCombo, sizeCombo, qualityCombo, thinkingCombo, formatCombo)) return;
                 var provider = EffectiveProvider();
                 // IMG-5: "(Default)" must gate against the model the RUNTIME would pick, not the
                 // provider's hardcoded default. Resolved with a NULL prompt deliberately — that is
@@ -2245,6 +2269,21 @@ public sealed class EnhancementPage : Page
                             gating.ThinkingLevels);
                     }
                 }
+
+                // IMG-35 Format: the same hide-AND-skip-repopulate rule.
+                var fVis = gating.ShowFormat ? Visibility.Visible : Visibility.Collapsed;
+                formatLabel.Visibility = fVis;
+                formatCombo.Visibility = fVis;
+                if (gating.ShowFormat)
+                {
+                    using (formatAsk.BeginPopulate())
+                    {
+                        AppTheme.PopulateImageFormatComboWithIndicators(
+                            formatCombo,
+                            ImageOptions.ClampFormat(formatAsk.Requested, gating.FormatTags),
+                            gating.FormatTags);
+                    }
+                }
             }
             RefreshImageOptionGating();
             // UI-18: and again once the dialog is on screen. The populate above runs before
@@ -2302,6 +2341,8 @@ public sealed class EnhancementPage : Page
                 {
                     thinkingLabel.Visibility = Visibility.Collapsed;
                     thinkingCombo.Visibility = Visibility.Collapsed;
+                    formatLabel.Visibility = Visibility.Collapsed;
+                    formatCombo.Visibility = Visibility.Collapsed;
                 }
                 askSizeLabel.Visibility = vis;
                 askSizeToggle.Visibility = vis;
@@ -2536,7 +2577,7 @@ public sealed class EnhancementPage : Page
             foreach (var (field, label) in new (FrameworkElement, TextBlock)[]
                      {
                          (nameBox, nameLabel), (typeCombo, typeLabel), (aspectCombo, aspectLabel), (sizeCombo, sizeLabel),
-                         (qualityCombo, qualityLabel), (thinkingCombo, thinkingLabel), (providerCombo, providerLabel),
+                         (qualityCombo, qualityLabel), (thinkingCombo, thinkingLabel), (formatCombo, formatLabel), (providerCombo, providerLabel),
                          (modelCombo, modelLabel), (languageCombo, languageLabel), (askSizeToggle, askSizeLabel),
                      })
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(field, label);
@@ -2551,6 +2592,7 @@ public sealed class EnhancementPage : Page
                     sizeLabel, sizeCombo, sizeHint,
                     qualityLabel, qualityCombo, qualityHint,
                     thinkingLabel, thinkingCombo,
+                    formatLabel, formatCombo,
                     askSizeLabel, askSizeToggle, askSizeHint,
                     providerLabel, providerCombo, providerHint,
                     modelLabel, modelCombo,
@@ -2599,6 +2641,7 @@ public sealed class EnhancementPage : Page
                 // would otherwise be SAVED as Enhanced and downgraded for good (Codex diff r1).
                 var imageQuality = qualityAsk.Requested;
                 var imageThinking = thinkingAsk.Requested; // the ask, for the same reason as quality
+                var imageFormat = formatAsk.Requested;
                 var askImageSize = isImage && askSizeToggle.IsOn;
 #if DEBUG
                 // ENH-8: persisted via the same UpdatePromptConfig save (mutate-then-save,
@@ -2617,7 +2660,7 @@ public sealed class EnhancementPage : Page
                 var languageTag = (languageCombo.SelectedItem as ComboBoxItem)?.Tag as string;
                 prompt.LanguageOverride = string.IsNullOrWhiteSpace(languageTag) ? null : languageTag;
                 _viewModel.UpdatePromptConfig(prompt, isImage, providerOverride, modelOverride,
-                    imageAspect, imageSizeTier, askImageSize, imageQuality, imageThinking);
+                    imageAspect, imageSizeTier, askImageSize, imageQuality, imageThinking, imageFormat);
                 RefreshPromptList();
             };
 

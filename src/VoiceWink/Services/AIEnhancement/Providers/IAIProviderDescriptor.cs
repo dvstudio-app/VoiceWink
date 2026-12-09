@@ -44,6 +44,7 @@ public interface IAIProviderDescriptor
         string? imageSizeTier,
         string? imageQuality,
         string? imageThinking,
+        string? imageFormat,
         IReadOnlyList<ReferenceImage> references,
         CancellationToken ct);
 

@@ -36,5 +36,6 @@ public sealed record RedoContext(
     int? PreviousImageCount = null,       // IMG-3: seeds the next dialog's Versions picker AND carries the confirmed run count back to dispatch (dialog-authoritative on confirm, like References); null = fresh chain, seed 1
     bool IsNewGeneration = false,         // IMG-1 text-first entry: no lineage — dialog says "Generate Image"/"Generate", not "Regenerate"/"Run"
     IReadOnlyList<ReferenceImageSelection>? References = null, // ENH-6/6f: reference images riding this generation, selection order (dialog is authoritative — its confirm overwrites this; ALWAYS an immutable snapshot, null ≡ empty)
-    string? PreviousImageThinking = null  // image thinking level used in previous generation (for pre-selection)
+    string? PreviousImageThinking = null, // image thinking level used in previous generation (for pre-selection)
+    string? PreviousImageFormat = null    // IMG-35: image output format used in previous generation (for pre-selection)
 );

@@ -17,6 +17,18 @@ https://github.com/dvstudio-app/VoiceWink/releases.
 
 ## [Unreleased]
 
+## [1.136.439] - 2026-12-09
+
+- Gemini images now default to Nano Banana 3, with sizes up to 8K and a new Format option: PNG, JPEG or a transparent background.
+- Images over 50 MB, such as 8K images, can now be used as reference images.
+- More Gemini image models offer the Format and Thinking options.
+- Gemini's newer image models take up to 14 reference images.
+- History shows every image option, the image's pixel size, and what you asked for when the model needed a different setting.
+- History's CSV export includes the image options.
+- History's "Load more" no longer skips rows after a failed load.
+- A Retry or "Run again" dialog left open while a recording failed to start no longer runs against the wrong window.
+- The License page now explains when its automatic check blocks an activation or deactivation.
+
 ## [1.135.438] - 2026-12-05
 
 - Dictating with a speech model whose download you cancelled now says so, instead of "Transcription failed".

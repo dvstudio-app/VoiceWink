@@ -130,7 +130,7 @@ public class CustomPrompt : IJsonOnDeserializing, IJsonOnDeserialized
 
     /// <summary>
     /// Thinking level for image generation (owner decision 2026-10-11): the tags in
-    /// <c>ImageOptions.AllThinkingLevels</c> — "minimal", "medium", "high". Null = Auto (the field is
+    /// <c>ImageOptions.AllThinkingLevels</c> — "minimal", "low", "medium", "high". Null = Auto (the field is
     /// omitted and the model's default applies). Gemini-direct only (<c>ImageOptions.SupportedThinkingFor</c>);
     /// clamped DOWN on a model that lacks the level, to Auto on one without thinking. Only used when
     /// IsImageGeneration is true. WhenWritingNull keeps untouched prompts byte-identical on disk;
@@ -139,6 +139,14 @@ public class CustomPrompt : IJsonOnDeserializing, IJsonOnDeserialized
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ImageThinking { get; set; }
+
+    /// <summary>
+    /// IMG-35 output format for image generation: the tags in <c>ImageOptions.AllFormats</c> — "png",
+    /// "jpeg", "transparent". Null = Auto (the model's default). Gemini-direct only
+    /// (<c>ImageOptions.SupportedFormatsFor</c>); stored like <see cref="ImageThinking"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ImageFormat { get; set; }
 
     public DateTime DateCreated { get; set; } = DateTime.UtcNow;
 

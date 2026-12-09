@@ -674,7 +674,8 @@ internal sealed class RedoRetryController
         string? previousImageAspect = null,
         string? previousImageSizeTier = null,
         string? previousImageQuality = null,
-        string? previousImageThinking = null)
+        string? previousImageThinking = null,
+        string? previousImageFormat = null)
     {
         IReadOnlyList<ReferenceImageSelection>? references = null;
         if (Helpers.ReferenceImagePolicy.IsUsableAppImagePath(imagePath, AppPaths.ImagesDir, out var fullPath))
@@ -689,7 +690,7 @@ internal sealed class RedoRetryController
         RequestModelPickerWithContext(BuildNewGenerationContext(
             previousProvider, previousModel,
             previousImageAspect, previousImageSizeTier, previousImageQuality, previousImageThinking,
-            references));
+            references, previousImageFormat));
     }
 
     /// <summary>
@@ -709,6 +710,7 @@ internal sealed class RedoRetryController
         copy.ImageSizeTier = row.ImageSizeTier;
         copy.ImageQuality = row.ImageQuality;
         copy.ImageThinking = row.ImageThinking;
+        copy.ImageFormat = row.ImageFormat;
         return copy;
     }
 
@@ -728,7 +730,8 @@ internal sealed class RedoRetryController
         string? previousImageSizeTier,
         string? previousImageQuality,
         string? previousImageThinking,
-        IReadOnlyList<ReferenceImageSelection>? references)
+        IReadOnlyList<ReferenceImageSelection>? references,
+        string? previousImageFormat = null)
         => new(
             RawText: "",
             EnhancedText: null,
@@ -747,7 +750,8 @@ internal sealed class RedoRetryController
             PreviousImageQuality: previousImageQuality,
             IsNewGeneration: true,
             References: references?.ToArray(),
-            PreviousImageThinking: previousImageThinking);
+            PreviousImageThinking: previousImageThinking,
+            PreviousImageFormat: previousImageFormat);
 
     /// <summary>
     /// Which window a redo should paste into — the FRESHLY captured foreground, or nothing.
@@ -1135,7 +1139,8 @@ internal sealed class RedoRetryController
                 PreviousImageSizeTier: ctx.Prompt?.ImageSizeTier,
                 PreviousImageQuality: ctx.Prompt?.ImageQuality,
                 References: ctx.References,
-                PreviousImageThinking: ctx.Prompt?.ImageThinking
+                PreviousImageThinking: ctx.Prompt?.ImageThinking,
+                PreviousImageFormat: ctx.Prompt?.ImageFormat
             ), redoToneResolved);
             PairChooserRedo(pairWithHeldWav);
             Logger.Information("Redo enhancement completed with model {Model}", modelId);

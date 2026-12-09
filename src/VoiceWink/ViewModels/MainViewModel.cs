@@ -1732,7 +1732,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                             generation.Effective.SizeTier,
                             generation.Effective.Quality,
                             persist.RearmSelections,
-                            generation.Effective.Thinking);
+                            generation.Effective.Thinking,
+                            generation.Effective.Format);
                     return persist;
                 },
                 resumeAfterCommit: _imageJob.EndCommitResumeGenerating,
@@ -1962,7 +1963,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         string? sizeTier,
         string? quality,
         string? thinking,
-        string? referencePath)
+        string? format,
+        string? referencePath,
+        string? asked = null)
         => new()
         {
             // The effective prompt that actually generated the image (dialog-edited),
@@ -1982,6 +1985,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             ImageSizeTier = sizeTier,
             ImageQuality = quality,
             ImageThinking = thinking,
+            ImageFormat = format,
+            ImageAsked = asked,
             // The run's version count, recorded on EVERY image row (N=1 included, as an
             // explicit 1) so History's Redo can restore it — see the property's docs.
             ImageVersionCount = Helpers.ImageBatchPolicy.ClampCount(req.Count),
@@ -2025,7 +2030,13 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                                 generation.Effective.SizeTier,
                                 generation.Effective.Quality,
                                 generation.Effective.Thinking,
-                                referencePath), CancellationToken.None);
+                                generation.Effective.Format,
+                                referencePath,
+                                // HIS-25: the asks the normalization changed, so History can show both.
+                                Helpers.ImageAskedOptions.Encode(
+                                    req.Prompt?.ImageAspect, req.Prompt?.ImageSizeTier, req.Prompt?.ImageQuality,
+                                    req.Prompt?.ImageThinking, req.Prompt?.ImageFormat, generation.Effective)),
+                                CancellationToken.None);
                         return row.Id;
                     }, CancellationToken.None);
                 return new Helpers.ItemRowWrite(row, persist.FreshCopyClaim, persist.RearmSelections);
@@ -2175,6 +2186,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                         req.Prompt?.ImageSizeTier,
                         req.Prompt?.ImageQuality,
                         req.Prompt?.ImageThinking,
+                        req.Prompt?.ImageFormat,
                         referencePath), CancellationToken.None);
                 disposition = write.Disposition;
                 return write.Id;
@@ -2214,10 +2226,12 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         string? previousImageAspect = null,
         string? previousImageSizeTier = null,
         string? previousImageQuality = null,
-        string? previousImageThinking = null)
+        string? previousImageThinking = null,
+        string? previousImageFormat = null)
         => _redoRetry.RequestNewImageGenerationWithReference(
             imagePath, previousProvider, previousModel,
-            previousImageAspect, previousImageSizeTier, previousImageQuality, previousImageThinking);
+            previousImageAspect, previousImageSizeTier, previousImageQuality, previousImageThinking,
+            previousImageFormat);
 
     public void RequestModelPickerWithContext(RedoContext ctx) => _redoRetry.RequestModelPickerWithContext(ctx);
 
@@ -3545,17 +3559,18 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         }
 
         // REL-59: a start that failed with no newer session gives back what it held; never over a newer arm.
+        // REL-63: as copies, so a dialog left open across this start sees a new arming and abandons.
         void RestoreHeldRecordings()
         {
             if (heldRetry != null && _redoCoordinator.LastRetryContext == null)
             {
-                ArmRetry(heldRetry, heldRetryTone, heldRetryText);
+                ArmRetry(heldRetry with { }, heldRetryTone, heldRetryText);
                 heldRetry = null;
             }
             // The start cleared ↻, so only the Redo last hotkey can still reach it (the REL-20 keep rule).
             if (heldLast != null && _lastRecording.Current == null && IsRedoLastHotkeyBound())
             {
-                _lastRecording.Retain(heldLast, pairedRedo: null);
+                _lastRecording.Retain(heldLast with { }, pairedRedo: null);
                 heldLast = null;
             }
         }
@@ -5989,7 +6004,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 PreviousImageAspect: prompt.ImageAspect,
                 PreviousImageSizeTier: prompt.ImageSizeTier,
                 PreviousImageQuality: prompt.ImageQuality,
-                PreviousImageThinking: prompt.ImageThinking);
+                PreviousImageThinking: prompt.ImageThinking,
+                PreviousImageFormat: prompt.ImageFormat);
 
             // IMG-32: another enhancement dialog open is a refusal — the words become a plain dictation, not a cancel.
             if (Interlocked.CompareExchange(ref _enhancementPickerActive, 1, 0) != 0)
@@ -6039,6 +6055,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             prompt.ImageSizeTier = picked.SizeTier;
             prompt.ImageQuality = picked.Quality;
             prompt.ImageThinking = picked.Thinking;
+            prompt.ImageFormat = picked.Format;
             if (!string.IsNullOrWhiteSpace(picked.Model))
                 prompt.ModelOverride = picked.Model;
             if (picked.Provider != null)
@@ -6395,7 +6412,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// </summary>
     internal sealed record LastCommittedItem(
         int? HistoryId, string? Aspect, string? SizeTier, string? Quality,
-        IReadOnlyList<ReferenceImageSelection>? RearmSelections, string? Thinking = null);
+        IReadOnlyList<ReferenceImageSelection>? RearmSelections, string? Thinking = null, string? Format = null);
 
     /// <summary>A composed terminal presentation, ready to materialize into
     /// <see cref="PendingImageCompletion"/> — status, tone, History assignment,
@@ -6498,7 +6515,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 PreviousImageCount: total,
                 IsNewGeneration: isNewGeneration,
                 References: references,
-                PreviousImageThinking: lastCommitted != null ? lastCommitted.Thinking : prompt?.ImageThinking));
+                PreviousImageThinking: lastCommitted != null ? lastCommitted.Thinking : prompt?.ImageThinking,
+                PreviousImageFormat: lastCommitted != null ? lastCommitted.Format : prompt?.ImageFormat));
     }
 
     /// <summary>

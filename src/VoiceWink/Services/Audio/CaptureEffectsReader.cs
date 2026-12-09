@@ -28,7 +28,7 @@ namespace VoiceWink.Services.Audio;
 /// driver DSP below the APO layer reports nothing, so "(none reported)" is a claim about the APO
 /// layer only. One ASSUMPTION rides the <c>default=</c> label rather than a measurement: NAudio's
 /// stock <c>WasapiCapture</c> never calls <c>IAudioClient2::SetClientProperties</c>, so our stream
-/// gets the default category — true for NAudio 2.2.1 by source inspection (the AUD-3 probe's
+/// gets the default category — true for NAudio 2.2.1–2.4.0 by source inspection (the AUD-3 probe's
 /// finding); a future NAudio that sets a category would silently make <c>default=</c> describe a
 /// chain our capture does not get. Re-check that inspection on any NAudio bump.</para>
 ///
@@ -54,6 +54,9 @@ public sealed class CaptureEffectsReader
     // stuck — so the honest cap is concurrency: one probe in flight, and while it is stuck every
     // further recording logs an honest "probe busy" line instead of queueing another worker.
     private int _probeInFlight;
+
+    /// <summary>Whether a probe still holds the single-flight gate; tests wait on it, not on the query count (TST-2).</summary>
+    internal bool IsProbeInFlight => Volatile.Read(ref _probeInFlight) != 0;
 
     public CaptureEffectsReader() : this(QueryEffectNames)
     {

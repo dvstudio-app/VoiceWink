@@ -65,6 +65,11 @@ public partial class LicenseViewModel : ObservableObject
 
     // The seat warning the running command added, so the wizard's one line shows only its own (LIC-9).
     private long? _commandSeatIncidentId;
+
+    // The click the current slot holder turned away, so a silent check's end line matches it (LIC-44).
+    private TurnedAwayClick _turnedAway;
+
+    private enum TurnedAwayClick { None, Check, Activate, Deactivate, StartTrial, ReturnToTryout }
     /// <summary>
     /// The user asked for the key form over a live tryout ("Activate now" on the tryout card). A
     /// panel-plan INPUT (<see cref="LicensePanelPlan.Resolve"/>), owned here rather than by the page
@@ -232,6 +237,22 @@ public partial class LicenseViewModel : ObservableObject
     /// </summary>
     internal const string BusyGateNotice = "Still finishing the previous action — one moment.";
 
+    /// <summary>A command turned away by a silent licence check, once that check ends (LIC-44).</summary>
+    internal const string ActivateNotDoneMessage =
+        "Activation was skipped because a license check was in progress.";
+
+    /// <summary>A command turned away by a silent licence check, once that check ends (LIC-44).</summary>
+    internal const string DeactivateNotDoneMessage =
+        "This device wasn't deactivated because a license check was in progress.";
+
+    /// <summary>A command turned away by a silent licence check, once that check ends (LIC-44).</summary>
+    internal const string StartTrialNotDoneMessage =
+        "The free trial didn't start because a license check was in progress.";
+
+    /// <summary>A command turned away by a silent licence check, once that check ends (LIC-44).</summary>
+    internal const string ReturnToTryoutNotDoneMessage =
+        "Couldn't return to your free trial because a license check was in progress.";
+
     /// <summary>A click refused because the page predates another activation; nothing reached the server (LIC-9).</summary>
     internal const string StaleViewMessage =
         "This page was out of date and has been refreshed; your key wasn't sent. Click Activate again if you still need to.";
@@ -249,7 +270,7 @@ public partial class LicenseViewModel : ObservableObject
         {
             // Only a user-initiated run speaks: the OnLoaded refresh being gated is invisible to the
             // user and should stay that way.
-            if (announce) Announce(BusyGateNotice, LicenseActivityKind.Progress);
+            if (announce) TurnAway(TurnedAwayClick.Check);
             return;
         }
         if (announce) Announce("Checking…", LicenseActivityKind.Progress);
@@ -263,6 +284,7 @@ public partial class LicenseViewModel : ObservableObject
         // would have asserted a cause it could not establish — the exact defect class LIC-13 spent
         // four panels fixing. Caught by the Codex plan round, 2026-09-04.
         var outcome = LicenseCheckOutcome.NotAttempted;
+        var turnedAway = TurnedAwayClick.None;
         try
         {
             var result = await _license.CheckWithOutcomeAsync(force: force);
@@ -288,7 +310,13 @@ public partial class LicenseViewModel : ObservableObject
             failed = true;
             Logger.Warning(ex, "License refresh failed (force={Force})", force);
         }
-        finally { ExitBusy(); }
+        finally
+        {
+            // Read inside the slot, so the record never outlives the holder it belongs to (LIC-44).
+            turnedAway = _turnedAway;
+            _turnedAway = TurnedAwayClick.None;
+            ExitBusy();
+        }
 
         if (announce)
         {
@@ -313,7 +341,15 @@ public partial class LicenseViewModel : ObservableObject
             // correctness lens). The unforced OnLoaded refresh keeps the clear: DescribeCheckOutcome's
             // NotAttempted wording is safe only for a forced check (see its doc), and an unforced run
             // that held the slot long enough to gate a click had reached the server anyway.
-            if (force)
+            //
+            // LIC-44: any OTHER command turned away gets a line saying it was not done, after either
+            // silent run — "Checked just now" under an Activate click hid that it was skipped.
+            var notDone = NotDoneMessage(turnedAway);
+            if (notDone is not null)
+            {
+                Announce(notDone, LicenseActivityKind.Failure);
+            }
+            else if (force)
             {
                 var (message, kind) = DescribeCheckOutcome(failed, outcome, statusBefore);
                 Announce(message, kind);
@@ -416,7 +452,7 @@ public partial class LicenseViewModel : ObservableObject
         // a cleared box while an activation was already in flight stamped "Enter your license key to
         // activate." — and the in-flight run's only clear happens on ENTRY, so that sentence then
         // rendered as a warning on the freshly Activated panel it had nothing to do with.
-        if (!TryEnterBusy()) { Announce(BusyGateNotice, LicenseActivityKind.Progress); return; }
+        if (!TryEnterBusy()) { TurnAway(TurnedAwayClick.Activate); return; }
 
         var key = LicenseKeyInput?.Trim() ?? string.Empty;
         if (string.IsNullOrEmpty(key))
@@ -555,7 +591,7 @@ public partial class LicenseViewModel : ObservableObject
     [RelayCommand]
     public async Task DeactivateAsync()
     {
-        if (!TryEnterBusy()) { Announce(BusyGateNotice, LicenseActivityKind.Progress); return; }
+        if (!TryEnterBusy()) { TurnAway(TurnedAwayClick.Deactivate); return; }
         // Deactivate has no confirmation dialog and its outcome copy is written below, so the one
         // thing missing was any sign it had started: during a stale-cache refresh the click was a
         // silent no-op, indistinguishable from success (LIC-15).
@@ -661,6 +697,7 @@ public partial class LicenseViewModel : ObservableObject
     {
         if (Interlocked.CompareExchange(ref _busyFlag, 1, 0) != 0) return false;
         _commandSeatIncidentId = null;
+        _turnedAway = TurnedAwayClick.None;
         IsBusy = true;
         return true;
     }
@@ -670,6 +707,23 @@ public partial class LicenseViewModel : ObservableObject
         Interlocked.Exchange(ref _busyFlag, 0);
         IsBusy = false;
     }
+
+    /// <summary>Show the busy notice and record the click; a command outranks a check (LIC-44).</summary>
+    private void TurnAway(TurnedAwayClick click)
+    {
+        if (click != TurnedAwayClick.Check || _turnedAway == TurnedAwayClick.None) _turnedAway = click;
+        Announce(BusyGateNotice, LicenseActivityKind.Progress);
+    }
+
+    /// <summary>The line for a turned-away command that was not done; null for a check or no click (LIC-44).</summary>
+    private static string? NotDoneMessage(TurnedAwayClick click) => click switch
+    {
+        TurnedAwayClick.Activate => ActivateNotDoneMessage,
+        TurnedAwayClick.Deactivate => DeactivateNotDoneMessage,
+        TurnedAwayClick.StartTrial => StartTrialNotDoneMessage,
+        TurnedAwayClick.ReturnToTryout => ReturnToTryoutNotDoneMessage,
+        _ => null,
+    };
 
     // ── LIC-19: message ownership ─────────────────────────────────────
 
@@ -698,7 +752,7 @@ public partial class LicenseViewModel : ObservableObject
     [RelayCommand]
     public void ReturnToTryout()
     {
-        if (!TryEnterBusy()) { Announce(BusyGateNotice, LicenseActivityKind.Progress); return; }
+        if (!TryEnterBusy()) { TurnAway(TurnedAwayClick.ReturnToTryout); return; }
         try
         {
             // Completed locally, so a prior command's activity line must not stand beside the card as
@@ -763,7 +817,7 @@ public partial class LicenseViewModel : ObservableObject
         // Ended under the paid key and "Your free trial has ended" would have met the user at their
         // first deactivation — the untouched-trial invariant the migration marker exists for, lost
         // to a double click. A trial started by mistake cannot be un-started, so the click waits.
-        if (!TryEnterBusy()) { Announce(BusyGateNotice, LicenseActivityKind.Progress); return; }
+        if (!TryEnterBusy()) { TurnAway(TurnedAwayClick.StartTrial); return; }
         try
         {
             var outcome = _license.StartFirstRunGrace();

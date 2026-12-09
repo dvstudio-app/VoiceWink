@@ -43,11 +43,21 @@ public class TranscriptionRecord
 
     /// <summary>
     /// Thinking level the generation actually used — or, on a failure row, the one requested (the
-    /// tags in <c>ImageOptions.AllThinkingLevels</c>: "minimal", "medium", "high"). Null = Auto or a
+    /// tags in <c>ImageOptions.AllThinkingLevels</c>: "minimal", "low", "medium", "high"). Null = Auto or a
     /// model without thinking levels. Gemini-direct image models only. Additive nullable column
     /// (2026-10-11), migrated by <c>App.InitializeDatabaseCore</c>.
     /// </summary>
     public string? ImageThinking { get; set; }
+
+    /// <summary>
+    /// IMG-35 output format the generation actually used — or, on a failure row, the one requested
+    /// (<c>ImageOptions.AllFormats</c>). Null = Auto. Additive nullable column, migrated by
+    /// <c>App.InitializeDatabaseCore</c>.
+    /// </summary>
+    public string? ImageFormat { get; set; }
+
+    /// <summary>HIS-25: the asks that differ from what was sent (<c>ImageAskedOptions</c>); null when none did, on failure rows and older rows. Additive column.</summary>
+    public string? ImageAsked { get; set; }
 
     /// <summary>
     /// How many versions the run that produced this row requested (1–4). Completes the

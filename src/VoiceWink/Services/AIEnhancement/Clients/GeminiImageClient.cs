@@ -25,7 +25,8 @@ public sealed class GeminiImageClient
         _config = config;
         // Reject oversized bodies during HTTP buffering, before JSON materialization.
         // The factory client is fresh here; this protects single and batch requests.
-        _http.MaxResponseContentBufferSize = HttpResponseExtensions.MaxImageResponseBytes;
+        // IMG-35: Gemini's own, larger limit — 8K replies (with their thought signature) reach ~110 MB.
+        _http.MaxResponseContentBufferSize = HttpResponseExtensions.MaxGeminiImageResponseBytes;
     }
 
     public async Task<byte[]> GenerateAsync(
@@ -35,7 +36,8 @@ public sealed class GeminiImageClient
         string? imageQuality = null,
         string? imageThinking = null,
         IReadOnlyList<ReferenceImage>? references = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? imageFormat = null)
     {
         var hasReferences = references is { Count: > 0 };
         var model = _config.ModelName;
@@ -48,16 +50,19 @@ public sealed class GeminiImageClient
         // Gemini has no separate "quality" knob — its imageSize covers what would be
         // both Tier and Quality on OpenAI; the normalizer nulls imageQuality.
         var normalized = ImageOptions.NormalizeForModel(
-            AIProvider.Gemini, model, imageAspect, imageSizeTier, imageQuality, thinking: imageThinking);
+            AIProvider.Gemini, model, imageAspect, imageSizeTier, imageQuality, thinking: imageThinking,
+            format: imageFormat);
         foreach (var adjustment in normalized.Adjustments)
             Logger.Information("Image option adjusted for {Model}: {Adjustment}", model, adjustment);
         var aspectRatio = normalized.Aspect;
         var geminiImageSize = normalized.SizeTier;
         var thinkingLevel = ImageOptions.ThinkingToGeminiLevel(normalized.Thinking);
+        var outputMime = ImageOptions.FormatToGeminiMime(normalized.Format);
+        var transparent = normalized.Format == ImageOptions.FormatTransparent;
 
-        Logger.Information("Gemini image generation: model={Model}, aspect={Aspect}, tier={Tier}, thinking={Thinking}, references={References}, prompt length={Length}",
+        Logger.Information("Gemini image generation: model={Model}, aspect={Aspect}, tier={Tier}, thinking={Thinking}, format={Format}, references={References}, prompt length={Length}",
             model, aspectRatio ?? "auto", geminiImageSize ?? "auto", normalized.Thinking ?? "auto",
-            ReferenceLogFormat.Describe(references), prompt.Length);
+            normalized.Format ?? "auto", ReferenceLogFormat.Describe(references), prompt.Length);
 
         var baseUrl = _config.GetBaseUrl().TrimEnd('/');
         var endpoint = $"{baseUrl}/models/{model}:generateContent";
@@ -69,13 +74,21 @@ public sealed class GeminiImageClient
         {
             ["responseModalities"] = hasReferences ? new[] { "TEXT", "IMAGE" } : new[] { "IMAGE" }
         };
-        if (aspectRatio != null || geminiImageSize != null)
+        if (aspectRatio != null || geminiImageSize != null || transparent)
         {
             var imageConfig = new Dictionary<string, object>();
             if (aspectRatio != null) imageConfig["aspectRatio"] = aspectRatio;
             if (geminiImageSize != null) imageConfig["imageSize"] = geminiImageSize;
+            // IMG-35: Gemini rejects TRANSPARENT unless the output is PNG; the mime below always is.
+            if (transparent) imageConfig["background"] = "TRANSPARENT";
             generationConfig["imageConfig"] = imageConfig;
         }
+        // IMG-35: output format, sent only when chosen — Auto keeps the model's default (JPEG on Nano Banana 3).
+        if (outputMime != null)
+            generationConfig["responseFormat"] = new Dictionary<string, object>
+            {
+                ["image"] = new Dictionary<string, object> { ["mimeType"] = outputMime }
+            };
         // Thinking level (2026-10-11): generateContent's generationConfig.thinkingConfig.thinkingLevel.
         // Sent only for an explicit level — Auto omits the object, so the model's default applies and a
         // request without a level is exactly what it was before this option existed.
@@ -176,7 +189,8 @@ public sealed class GeminiImageClient
     /// JsonDocument disposes inside it, before the gate releases.</summary>
     private static async Task<byte[]> MaterializeResponseAsync(HttpResponseMessage response, CancellationToken ct)
     {
-        using var reply = await response.Content.ReadImageJsonAsync(ct).ConfigureAwait(false);
+        using var reply = await response.Content.ReadImageJsonAsync(
+            ct, HttpResponseExtensions.MaxGeminiImageResponseBytes).ConfigureAwait(false);
         var doc = reply.Doc;
 
         // Response: { "candidates": [{ "content": { "parts": [{ "inlineData": { "mimeType": "image/png", "data": "..." } }] } }] }

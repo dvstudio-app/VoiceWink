@@ -769,6 +769,16 @@ public static class AppTheme
             combo, IndicatorComboRows.Filter(ImageOptions.ThinkingComboRows, allowedLevels), selectedLevel);
     }
 
+    /// <summary>IMG-35: populate an output-format combo; rows live in <see cref="ImageOptions.FormatComboRows"/>.</summary>
+    public static void PopulateImageFormatComboWithIndicators(
+        ComboBox combo,
+        string? selectedFormat,
+        global::System.Collections.Generic.IReadOnlyCollection<string>? allowedFormats = null)
+    {
+        PopulateIndicatorCombo(
+            combo, IndicatorComboRows.Filter(ImageOptions.FormatComboRows, allowedFormats), selectedFormat);
+    }
+
     /// <summary>
     /// Shared helper for populating a ComboBox with indicator-box items. Atomically replaces the
     /// rows, so callers can re-populate freely (e.g. when the filter list changes after a provider

@@ -10,9 +10,9 @@
     <UseWinUI>true</UseWinUI>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>1.135.438</Version>
-    <AssemblyVersion>1.135.438.0</AssemblyVersion>
-    <FileVersion>1.135.438.0</FileVersion>
+    <Version>1.136.439</Version>
+    <AssemblyVersion>1.136.439.0</AssemblyVersion>
+    <FileVersion>1.136.439.0</FileVersion>
     <Company>DV Studio</Company>
     <Authors>Dieter Verlaeckt</Authors>
     <Product>VoiceWink</Product>
@@ -215,17 +215,17 @@
     <PackageReference Include="Microsoft.Windows.AI.MachineLearning" Version="2.4.89" ExcludeAssets="all" />
 
     <!-- MVVM -->
-    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
 
     <!-- Dependency Injection -->
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.14" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.15" />
 
     <!-- HttpClient factory (retry handler + handler pool lifetime) -->
-    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.14" />
+    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.15" />
 
     <!-- Database -->
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.14" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.14">
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.15" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.15">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
@@ -244,10 +244,10 @@
     <PackageReference Include="Velopack" Version="0.0.1298" />
 
     <!-- Image processing (clipboard DIB conversion for image paste) -->
-    <PackageReference Include="System.Drawing.Common" Version="10.0.14" />
+    <PackageReference Include="System.Drawing.Common" Version="10.0.15" />
 
     <!-- Audio -->
-    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="NAudio" Version="2.4.0" />
 
     <!-- Whisper -->
     <PackageReference Include="Whisper.net" Version="1.9.1" />
@@ -292,15 +292,15 @@
     <PackageReference Include="WinUIEx" Version="2.5.0" />
 
     <!-- Logging -->
-    <PackageReference Include="Serilog" Version="4.1.0" />
+    <PackageReference Include="Serilog" Version="4.4.0" />
     <PackageReference Include="Serilog.Sinks.File" Version="6.0.0" />
     <PackageReference Include="Serilog.Sinks.Debug" Version="3.0.0" />
 
     <!-- DPAPI for API key encryption -->
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.14" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.15" />
 
     <!-- WMI for SMBIOS UUID read in hardware fingerprint -->
-    <PackageReference Include="System.Management" Version="10.0.14" />
+    <PackageReference Include="System.Management" Version="10.0.15" />
 
     <!-- P/Invoke Generation -->
     <PackageReference Include="Microsoft.Windows.CsWin32" Version="0.3.106">

@@ -1687,13 +1687,13 @@ public sealed class AIEnhancementService
         var effective = Helpers.ImageOptions.NormalizeForModel(
             imageProvider, model, prompt?.ImageAspect, prompt?.ImageSizeTier, prompt?.ImageQuality,
             ImageCapabilitiesFor(imageProvider, model), FirstReferenceSize(referenceImages),
-            prompt?.ImageThinking);
+            prompt?.ImageThinking, prompt?.ImageFormat);
         foreach (var adjustment in effective.Adjustments)
             Logger.Information("Image option adjusted for {Model}: {Adjustment}", model, adjustment);
         var referencesDescription = ReferenceLogFormat.Describe(referenceImages);
-        Logger.Information("Image generation: provider={Provider}, model={Model}, aspect={Aspect}, tier={Tier}, quality={Quality}, thinking={Thinking}, references={References}, descriptionLength={DescriptionLength}",
+        Logger.Information("Image generation: provider={Provider}, model={Model}, aspect={Aspect}, tier={Tier}, quality={Quality}, thinking={Thinking}, format={Format}, references={References}, descriptionLength={DescriptionLength}",
             imageProvider, model, effective.Aspect ?? "auto", effective.SizeTier ?? "auto", effective.Quality ?? "auto",
-            effective.Thinking ?? "auto", referencesDescription, description.Length);
+            effective.Thinking ?? "auto", effective.Format ?? "auto", referencesDescription, description.Length);
         Helpers.PromptTraceLog.Write(Helpers.PromptTraceOp.ImageGeneration,
             new Helpers.TraceMeta(Provider: imageProvider.ToString(), Model: model),
             $"image generation · {imageProvider} · {model}",
@@ -1702,12 +1702,13 @@ public sealed class AIEnhancementService
             ("size tier", effective.SizeTier ?? "auto"),
             ("quality", effective.Quality ?? "auto"),
             ("thinking", effective.Thinking ?? "auto"),
+            ("format", effective.Format ?? "auto"),
             ("references", referencesDescription));
 
         var bytes = await Helpers.OperationTiming.TimeImageAsync(imageProvider.ToString(), model,
             () => descriptor.GenerateImageAsync(
                 _httpFactory, config, description, effective.Aspect, effective.SizeTier, effective.Quality,
-                effective.Thinking, referenceImages, ct), ct).ConfigureAwait(false);
+                effective.Thinking, effective.Format, referenceImages, ct), ct).ConfigureAwait(false);
         return ClassifyGeneratedImage(bytes, referenceImages, effective);
     }
 
@@ -1793,7 +1794,7 @@ public sealed class AIEnhancementService
     /// IMG-4: the batch's ONE shared read — today's exact validated multi-read with the
     /// count-scoped aggregate budget (<see cref="Helpers.ReferenceImagePolicy.MaxBatchTotalBytes"/>:
     /// N concurrent payload builds multiply the transient allocation, so the budget
-    /// divides by the version count, never below one full-size reference). A budget overflow is rethrown with the COUNT-SPECIFIC limit in the message
+    /// divides by the version count, never below 50 MB or the largest reference — IMG-40). A budget overflow is rethrown with the COUNT-SPECIFIC limit in the message
     /// — the inner read's message names the single-call constant, which would misstate
     /// the batch's actual bound. Backstop only: the dialog confirm gate enforces the
     /// same policy before any spend.
@@ -1801,7 +1802,9 @@ public sealed class AIEnhancementService
     internal static async Task<IReadOnlyList<ReferenceImage>> ReadReferenceImagesForBatchAsync(
         IReadOnlyList<Models.ReferenceImageSelection>? selections, int versionCount, CancellationToken ct)
     {
-        var budget = Helpers.ReferenceImagePolicy.MaxBatchTotalBytes(versionCount);
+        // IMG-40 (GLM diff r1): size probes off the caller thread, which is the UI-affine job body.
+        var largest = await Task.Run(() => LargestReferenceBytes(selections), ct).ConfigureAwait(false);
+        var budget = Helpers.ReferenceImagePolicy.MaxBatchTotalBytes(versionCount, largest);
         try
         {
             return await ReadReferenceImagesAsync(
@@ -1815,6 +1818,18 @@ public sealed class AIEnhancementService
         }
     }
 
+    // Sizes only the batch budget; the read gate still verifies each file. Unreadable sizes count 0.
+    private static long LargestReferenceBytes(IReadOnlyList<Models.ReferenceImageSelection>? selections)
+    {
+        long largest = 0;
+        foreach (var selection in selections ?? Array.Empty<Models.ReferenceImageSelection>())
+        {
+            try { largest = Math.Max(largest, new FileInfo(selection.Path).Length); }
+            catch (Exception) { }
+        }
+        return largest;
+    }
+
     // totalBudget / transformedBudget are TEST SEAMS (defaulting to the real aggregate
     // bound): the running subtractions below are the invariants under test, and only a
     // sub-real budget can exercise them against small fixture files (Codex diff review
@@ -1822,7 +1837,7 @@ public sealed class AIEnhancementService
     // lengths (pre-allocation, unchanged semantics), transformedBudget measures the
     // PROVIDER-READY bytes after a possible re-encode — normalization can EXPAND the
     // payload, and the inline transports copy the transformed bytes through
-    // base64/JSON, so the 50 MB copy invariant must hold on what is uploaded. The
+    // base64/JSON, so the aggregate copy invariant must hold on what is uploaded. The
     // remaining transformed allowance THREADS into the normalizer (ENH-6i diff r1) so
     // a cumulative overflow rejects BEFORE the normalized output array allocates.
     // IMG-6 (owner: "NO CAP") — CORRECTED after the first attempt made this gate PER-MODEL (Codex
@@ -1895,11 +1910,11 @@ public sealed class AIEnhancementService
     }
 
     // Root-dir seams for tests (the public entry pins the real app folders).
-    // remainingBudget (ENH-6f): the multi-read's running aggregate allowance, checked at
-    // the same pre-allocation point as the per-item cap; long.MaxValue = unbudgeted.
+    // remainingBudget (ENH-6f): the multi-read's running aggregate allowance, checked before
+    // allocation; a single read defaults to the whole 150 MB aggregate (IMG-40).
     internal static async Task<ReferenceImage?> ReadReferenceImageAsync(
         Models.ReferenceImageSelection? selection, string imagesDir, string referencesDir,
-        CancellationToken ct = default, long remainingBudget = long.MaxValue)
+        CancellationToken ct = default, long remainingBudget = Helpers.ReferenceImagePolicy.MaxTotalBytes)
     {
         var read = await ReadReferenceImageCoreAsync(
             selection, imagesDir, referencesDir, ct, remainingBudget).ConfigureAwait(false);
@@ -1916,7 +1931,7 @@ public sealed class AIEnhancementService
     // output array allocates (ENH-6i diff r1).
     internal static async Task<(ReferenceImage Image, long OriginalBytes)?> ReadReferenceImageCoreAsync(
         Models.ReferenceImageSelection? selection, string imagesDir, string referencesDir,
-        CancellationToken ct = default, long remainingBudget = long.MaxValue,
+        CancellationToken ct = default, long remainingBudget = Helpers.ReferenceImagePolicy.MaxTotalBytes,
         long remainingTransformed = long.MaxValue)
     {
         if (selection == null) return null;
@@ -1966,11 +1981,8 @@ public sealed class AIEnhancementService
             var length = stream.Length;
             if (length == 0)
                 throw new ReferenceImageUnavailableException("Reference image is empty");
-            if (length > Helpers.ReferenceImagePolicy.MaxBytes)
-                throw new ReferenceImageUnavailableException(
-                    $"Reference image is too large (max {Helpers.ReferenceImagePolicy.MaxBytes / (1024 * 1024)} MB)");
-            // ENH-6f aggregate budget — checked at the same pre-allocation point as the
-            // per-item cap. NOT the collectable per-item type: overflow indicts the
+            // ENH-6f aggregate budget — checked pre-allocation; the only size bound since
+            // IMG-40 removed the per-item cap. NOT the collectable per-item type: overflow indicts the
             // selection as a whole (the multi-read aborts; whole-list sanitation).
             if (length > remainingBudget)
                 throw new ReferenceImageBudgetExceededException(
@@ -2627,13 +2639,13 @@ public sealed class AIEnhancementService
         var effective = Helpers.ImageOptions.NormalizeForModel(
             imageProvider, modelId, prompt?.ImageAspect, prompt?.ImageSizeTier, prompt?.ImageQuality,
             ImageCapabilitiesFor(imageProvider, modelId), FirstReferenceSize(referenceImages),
-            prompt?.ImageThinking);
+            prompt?.ImageThinking, prompt?.ImageFormat);
         foreach (var adjustment in effective.Adjustments)
             Logger.Information("Image option adjusted for {Model}: {Adjustment}", modelId, adjustment);
         var referencesDescription = ReferenceLogFormat.Describe(referenceImages);
-        Logger.Information("Image generation (redo): provider={Provider}, model={Model}, aspect={Aspect}, tier={Tier}, quality={Quality}, thinking={Thinking}, references={References}",
+        Logger.Information("Image generation (redo): provider={Provider}, model={Model}, aspect={Aspect}, tier={Tier}, quality={Quality}, thinking={Thinking}, format={Format}, references={References}",
             imageProvider, modelId, effective.Aspect ?? "auto", effective.SizeTier ?? "auto", effective.Quality ?? "auto",
-            effective.Thinking ?? "auto", referencesDescription);
+            effective.Thinking ?? "auto", effective.Format ?? "auto", referencesDescription);
         Helpers.PromptTraceLog.Write(Helpers.PromptTraceOp.ImageGenerationRedo,
             new Helpers.TraceMeta(Provider: imageProvider.ToString(), Model: modelId),
             $"image generation (redo) · {imageProvider} · {modelId}",
@@ -2642,12 +2654,13 @@ public sealed class AIEnhancementService
             ("size tier", effective.SizeTier ?? "auto"),
             ("quality", effective.Quality ?? "auto"),
             ("thinking", effective.Thinking ?? "auto"),
+            ("format", effective.Format ?? "auto"),
             ("references", referencesDescription));
 
         var bytes = await Helpers.OperationTiming.TimeImageAsync(imageProvider.ToString(), modelId,
             () => descriptor.GenerateImageAsync(
                 _httpFactory, config, description, effective.Aspect, effective.SizeTier, effective.Quality,
-                effective.Thinking, referenceImages, ct), ct).ConfigureAwait(false);
+                effective.Thinking, effective.Format, referenceImages, ct), ct).ConfigureAwait(false);
         return ClassifyGeneratedImage(bytes, referenceImages, effective);
     }
 }

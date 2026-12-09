@@ -16,23 +16,23 @@ listed transitive row re-read from the restored package graph; the shipped win-x
 
 | Package | Version | Licence (SPDX) | Project URL |
 |---|---|---|---|
-| CommunityToolkit.Mvvm | 8.4.0 | MIT | https://github.com/CommunityToolkit/dotnet |
+| CommunityToolkit.Mvvm | 8.4.2 | MIT | https://github.com/CommunityToolkit/dotnet |
 | H.NotifyIcon.WinUI | 2.1.0 | MIT | https://github.com/HavenDV/H.NotifyIcon |
-| Microsoft.EntityFrameworkCore.Design | 10.0.14 | MIT | https://github.com/dotnet/efcore |
-| Microsoft.EntityFrameworkCore.Sqlite | 10.0.14 | MIT | https://github.com/dotnet/efcore |
-| Microsoft.Extensions.DependencyInjection | 10.0.14 | MIT | https://github.com/dotnet/runtime |
-| Microsoft.Extensions.Http | 10.0.14 | MIT | https://github.com/dotnet/runtime |
+| Microsoft.EntityFrameworkCore.Design | 10.0.15 | MIT | https://github.com/dotnet/efcore |
+| Microsoft.EntityFrameworkCore.Sqlite | 10.0.15 | MIT | https://github.com/dotnet/efcore |
+| Microsoft.Extensions.DependencyInjection | 10.0.15 | MIT | https://github.com/dotnet/runtime |
+| Microsoft.Extensions.Http | 10.0.15 | MIT | https://github.com/dotnet/runtime |
 | Microsoft.Windows.CsWin32 | 0.3.106 | MIT | https://github.com/microsoft/CsWin32 |
 | Microsoft.WindowsAppSDK | 2.6.4 | MIT | https://github.com/microsoft/WindowsAppSDK |
-| NAudio | 2.2.1 | MIT | https://github.com/naudio/NAudio |
+| NAudio | 2.4.0 | MIT | https://github.com/naudio/NAudio |
 | Sentry.Serilog | 6.4.1 | MIT | https://github.com/getsentry/sentry-dotnet |
-| Serilog | 4.1.0 | Apache-2.0 | https://github.com/serilog/serilog |
+| Serilog | 4.4.0 | Apache-2.0 | https://github.com/serilog/serilog |
 | Serilog.Sinks.Debug | 3.0.0 | Apache-2.0 | https://github.com/serilog/serilog-sinks-debug |
 | Serilog.Sinks.File | 6.0.0 | Apache-2.0 | https://github.com/serilog/serilog-sinks-file |
 | SharpHook | 5.3.8 | MIT | https://github.com/TolikPylypchuk/SharpHook |
-| System.Drawing.Common | 10.0.14 | MIT | https://github.com/dotnet/runtime |
-| System.Management | 10.0.14 | MIT | https://github.com/dotnet/runtime |
-| System.Security.Cryptography.ProtectedData | 10.0.14 | MIT | https://github.com/dotnet/runtime |
+| System.Drawing.Common | 10.0.15 | MIT | https://github.com/dotnet/runtime |
+| System.Management | 10.0.15 | MIT | https://github.com/dotnet/runtime |
+| System.Security.Cryptography.ProtectedData | 10.0.15 | MIT | https://github.com/dotnet/runtime |
 | Velopack | 0.0.1298 | MIT | https://github.com/velopack/velopack |
 | Whisper.net | 1.9.1 | MIT | https://github.com/sandrohanea/whisper.net |
 | Whisper.net.Runtime | 1.9.1 | MIT | https://github.com/sandrohanea/whisper.net |
@@ -905,17 +905,17 @@ actually redistributed.
 | H.NotifyIcon | 2.1.0 | MIT | https://github.com/HavenDV/H.NotifyIcon |
 | Humanizer.Core | 2.14.1 | MIT | https://github.com/Humanizr/Humanizer |
 | Microsoft.CodeAnalysis.\* | 5.0.0 | MIT | https://github.com/dotnet/roslyn |
-| Microsoft.Data.Sqlite.Core | 10.0.14 | MIT | https://github.com/dotnet/efcore |
-| Microsoft.EntityFrameworkCore | 10.0.14 | MIT | https://github.com/dotnet/efcore |
-| Microsoft.EntityFrameworkCore.\* | 10.0.14 | MIT | https://github.com/dotnet/efcore |
+| Microsoft.Data.Sqlite.Core | 10.0.15 | MIT | https://github.com/dotnet/efcore |
+| Microsoft.EntityFrameworkCore | 10.0.15 | MIT | https://github.com/dotnet/efcore |
+| Microsoft.EntityFrameworkCore.\* | 10.0.15 | MIT | https://github.com/dotnet/efcore |
 | Microsoft.Extensions.AI.Abstractions | 10.2.0 | MIT | https://github.com/dotnet/extensions |
-| Microsoft.Extensions.\* (all others) | 10.0.14 | MIT | https://github.com/dotnet/runtime |
+| Microsoft.Extensions.\* (all others) | 10.0.15 | MIT | https://github.com/dotnet/runtime |
 | Microsoft.Web.WebView2 | 1.0.3719.77 | Proprietary — see Microsoft Software License Terms | https://aka.ms/webview2 |
-| Microsoft.Win32.SystemEvents | 10.0.14 | MIT | https://github.com/dotnet/runtime |
+| Microsoft.Win32.SystemEvents | 10.0.15 | MIT | https://github.com/dotnet/runtime |
 | Microsoft.Windows.SDK.\* | various | MIT (where applicable) | https://github.com/microsoft/win32metadata |
 | Microsoft.WindowsAppSDK.\* (Base/DWrite/Foundation/InteractiveExperiences/Runtime/Search/Widgets/WinUI) | 2.6.4 | MIT | https://github.com/microsoft/WindowsAppSDK |
 | Mono.TextTemplating | 3.0.0 | MIT | https://github.com/mono/t4 |
-| NAudio.\* (Asio/Core/Midi/Wasapi/WinForms/WinMM) | 2.2.1 | MIT | https://github.com/naudio/NAudio |
+| NAudio.\* (Asio/Core/Midi/Wasapi/WinForms/WinMM) | 2.4.0 | MIT | https://github.com/naudio/NAudio |
 | NuGet.Versioning | 6.14.0 | Apache-2.0 | https://github.com/NuGet/NuGet.Client |
 | SQLitePCLRaw.\* (bundle_e_sqlite3/core/lib.e_sqlite3/provider.e_sqlite3) | 2.1.13 | Apache-2.0 | https://github.com/ericsink/SQLitePCL.raw |
 | System.Composition.\* | 9.0.0 | MIT | https://github.com/dotnet/runtime |

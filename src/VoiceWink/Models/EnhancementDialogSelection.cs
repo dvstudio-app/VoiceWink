@@ -17,4 +17,5 @@ public sealed record EnhancementDialogSelection(
     string? Quality,
     IReadOnlyList<ReferenceImageSelection>? References = null, // ENH-6/6f: the dialog's reference strip (null/empty = none; snapshot, never the dialog's working list)
     int Count = 1, // IMG-3: the Versions picker (image dialogs only; text dialogs pass 1) — per-run choice, clamped at dispatch
-    string? Thinking = null); // image thinking level (Gemini-direct; null = Auto) — the ask, like Quality
+    string? Thinking = null, // image thinking level (Gemini-direct; null = Auto) — the ask, like Quality
+    string? Format = null); // IMG-35: image output format (Gemini-direct; null = Auto) — the ask, like Quality

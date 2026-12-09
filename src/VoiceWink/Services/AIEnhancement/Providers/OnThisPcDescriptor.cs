@@ -41,6 +41,7 @@ internal sealed class OnThisPcDescriptor : IAIProviderDescriptor
         string? imageSizeTier,
         string? imageQuality,
         string? imageThinking,
+        string? imageFormat,
         IReadOnlyList<ReferenceImage> references,
         CancellationToken ct)
         => throw new NotSupportedException("The local engine does not generate images.");

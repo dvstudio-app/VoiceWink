@@ -18,10 +18,10 @@ public sealed class GeminiDescriptor : IAIProviderDescriptor
 
     public bool SupportsImageGeneration => true;
 
-    // Nano Banana 2. MUST equal ImageOptions.DefaultModelFor(Gemini) — that one wins at runtime
+    // Nano Banana 3 (IMG-35). MUST equal ImageOptions.DefaultModelFor(Gemini) — that one wins at runtime
     // (AIEnhancementService.DefaultImageModelFor coalesces to this only if it returns null), so a
     // disagreement here is a value nothing reads. DefaultsAgreementTests pins the pair.
-    public string DefaultImageModel => "gemini-3.1-flash-image";
+    public string DefaultImageModel => "gemini-nano-banana-3";
 
     public Task<string> EnhanceTextAsync(
         IHttpClientFactory httpFactory,
@@ -42,11 +42,12 @@ public sealed class GeminiDescriptor : IAIProviderDescriptor
         string? imageSizeTier,
         string? imageQuality,
         string? imageThinking,
+        string? imageFormat,
         IReadOnlyList<ReferenceImage> references,
         CancellationToken ct)
     {
         var client = new GeminiImageClient(httpFactory.CreateClient("images"), config);
-        return client.GenerateAsync(description, imageAspect, imageSizeTier, imageQuality, imageThinking, references, ct);
+        return client.GenerateAsync(description, imageAspect, imageSizeTier, imageQuality, imageThinking, references, ct, imageFormat);
     }
 
     public async Task<ProviderModelList> FetchAvailableModelsAsync(

@@ -213,6 +213,8 @@ public sealed class GdprExportService
         r.ImageSizeTier,
         r.ImageQuality,
         r.ImageThinking,
+        r.ImageFormat,
+        r.ImageAsked,
         r.ImageVersionCount,
         ReferenceImageFiles = ReferenceBaseNames(r.ReferenceImagePath),
         r.CaptureDeviceName,

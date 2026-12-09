@@ -24,7 +24,7 @@ using Serilog;
 
 namespace VoiceWink.Services.Audio;
 
-/// <summary>NAudio 2.2.1's shared-mode WasapiCapture, except nothing on its capture thread can end the process (AUD-42).</summary>
+/// <summary>NAudio 2.2.1's (unchanged through 2.4.0) shared-mode WasapiCapture, except nothing on its capture thread can end the process (AUD-42).</summary>
 // shortcut: vendored NAudio 2.2.1 WasapiCapture, delete when NAudio moves to 3.x (guarded upstream since v3.0.1).
 internal sealed class GuardedWasapiCapture : IWaveIn
 {

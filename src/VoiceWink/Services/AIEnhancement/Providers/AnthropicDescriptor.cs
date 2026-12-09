@@ -34,6 +34,7 @@ public sealed class AnthropicDescriptor : IAIProviderDescriptor
         string? imageSizeTier,
         string? imageQuality,
         string? imageThinking,
+        string? imageFormat,
         IReadOnlyList<ReferenceImage> references,
         CancellationToken ct)
         => throw new NotSupportedException("Anthropic does not support image generation.");

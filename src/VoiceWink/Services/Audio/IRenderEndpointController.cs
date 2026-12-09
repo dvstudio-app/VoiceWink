@@ -165,7 +165,7 @@ public sealed class NAudioRenderEndpointController : IRenderEndpointController
     /// Release the device, swallowing a cleanup-only failure.
     ///
     /// <para>This is not defensive habit — it is required for correctness, and the mechanism is
-    /// specific. NAudio 2.2.1's <c>MMDevice.Dispose()</c> cascades into
+    /// specific. NAudio 2.2.1–2.4.0's <c>MMDevice.Dispose()</c> cascades into
     /// <c>AudioEndpointVolume.Dispose()</c>, whose FIRST statement is
     /// <c>Marshal.ThrowExceptionForHR(audioEndPointVolume.UnregisterControlChangeNotify(callBack))</c>.
     /// So a plain <c>using</c> lets a teardown failure escape from a method whose real operation had

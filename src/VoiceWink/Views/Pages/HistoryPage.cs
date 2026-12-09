@@ -1203,7 +1203,8 @@ public sealed class HistoryPage : Page
                 // dialog is authoritative and re-validates per origin, per item (a
                 // swept/missing copy degrades with a note there, never a dead path here).
                 References: DecodeRowReferences(capturedItem.ReferenceImagePath),
-                PreviousImageThinking: capturedItem.ImageThinking
+                PreviousImageThinking: capturedItem.ImageThinking,
+                PreviousImageFormat: capturedItem.ImageFormat
             );
 
             _mainViewModel.RequestModelPickerWithContext(ctx);
@@ -1278,7 +1279,8 @@ public sealed class HistoryPage : Page
                     capturedItem.ImageAspect,
                     capturedItem.ImageSizeTier,
                     capturedItem.ImageQuality,
-                    capturedItem.ImageThinking);
+                    capturedItem.ImageThinking,
+                    capturedItem.ImageFormat);
             };
             iterateBtn = iterateBorder;
         }
@@ -1516,24 +1518,20 @@ public sealed class HistoryPage : Page
         var modelInfo = ModelDisplayName.ResolveForHistory(t.ModelName);
         if (!string.IsNullOrEmpty(t.EnhancementModelName))
             modelInfo += $"  \u2192  {EngineModelLabel.ForHistory(t.EnhancementModelName)}";
-        // Image generation items: always show all three knobs with explicit labels so the user
-        // can see the full configuration that produced the image, with "Auto" for any unset slot.
-        // IsNullOrWhiteSpace (not IsNullOrEmpty) so a corrupt all-whitespace persisted value
-        // doesn't slip through. The quality label comes from the combo's own row table
-        // (IMG-14): the persisted "maximum" tag renders as "High" there, and a bare title-case of
-        // the tag would have shown "Xhigh" for the new tier.
+        // HIS-25: image options get their own line — every option the model offers, the ask
+        // beside a value the app changed, versions, references, pixel and file size.
         var imageDetails = "";
         if (IsImageHistoryItem(t))
         {
-            var aspect  = string.IsNullOrWhiteSpace(t.ImageAspect) ? "Auto" : t.ImageAspect!;
-            var size    = string.IsNullOrWhiteSpace(t.ImageSizeTier) ? "Auto" : t.ImageSizeTier!;
-            var quality = ImageOptions.QualityLabelFor(t.ImageQuality);
-            // Thinking shows only when a level was set \u2014 most models have none, and "Auto" on
-            // every row would describe a knob those models do not have.
-            var thinking = string.IsNullOrWhiteSpace(t.ImageThinking)
-                ? ""
-                : $"  \u2022  Thinking: {ImageOptions.ThinkingLabelFor(t.ImageThinking)}";
-            imageDetails = $"  \u2022  Aspect: {aspect}  \u2022  Size: {size}  \u2022  Quality: {quality}{thinking}{DescribeImageFileSize(t.ImageFilePath)}";
+            var (provider, model) = ProviderModelLabel.Parse(t.EnhancementModelName);
+            var (pixels, fileSize) = ReadImageFileFacts(t.ImageFilePath);
+            var line = HistoryImageDetails.Describe(
+                provider, model,
+                provider is { } p ? _enhancement.ImageCapabilitiesFor(p, model) : null,
+                t.ImageAspect, t.ImageSizeTier, t.ImageQuality, t.ImageThinking, t.ImageFormat,
+                t.ImageAsked, t.ImageVersionCount, ReferencePathList.Decode(t.ReferenceImagePath).Count,
+                pixels, fileSize);
+            if (line.Length > 0) imageDetails = "\n" + line;
         }
         var microphone = HistoryMicrophoneLabel.Describe(t.CaptureDeviceName, t.CaptureDeviceTag);
         var microphoneDetails = microphone is null ? "" : $"  \u2022  {microphone}";
@@ -1736,28 +1734,26 @@ public sealed class HistoryPage : Page
         return $"{bytes / (double)OneMb:0.0} MB";
     }
 
-    /// <summary>
-    /// "  •  2.6 MB" for the generated image file, empty when the path is absent or the
-    /// file is missing/unreadable — the size is cosmetic metadata and must never fail
-    /// the detail pane (failed generations have no image file at all). Stats only through
-    /// the F25 containment gate: the persisted path is a free-form DB string, and a
-    /// corrupt/imported row must not make the detail pane touch an arbitrary local or UNC
-    /// path (UI stall / outbound SMB auth); the gate rejects non-contained paths lexically
-    /// before any file I/O.
-    /// </summary>
-    private static string DescribeImageFileSize(string? imageFilePath)
+    // HIS-25: enough of the file for a header with a large EXIF block before the JPEG frame header.
+    private const int PixelHeaderBytes = 256 * 1024;
+
+    /// <summary>HIS-25: pixel and file size through the F25 containment gate (a stored path is free-form text); nulls when unreadable, never a throw.</summary>
+    private static (PixelSize? Pixels, string? FileSize) ReadImageFileFacts(string? imageFilePath)
     {
         try
         {
-            // Size read from the SAME verified handle the gate opened — a separate
+            // Read from the SAME verified handle the gate opened — a separate
             // FileInfo lookup on the returned path would re-resolve it (small TOCTOU).
             using var stream = ReferenceImagePolicy.TryOpenVerifiedAppImage(imageFilePath, AppPaths.ImagesDir);
-            if (stream == null || stream.Length <= 0) return string.Empty;
-            return "  •  " + FormatFileSize(stream.Length);
+            if (stream == null || stream.Length <= 0) return (null, null);
+            var fileSize = FormatFileSize(stream.Length);
+            var header = new byte[(int)Math.Min(stream.Length, PixelHeaderBytes)];
+            stream.ReadExactly(header);
+            return (ImagePixelSize.TryRead(header), fileSize);
         }
         catch
         {
-            return string.Empty;
+            return (null, null);
         }
     }
 }

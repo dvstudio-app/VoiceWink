@@ -13,26 +13,18 @@ public enum JpegContainerKind
 
 /// <summary>
 /// The single home for ENH-6 reference-image constraints: extension→mime whitelist
-/// and the size cap. Pure except <see cref="IsUsableAppImagePath"/> (File.Exists).
+/// and the size bounds. Pure except <see cref="IsUsableAppImagePath"/> (File.Exists) and
+/// <see cref="IsReferenceUsableAppImagePath"/> (opens the file).
 /// </summary>
 public static class ReferenceImagePolicy
 {
     /// <summary>
-    /// Maximum reference file size — an APP-SIDE sanity bound, deliberately NOT a
-    /// provider budget (owner decision 2026-07-13, supersedes the 10 MB cap sized to
-    /// Gemini's inline budget). Provider limits move without notice (Gemini's inline
-    /// budget went 20 MB → 100 MB in Jan 2026 while their own docs still disagree), so
-    /// they are not tracked here: a reference a provider won't take surfaces as that
-    /// provider's own error. What this bound protects is the app itself — the file is
-    /// read whole into memory and, on the inline transports (Gemini inline_data,
-    /// OpenRouter data-URL), copied through base64 (+33%), the JSON string, and its
-    /// UTF-8 bytes (transiently several times the file size; those builds run off the
-    /// calling thread), the upload must fit the images client's 5-min budget, and
-    /// ENH-6b persists a copy under %LOCALAPPDATA% (content-addressed and shared
-    /// between rows since ENH-6g). Checked against the opened stream's length BEFORE
-    /// any allocation or read.
+    /// The size above which the dialog warns that a reference is large (IMG-40, owner 2026-12-09:
+    /// no per-file limit, a warning above 50 MB). Also the batch budget's floor and the unit of
+    /// <see cref="MaxTotalBytes"/>. Provider limits are not tracked: a reference a provider refuses
+    /// surfaces as that provider's own error.
     /// </summary>
-    public const long MaxBytes = 50 * 1024 * 1024;
+    public const long LargeReferenceBytes = 50 * 1024 * 1024;
 
     /// <summary>
     /// <b>SUPERSEDED (owner, 2026-08-02): "NO CAP" — and the replacement is now IN CODE.</b> This 6
@@ -44,7 +36,7 @@ public static class ReferenceImagePolicy
     /// Maximum number of reference images per generation (ENH-6f) — a UI sanity bound,
     /// NOT a provider limit (providers cap differently — OpenAI edits ≤16, Gemini
     /// model-dependent — and move without notice; an over-count upload surfaces the
-    /// provider's own error, same philosophy as <see cref="MaxBytes"/>). The dialog
+    /// provider's own error, same philosophy as <see cref="LargeReferenceBytes"/>). The dialog
     /// refuses adds past this; the read gate re-checks as defense-in-depth.
     /// </summary>
     public const int MaxReferenceCount = 6;
@@ -56,8 +48,8 @@ public static class ReferenceImagePolicy
     /// limit capability in any way."</i> So a published maximum RAISES the bound (gpt-image
     /// publishes 16, gemini-3 14, riverflow-v2 10) rather than being clamped back to the app's
     /// sanity number. <see cref="MaxReferenceCount"/> remains the fallback for models with no
-    /// published figure — OpenAI-direct and Gemini-direct publish none, and Gemini's docs express
-    /// limits per ROLE (objects / characters / style) which the app has no concept of.</para>
+    /// published figure — OpenAI-direct and Gemini-direct publish none; their documented figures come
+    /// from <see cref="PublishedMaxForDirectProvider"/>.</para>
     ///
     /// <para><b>A published maximum is never used to LOWER the bound below what is already
     /// attached</b> — that is the enforcement question, and IMG-6 deliberately answers it with an
@@ -95,12 +87,14 @@ public static class ReferenceImagePolicy
 
     /// <summary>
     /// Documented reference maxima for the providers that publish NO catalog. OpenAI's edits route
-    /// documents 16 images for the gpt-image family; Gemini documents limits per ROLE (objects /
-    /// characters / style) which the app has no concept of, so it stays null and keeps the fallback.
+    /// documents 16 images for the gpt-image family. Gemini documents 14 in total per ROLE (objects /
+    /// characters / style) for its 3.x image models (IMG-41, <see cref="ImageOptions.GeminiDocumentedReferenceMax"/>);
+    /// the total is the add bound, the roles are the user's choice.
     /// Null means "no documented figure" — never zero, which would read as "none allowed".
     /// </summary>
     public static int? PublishedMaxForDirectProvider(Services.AIEnhancement.AIProvider? provider, string? model)
     {
+        if (provider == Services.AIEnhancement.AIProvider.Gemini) return ImageOptions.GeminiDocumentedReferenceMax(model);
         if (provider != Services.AIEnhancement.AIProvider.OpenAI) return null;
         if (string.IsNullOrEmpty(model)) return null;
 
@@ -214,12 +208,12 @@ public static class ReferenceImagePolicy
     /// plan round 1): the inline transports copy every reference through base64, the
     /// JSON string, and its UTF-8 bytes SIMULTANEOUSLY, so without an aggregate bound
     /// six max-size files would transiently allocate well over a gigabyte. Kept equal
-    /// to <see cref="MaxBytes"/> so multi-reference peak allocation can never exceed
+    /// to the old 50 MB single-file bound so multi-reference peak allocation can never exceed
     /// the long-accepted single-reference worst case. Checked against stream lengths
     /// BEFORE each allocation (running budget through the read gate).
     /// </summary>
     /// <remarks>
-    /// <b>Raised to 3× <see cref="MaxBytes"/> by IMG-6.</b> The owner approved the RAISE on 2026-08-01, before its cost was measured; acceptance of that measured cost is separately OPEN (below). Keeping it
+    /// <b>Raised to 3× <see cref="LargeReferenceBytes"/> by IMG-6.</b> The owner approved the RAISE on 2026-08-01, before its cost was measured; acceptance of that measured cost is separately OPEN (below). Keeping it
     /// equal to the single-file bound made the BYTE budget the binding constraint the moment the
     /// count bound rose: 16 references at typical phone-photo size (3–8 MB) cannot fit in 50 MB, so
     /// users would have stopped hitting a clear "this model takes 1 reference" and started hitting
@@ -240,22 +234,31 @@ public static class ReferenceImagePolicy
     /// and copies the whole payload per attempt — now the largest single term. Touching shared retry
     /// infrastructure needs its own plan.</para>
     /// </remarks>
-    public const long MaxTotalBytes = 3 * MaxBytes;
+    public const long MaxTotalBytes = 3 * LargeReferenceBytes;
 
     /// <summary>
     /// IMG-4: aggregate reference budget for a PARALLEL multi-version batch. All N
     /// concurrent provider calls build their payloads from the same shared reference
     /// bytes, so the transient request-build allocation multiplies by N — the
-    /// single-call budget is divided by the version count, but NEVER below
-    /// <see cref="MaxBytes"/> (owner decision 2026-10-14): a reference the single-file
-    /// bound accepts is accepted at every version count, so one 45 MB photo no longer
-    /// fails a 4-version run. Peak cost of that floor at 4 versions, from IMG-7's
-    /// measured 5.0x build cost: about 4 x 50 MB x 5 = 1 GB, against 750 MiB for the
-    /// single-call worst case. Only several large references together stay divided.
-    /// N=1 returns the unchanged <see cref="MaxTotalBytes"/>; corrupt counts clamp to 1.
+    /// single-call budget is divided by the version count, but never below
+    /// <see cref="LargeReferenceBytes"/> (owner decision 2026-10-14) nor below the largest
+    /// single reference (IMG-40): a reference accepted alone is accepted at every version
+    /// count. Only several large references together stay divided. Capped at
+    /// <see cref="MaxTotalBytes"/>; N=1 returns it unchanged; corrupt counts clamp to 1.
     /// </summary>
-    public static long MaxBatchTotalBytes(int versionCount)
-        => Math.Max(MaxBytes, MaxTotalBytes / Math.Max(1, versionCount));
+    // shortcut: an 8K reference in a 4-version run builds ~4 x 80 MB x 5 = 1.6 GB transiently; bound it if memory reports appear.
+    public static long MaxBatchTotalBytes(int versionCount, long largestReferenceBytes = 0)
+    {
+        var floor = Math.Min(MaxTotalBytes, Math.Max(LargeReferenceBytes, largestReferenceBytes));
+        return Math.Max(floor, MaxTotalBytes / Math.Max(1, versionCount));
+    }
+
+    /// <summary>IMG-40: the dialog's warning when an attached reference is over <see cref="LargeReferenceBytes"/>; null otherwise.</summary>
+    public static string? DescribeLargeReferences(IEnumerable<long> referenceSizes)
+        => referenceSizes.Any(size => size > LargeReferenceBytes) ? LargeReferenceWarning : null;
+
+    /// <summary>IMG-40: the over-50 MB warning text.</summary>
+    public const string LargeReferenceWarning = "Reference images over 50 MB upload slowly, and the provider may refuse them.";
 
     /// <summary>
     /// ENH-6i: classify a JPEG's CONTAINER by walking its marker segments. The one
@@ -412,8 +415,8 @@ public static class ReferenceImagePolicy
     /// <summary>
     /// "Usable AS A REFERENCE": whitelisted extension, VERIFIED containment (the same
     /// kernel-resolved gate the upload uses — <see cref="TryOpenVerifiedAppImage"/>),
-    /// and 0 &lt; length ≤ <see cref="MaxBytes"/>. Backs the Use-last-image scan so it
-    /// never offers an image the generation-time validation would reject (oversized,
+    /// and a non-empty file (no size bound since IMG-40). Backs the Use-last-image scan so it
+    /// never offers an image the generation-time validation would reject (empty,
     /// foreign extension, OR a junction-reached path) — it falls through to the
     /// next-newest usable one instead (Codex diff rounds 1+2, 2026-07-11).
     /// </summary>
@@ -424,7 +427,7 @@ public static class ReferenceImagePolicy
         if (!MediaPathPolicy.TryResolveWithin(path, imagesDir, out fullPath)) return false;
 
         using var stream = TryOpenVerifiedAppImage(path, imagesDir);
-        if (stream == null || stream.Length == 0 || stream.Length > MaxBytes)
+        if (stream == null || stream.Length == 0)
         {
             fullPath = string.Empty;
             return false;

@@ -313,8 +313,16 @@ public partial class EnhancementViewModel : ObservableObject
         // All three uses below read the same flag: persist, restore the model, fetch the list.
         var usable = _apiKeys.HasApiKey(value.ToString().ToLowerInvariant())
                      || !_enhancement.RequiresApiKey(value);
+
+        // Store it and restore its last-used model, or clear the box if it cannot run.
         if (usable)
-            _enhancement.SelectedProvider = value;
+            AdoptTextProvider(value, syncResidency: false);
+        else
+        {
+            _suppressModelSync = true;
+            SelectedModel = "";
+            _suppressModelSync = false;
+        }
 
         ApiKeyStatus = ApiKeyStatus.Unknown;
         ModelFetchError = null; // previous provider's error must not linger
@@ -323,12 +331,11 @@ public partial class EnhancementViewModel : ObservableObject
         OnPropertyChanged(nameof(IsLocalServerSelected));
         OnPropertyChanged(nameof(IsOnThisPcSelected));
 
-        // Restore the last-used model for this provider, or clear if it cannot run
-        _suppressModelSync = true;
-        SelectedModel = usable ? _enhancement.SelectedModel : "";
-        _suppressModelSync = false;
         // LAI-4: a model downloaded or deleted while another provider was selected.
         HealOnThisPcSelection();
+
+        // After the heal, so a built-in model it prepares is not unloaded first: choosing it loads, leaving it gives the memory back.
+        _enhancement.SyncOnThisPcResidency();
 
         // Fetch text models for the new provider. The loading flag is reset here
         // because a stale in-flight fetch may no longer clear it (its finally is
@@ -337,8 +344,6 @@ public partial class EnhancementViewModel : ObservableObject
         IsLoadingModels = false;
         if (usable)
             _ = FetchModelsAsync();
-        // Choosing the built-in models loads its model now; leaving it gives the memory back.
-        _enhancement.SyncOnThisPcResidency();
     }
 
     // ── LAI-1: Local server settings ────────────────────────────────────
@@ -565,17 +570,20 @@ public partial class EnhancementViewModel : ObservableObject
     partial void OnSelectedImageProviderChanged(AIProvider value)
     {
         var hasImageKey = _apiKeys.HasApiKey(value.ToString().ToLowerInvariant());
+
+        // Store it and restore its last-used image model, or clear the box if no key
         if (hasImageKey)
-            _enhancement.SelectedImageProvider = value;
+            AdoptImageProvider(value);
+        else
+        {
+            _suppressModelSync = true;
+            SelectedImageModel = "";
+            _suppressModelSync = false;
+        }
 
         ImageApiKeyStatus = ApiKeyStatus.Unknown;
         ImageModelFetchError = null; // previous provider's error must not linger
         LoadImageApiKey();
-
-        // Restore the last-used image model for this provider, or clear if no key
-        _suppressModelSync = true;
-        SelectedImageModel = hasImageKey ? _enhancement.SelectedImageModel : "";
-        _suppressModelSync = false;
 
         // Fetch image models for the new provider (loading-flag reset: see text mirror)
         AvailableImageModels.Clear();
@@ -702,12 +710,13 @@ public partial class EnhancementViewModel : ObservableObject
                     return;
                 HasExistingKey = true;
                 ApiKey = MaskedKeyPlaceholder;
-                _enhancement.SelectedProvider = provider;
+                AdoptTextProvider(provider);
                 ApiKeyStatus = ApiKeyStatus.Unknown;
                 ModelFetchError = fetchError;
                 AvailableModels.Clear(); // stale models beside a fetch error would mislead
-                if (mirrorsImageRow)
+                if (ImageRowStillShows(provider))
                 {
+                    AdoptImageProvider(provider);
                     LoadImageApiKey();
                     ImageApiKeyStatus = ApiKeyStatus.Unknown;
                     ImageModelFetchError = fetchError;
@@ -733,21 +742,20 @@ public partial class EnhancementViewModel : ObservableObject
                 return;
 
             HasExistingKey = true;
-            if (mirrorsImageRow)
-                HasExistingImageKey = true;
             ApiKeyStatus = ApiKeyStatus.Valid;
             ModelFetchError = null;
             Logger.Information("API key saved for {Provider}", provider);
             ApiKey = MaskedKeyPlaceholder;
-            _enhancement.SelectedProvider = provider;
+            AdoptTextProvider(provider);
 
             // testModels already reflects the display policy — fetched with `showAll: ShowAllModels`,
             // so curation ran inside the fetch. No second request, and no window where the dropdown
             // sits empty next to "Key valid".
             AvailableModels.ReplaceAll(testModels);
 
-            if (mirrorsImageRow)
+            if (ImageRowStillShows(provider))
             {
+                AdoptImageProvider(provider);
                 LoadImageApiKey();
                 ImageApiKeyStatus = ApiKeyStatus.Valid;
                 ImageModelFetchError = null; // don't show a stale error while the refetch is in flight
@@ -768,7 +776,7 @@ public partial class EnhancementViewModel : ObservableObject
                 return;
             HasExistingKey = true;
             ApiKey = MaskedKeyPlaceholder;
-            _enhancement.SelectedProvider = provider;
+            AdoptTextProvider(provider);
             ApiKeyStatus = ApiKeyStatus.Unknown;
             Logger.Warning(ex, "Could not validate API key for {Provider}, saved anyway", provider);
             _ = FetchModelsAsync();
@@ -830,7 +838,7 @@ public partial class EnhancementViewModel : ObservableObject
         LoadApiKey();
         ApiKeyStatus = ApiKeyStatus.Invalid;
         ModelFetchError = null; // the key status line owns auth messaging
-        if (mirrorsImageRow)
+        if (mirrorsImageRow && ImageRowStillShows(provider)) // the image box may have moved on during the check
             LoadImageApiKey();
     }
     [RelayCommand]
@@ -897,12 +905,13 @@ public partial class EnhancementViewModel : ObservableObject
                     return;
                 HasExistingImageKey = true;
                 ImageApiKey = MaskedKeyPlaceholder;
-                _enhancement.SelectedImageProvider = provider;
+                AdoptImageProvider(provider);
                 ImageApiKeyStatus = ApiKeyStatus.Unknown;
                 ImageModelFetchError = fetchError;
                 AvailableImageModels.Clear();
-                if (mirrorsTextRow)
+                if (TextRowStillShows(provider))
                 {
+                    AdoptTextProvider(provider);
                     LoadApiKey();
                     ApiKeyStatus = ApiKeyStatus.Unknown;
                     ModelFetchError = fetchError;
@@ -923,18 +932,17 @@ public partial class EnhancementViewModel : ObservableObject
                 return;
 
             HasExistingImageKey = true;
-            if (mirrorsTextRow)
-                HasExistingKey = true;
             ImageApiKeyStatus = ApiKeyStatus.Valid;
             ImageModelFetchError = null;
             Logger.Information("API key saved for image provider {Provider}", provider);
             ImageApiKey = MaskedKeyPlaceholder;
-            _enhancement.SelectedImageProvider = provider;
+            AdoptImageProvider(provider);
 
             AvailableImageModels.ReplaceAll(testModels);
 
-            if (mirrorsTextRow)
+            if (TextRowStillShows(provider))
             {
+                AdoptTextProvider(provider);
                 LoadApiKey();
                 ApiKeyStatus = ApiKeyStatus.Valid;
                 ModelFetchError = null;
@@ -953,7 +961,7 @@ public partial class EnhancementViewModel : ObservableObject
                 return;
             HasExistingImageKey = true;
             ImageApiKey = MaskedKeyPlaceholder;
-            _enhancement.SelectedImageProvider = provider;
+            AdoptImageProvider(provider);
             ImageApiKeyStatus = ApiKeyStatus.Unknown;
             Logger.Warning(ex, "Could not validate API key for image provider {Provider}, saved anyway", provider);
             _ = FetchImageModelsAsync();
@@ -993,7 +1001,7 @@ public partial class EnhancementViewModel : ObservableObject
         LoadImageApiKey();
         ImageApiKeyStatus = ApiKeyStatus.Invalid;
         ImageModelFetchError = null;
-        if (mirrorsTextRow)
+        if (mirrorsTextRow && TextRowStillShows(provider)) // the text box may have moved on during the check
             LoadApiKey();
     }
 
@@ -1024,6 +1032,26 @@ public partial class EnhancementViewModel : ObservableObject
 
     /// <summary>Image-row twin of <see cref="TextRowStillShows"/>.</summary>
     private bool ImageRowStillShows(AIProvider provider) => SelectedImageProvider == provider;
+
+    /// <summary>The service uses <paramref name="provider"/> for text, its remembered model shown and the built-in model loaded or released to match (ENH-46).</summary>
+    private void AdoptTextProvider(AIProvider provider, bool syncResidency = true)
+    {
+        _enhancement.SelectedProvider = provider;
+        _suppressModelSync = true;
+        SelectedModel = _enhancement.SelectedModel;
+        _suppressModelSync = false;
+        if (syncResidency)
+            _enhancement.SyncOnThisPcResidency();
+    }
+
+    /// <summary>The service uses <paramref name="provider"/> for images, its remembered model shown, so a model pick is stored under the provider on screen (ENH-45).</summary>
+    private void AdoptImageProvider(AIProvider provider)
+    {
+        _enhancement.SelectedImageProvider = provider;
+        _suppressModelSync = true;
+        SelectedImageModel = _enhancement.SelectedImageModel;
+        _suppressModelSync = false;
+    }
 
     private bool IsCurrentImageFetch(CancellationTokenSource cts, AIProvider provider)
         => ReferenceEquals(cts, _fetchImageCts) && provider == SelectedImageProvider;
@@ -1390,7 +1418,8 @@ public partial class EnhancementViewModel : ObservableObject
         string? imageSizeTier = null,
         bool askImageSize = false,
         string? imageQuality = null,
-        string? imageThinking = null)
+        string? imageThinking = null,
+        string? imageFormat = null)
     {
         prompt.IsImageGeneration = isImageGeneration;
         prompt.ProviderOverride = string.IsNullOrWhiteSpace(providerOverride) ? null : providerOverride.Trim();
@@ -1400,12 +1429,14 @@ public partial class EnhancementViewModel : ObservableObject
         prompt.AskImageSize = isImageGeneration && askImageSize;
         prompt.ImageQuality = isImageGeneration && !string.IsNullOrWhiteSpace(imageQuality) ? imageQuality.Trim() : null;
         prompt.ImageThinking = isImageGeneration && !string.IsNullOrWhiteSpace(imageThinking) ? imageThinking.Trim() : null;
+        prompt.ImageFormat = isImageGeneration && !string.IsNullOrWhiteSpace(imageFormat) ? imageFormat.Trim() : null;
         SavePrompts();
-        Logger.Information("Prompt config updated: type={Type}, provider={Provider}, model={Model}, aspect={Aspect}, tier={Tier}, quality={Quality}, thinking={Thinking}, askOptions={Ask} userTerm={Prompt}",
+        Logger.Information("Prompt config updated: type={Type}, provider={Provider}, model={Model}, aspect={Aspect}, tier={Tier}, quality={Quality}, thinking={Thinking}, format={Format}, askOptions={Ask} userTerm={Prompt}",
             isImageGeneration ? "Image" : "Text",
             prompt.ProviderOverride ?? "(default)", prompt.ModelOverride ?? "(default)",
             prompt.ImageAspect ?? "(auto)", prompt.ImageSizeTier ?? "(auto)", prompt.ImageQuality ?? "(auto)",
-            Helpers.ImageOptions.ThinkingForLog(prompt.ImageThinking), prompt.AskImageSize,
+            Helpers.ImageOptions.ThinkingForLog(prompt.ImageThinking),
+            Helpers.ImageOptions.FormatForLog(prompt.ImageFormat), prompt.AskImageSize,
             Helpers.LogValueSanitizer.SingleLine(prompt.Title));
     }
 

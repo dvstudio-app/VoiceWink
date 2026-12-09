@@ -33,6 +33,7 @@ public sealed class LocalServerDescriptor : IAIProviderDescriptor
         string? imageSizeTier,
         string? imageQuality,
         string? imageThinking,
+        string? imageFormat,
         IReadOnlyList<ReferenceImage> references,
         CancellationToken ct)
         => throw new NotSupportedException("A local server does not generate images.");

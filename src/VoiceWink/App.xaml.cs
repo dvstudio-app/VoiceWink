@@ -1584,6 +1584,7 @@ public partial class App : Application, Services.IAppLifetime
                         var selectedSizeTier = selection.SizeTier;
                         var selectedQuality = selection.Quality;
                         var selectedThinking = selection.Thinking;
+                        var selectedFormat = selection.Format;
 
                         if (ctx.Prompt != null)
                         {
@@ -1592,6 +1593,7 @@ public partial class App : Application, Services.IAppLifetime
                             clonedPrompt.ImageSizeTier = selectedSizeTier;
                             clonedPrompt.ImageQuality = selectedQuality;
                             clonedPrompt.ImageThinking = selectedThinking;
+                            clonedPrompt.ImageFormat = selectedFormat;
                             ctx = ctx with
                             {
                                 Prompt = clonedPrompt,
@@ -1599,6 +1601,7 @@ public partial class App : Application, Services.IAppLifetime
                                 PreviousImageSizeTier = selectedSizeTier,
                                 PreviousImageQuality = selectedQuality,
                                 PreviousImageThinking = selectedThinking,
+                                PreviousImageFormat = selectedFormat,
                             };
                         }
                         else
@@ -1620,11 +1623,13 @@ public partial class App : Application, Services.IAppLifetime
                                     ImageSizeTier = selectedSizeTier,
                                     ImageQuality = selectedQuality,
                                     ImageThinking = selectedThinking,
+                                    ImageFormat = selectedFormat,
                                 },
                                 PreviousImageAspect = selectedAspect,
                                 PreviousImageSizeTier = selectedSizeTier,
                                 PreviousImageQuality = selectedQuality,
                                 PreviousImageThinking = selectedThinking,
+                                PreviousImageFormat = selectedFormat,
                             };
                         }
                     }
@@ -3017,6 +3022,8 @@ public partial class App : Application, Services.IAppLifetime
             AddColumnIfMissing(db, "ALTER TABLE TranscriptionRecords ADD COLUMN ReferenceImagePath TEXT");
             AddColumnIfMissing(db, "ALTER TABLE TranscriptionRecords ADD COLUMN ImageVersionCount INTEGER");
             AddColumnIfMissing(db, "ALTER TABLE TranscriptionRecords ADD COLUMN ImageThinking TEXT");
+            AddColumnIfMissing(db, "ALTER TABLE TranscriptionRecords ADD COLUMN ImageFormat TEXT");
+            AddColumnIfMissing(db, "ALTER TABLE TranscriptionRecords ADD COLUMN ImageAsked TEXT");
             AddColumnIfMissing(db, "ALTER TABLE TranscriptionRecords ADD COLUMN CaptureDeviceName TEXT");
             AddColumnIfMissing(db, "ALTER TABLE TranscriptionRecords ADD COLUMN CaptureDeviceTag TEXT");
 
@@ -3795,6 +3802,10 @@ public partial class App : Application, Services.IAppLifetime
         ComboBox? thinkingCombo = null;
         var thinkingAsk = new QualitySelectionTracker(
             capturedContext.PreviousImageThinking ?? capturedContext.Prompt?.ImageThinking);
+        // IMG-35: the format row's request, tracked the same way.
+        ComboBox? formatCombo = null;
+        var formatAsk = new QualitySelectionTracker(
+            capturedContext.PreviousImageFormat ?? capturedContext.Prompt?.ImageFormat);
         if (isImageGeneration)
         {
             aspectCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -3806,6 +3817,13 @@ public partial class App : Application, Services.IAppLifetime
             {
                 if (thinkingAsk.IsPopulating) return;
                 thinkingAsk.NoteUserPick(AppTheme.SelectedIndicatorTag(thinkingComboRef));
+            };
+            formatCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
+            var formatComboRef = formatCombo;
+            formatCombo.SelectionChanged += (_, _) =>
+            {
+                if (formatAsk.IsPopulating) return;
+                formatAsk.NoteUserPick(AppTheme.SelectedIndicatorTag(formatComboRef));
             };
             versionsCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
             // UI-20: a plain list like the three indicator rows (which get it inside
@@ -3832,6 +3850,7 @@ public partial class App : Application, Services.IAppLifetime
             ComboSelectionBoxGuard.Attach(sizeCombo, "size");
             ComboSelectionBoxGuard.Attach(qualityCombo, "quality", () => qualityAsk.BeginPopulate());
             ComboSelectionBoxGuard.Attach(thinkingCombo, "thinking", () => thinkingAsk.BeginPopulate());
+            ComboSelectionBoxGuard.Attach(formatCombo, "format", () => formatAsk.BeginPopulate());
             ComboSelectionBoxGuard.Attach(versionsCombo, "versions");
         }
 
@@ -3853,7 +3872,9 @@ public partial class App : Application, Services.IAppLifetime
         TextBlock? sizeLabel = null;
         TextBlock? qualityLabel = null;
         TextBlock? thinkingLabel = null;
-        if (isImageGeneration && aspectCombo != null && sizeCombo != null && qualityCombo != null && thinkingCombo != null)
+        TextBlock? formatLabel = null;
+        if (isImageGeneration && aspectCombo != null && sizeCombo != null && qualityCombo != null && thinkingCombo != null
+            && formatCombo != null)
         {
             aspectCombo.Margin = AppDialog.FieldGap;
             sizeCombo.Margin = AppDialog.FieldGap;
@@ -3873,6 +3894,11 @@ public partial class App : Application, Services.IAppLifetime
             thinkingLabel.Visibility = Visibility.Collapsed;
             panel.Children.Add(thinkingLabel);
             panel.Children.Add(thinkingCombo);
+            formatCombo.Margin = AppDialog.FieldGap;
+            formatLabel = AppDialog.LabelFor(formatCombo, "Format");
+            formatLabel.Visibility = Visibility.Collapsed;
+            panel.Children.Add(formatLabel);
+            panel.Children.Add(formatCombo);
         }
 
         // IMG-3: Versions picker (image generation only) — a per-run spend decision,
@@ -4042,14 +4068,23 @@ public partial class App : Application, Services.IAppLifetime
             // (every provider/model change, via refreshReferenceAdvisory).
             void RefreshReferenceAdvisory()
             {
-                var advice = ReferenceImagePolicy.DescribeReferenceOverage(
+                var overage = ReferenceImagePolicy.DescribeReferenceOverage(
                     pendingReferences.Count, CurrentImageCapabilities());
+                var large = ReferenceImagePolicy.DescribeLargeReferences(
+                    pendingReferences.Select(r => ReferenceFileLength(r.Path)));
+                var advice = overage == null ? large : large == null ? overage : overage + " " + large;
                 advisoryBlock.Text = advice ?? "";
                 advisoryBlock.Visibility = string.IsNullOrEmpty(advice)
                     ? Visibility.Collapsed
                     : Visibility.Visible;
             }
             refreshReferenceAdvisory = RefreshReferenceAdvisory;
+
+            static long ReferenceFileLength(string path)
+            {
+                try { return new global::System.IO.FileInfo(path).Length; }
+                catch { return 0; } // unreadable size: no warning — the read gate still judges the file
+            }
 
             // Retires superseded thumbnail work: a decode only publishes into the
             // CURRENT render's controls (stale generations return without touching
@@ -4190,7 +4225,7 @@ public partial class App : Application, Services.IAppLifetime
             }
 
             // UX pre-check shared by Browse / Use-last / context seeding: type +
-            // existence + size cap, so a doomed selection is refused HERE with a note
+            // existence + non-empty (no per-file size cap since IMG-40), so a doomed selection is refused HERE with a note
             // instead of failing the eventual generation. Outs the file length for the
             // ENH-6f aggregate-budget check (0 on failure).
             static bool TryDescribeUsable(string path, out string? problem, out long length)
@@ -4207,13 +4242,6 @@ public partial class App : Application, Services.IAppLifetime
                     var info = new global::System.IO.FileInfo(path);
                     if (!info.Exists) { problem = "File not found."; return false; }
                     if (info.Length == 0) { problem = "File is empty."; return false; }
-                    if (info.Length > ReferenceImagePolicy.MaxBytes)
-                    {
-                        // Derived from the constant so a future cap change can't
-                        // leave this message stale (review 2026-07-13).
-                        problem = $"Image is too large (max {ReferenceImagePolicy.MaxBytes / (1024 * 1024)} MB).";
-                        return false;
-                    }
                     length = info.Length;
                 }
                 catch (Exception)
@@ -4391,6 +4419,7 @@ public partial class App : Application, Services.IAppLifetime
             // (ENH-6b): app-owned origins re-validate containment against THEIR root;
             // an unknown future origin seeds nothing.
             var seededAnyDropped = false;
+            string? seededRefusal = null; // IMG-40: a file that exists but was refused names its reason, not "no longer available"
             if (capturedContext.References is { Count: > 0 } seededReferences)
             {
                 foreach (var seeded in seededReferences)
@@ -4408,20 +4437,24 @@ public partial class App : Application, Services.IAppLifetime
                     // isSeed: restoring what the run already had, so the per-model ADD bound must
                     // not apply — see TryAddReference. A seeded item drops only when it is genuinely
                     // unusable (missing file, failed containment), which is what the note claims.
-                    if (!originOk || !TryAddReference(seeded.Path, seeded.Origin, out _, isSeed: true))
+                    if (!originOk)
                         seededAnyDropped = true;
+                    else if (!TryAddReference(seeded.Path, seeded.Origin, out var seedProblem, isSeed: true))
+                        seededRefusal ??= seedProblem;
                 }
             }
-            RenderReferenceStrip(seededAnyDropped
-                ? "Some previous reference images are no longer available."
-                : null);
+            RenderReferenceStrip(seededRefusal != null
+                ? $"Some previous reference images were not added. {seededRefusal}"
+                : seededAnyDropped
+                    ? "Some previous reference images are no longer available."
+                    : null);
         }
 
         // UI-19: a re-gate that arrives while one of these rows has its dropdown OPEN is replayed
         // at that dropdown's close instead of swapping the rows under the popup — the cache-MISS
         // BindModels lands whenever the network answers, which on the first dialog of a session
         // can be mid-pick. See ComboDropDownGate.
-        ComboDropDownGate.Watch(aspectCombo, sizeCombo, qualityCombo, thinkingCombo);
+        ComboDropDownGate.Watch(aspectCombo, sizeCombo, qualityCombo, thinkingCombo, formatCombo);
 
         // IMG-21: the last offer logged by this dialog, so a re-gate that changes nothing (three or
         // four run per open) adds no line.
@@ -4434,11 +4467,11 @@ public partial class App : Application, Services.IAppLifetime
         {
             if (!isImageGeneration || aspectCombo == null || sizeCombo == null || qualityCombo == null
                 || thinkingCombo == null || aspectLabel == null || sizeLabel == null || qualityLabel == null
-                || thinkingLabel == null) return;
+                || thinkingLabel == null || formatCombo == null || formatLabel == null) return;
             // Fenced like every other post-await path in this builder: a Hide() with a dropdown
             // open raises its DropDownClosed, and the replay must not touch detached controls.
             if (ComboDropDownGate.TryDefer(() => { if (!dialogClosed) RefreshImageOptionGating(); },
-                    aspectCombo, sizeCombo, qualityCombo, thinkingCombo)) return;
+                    aspectCombo, sizeCombo, qualityCombo, thinkingCombo, formatCombo)) return;
 
             // IMG-5: gate against the model the run will ACTUALLY use, and against what THAT model
             // publishes. `enhancement` is already resolved at the top of this method — no second
@@ -4541,6 +4574,21 @@ public partial class App : Application, Services.IAppLifetime
                 }
             }
 
+            // IMG-35 Format (Gemini-direct only): the same hide-AND-skip-repopulate rule.
+            var fVis = gating.ShowFormat ? Visibility.Visible : Visibility.Collapsed;
+            formatLabel.Visibility = fVis;
+            formatCombo.Visibility = fVis;
+            if (gating.ShowFormat)
+            {
+                using (formatAsk.BeginPopulate())
+                {
+                    AppTheme.PopulateImageFormatComboWithIndicators(
+                        formatCombo,
+                        ImageOptions.ClampFormat(formatAsk.Requested, gating.FormatTags),
+                        gating.FormatTags);
+                }
+            }
+
             // IMG-6: the model just changed, so the reference limit may have too — an advisory
             // armed against the previous model would now be describing the wrong one. Null when
             // this dialog has no reference strip.
@@ -4632,7 +4680,7 @@ public partial class App : Application, Services.IAppLifetime
 
         // IMG-4: batch reference-budget gate. N concurrent payload builds multiply the
         // transient allocation, so a batch's aggregate reference bytes must fit
-        // MaxBatchTotalBytes(count) = 150 MB / count, never below one 50 MB file. Enforced at CONFIRM — args.Cancel
+        // MaxBatchTotalBytes(count, largest) = 150 MB / count, never below 50 MB or the largest reference. Enforced at CONFIRM — args.Cancel
         // keeps the dialog open with the actionable, count-specific limit shown, before
         // any spend — with the shared read's count-scoped budget as the backstop.
         // Unreadable sizes are skipped fail-soft (the backstop still enforces).
@@ -4647,12 +4695,18 @@ public partial class App : Application, Services.IAppLifetime
                 if (count <= 1 || pendingReferences.Count == 0)
                     return;
                 long totalBytes = 0;
+                long largestBytes = 0;
                 foreach (var reference in pendingReferences)
                 {
-                    try { totalBytes += new global::System.IO.FileInfo(reference.Path).Length; }
+                    try
+                    {
+                        var length = new global::System.IO.FileInfo(reference.Path).Length;
+                        totalBytes += length;
+                        largestBytes = Math.Max(largestBytes, length);
+                    }
                     catch { /* size unavailable — the shared-read backstop still enforces */ }
                 }
-                var budget = Helpers.ReferenceImagePolicy.MaxBatchTotalBytes(count);
+                var budget = Helpers.ReferenceImagePolicy.MaxBatchTotalBytes(count, largestBytes);
                 if (totalBytes <= budget)
                     return;
                 args.Cancel = true;
@@ -4701,6 +4755,7 @@ public partial class App : Application, Services.IAppLifetime
         // costs nothing and stops one narrow model from rewriting the redo chain.
         var selectedQuality = qualityAsk.Requested;
         var selectedThinking = thinkingAsk.Requested; // the ask, for the same reason as quality
+        var selectedFormat = formatAsk.Requested;
         // IMG-3: the Versions pick, clamped defensively (text dialogs have no combo → 1).
         var selectedCount = ImageBatchPolicy.ClampCount(
             (versionsCombo?.SelectedItem as ComboBoxItem)?.Tag as int? ?? 1);
@@ -4712,7 +4767,8 @@ public partial class App : Application, Services.IAppLifetime
             // (ENH-6f, Codex plan round 1). Empty = no references.
             pendingReferences.Count == 0 ? null : pendingReferences.ToArray(),
             selectedCount,
-            selectedThinking);
+            selectedThinking,
+            selectedFormat);
     }
 
     /// <summary>UI-7: the window a picker dialog took the foreground from, so the dialog can give it

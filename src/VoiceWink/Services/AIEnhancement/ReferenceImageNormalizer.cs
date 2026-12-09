@@ -62,8 +62,8 @@ public sealed record ReferenceNormalizeResult(
 /// rotation upright and <c>ColorManageToSRgb</c> converts embedded color spaces;
 /// the output re-encodes JPEG at <c>ImageQuality</c> 0.9.</item>
 /// <item>Resource bounds: decode refuses sources past <see cref="MaxNormalizePixels"/>
-/// (BGRA8 costs 4 bytes/pixel — a 50 MB compressed input must not become unbounded
-/// decoded allocation), and an encoded output larger than the 50 MB aggregate cap
+/// (BGRA8 costs 4 bytes/pixel — a large compressed input must not become unbounded
+/// decoded allocation), and an encoded output larger than the 150 MB aggregate cap
 /// throws <see cref="ReferenceImageBudgetExceededException"/> BEFORE the output
 /// array is allocated (re-encode can expand).</item>
 /// </list>
@@ -80,7 +80,7 @@ public static class ReferenceImageNormalizer
     internal const long MaxNormalizePixels = 100_000_000;
 
     // maxPixels / maxTransformedBytes are TEST SEAMS (defaulting to the real bounds):
-    // a 100 MP fixture or a >50 MB output can't be produced cheaply in a unit test.
+    // a 100 MP fixture or a >150 MB output can't be produced cheaply in a unit test.
     public static async Task<ReferenceNormalizeResult?> TryNormalizeAsync(
         ReferenceImage source, CancellationToken ct = default,
         long maxPixels = MaxNormalizePixels,

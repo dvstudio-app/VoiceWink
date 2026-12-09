@@ -188,11 +188,13 @@ public static class ImageOptions
     public const string Tier1_5K = "1.5K";
     public const string Tier2K  = "2K";
     public const string Tier4K  = "4K";
+    /// <summary>Nano Banana 3 only (IMG-35): the live probe (2026-12-09) returned 8192×8192 at 1:1.</summary>
+    public const string Tier8K  = "8K";
 
     /// <summary>Ascending by output size, and the ORDER is load-bearing: <see cref="ClampTier"/> walks
     /// it downward, so a tier inserted out of place would clamp a request UP (768 sits between 512 and
     /// 1K, 1.5K between 1K and 2K).</summary>
-    public static readonly string[] AllTiers = { Tier512, Tier768, Tier1K, Tier1_5K, Tier2K, Tier4K };
+    public static readonly string[] AllTiers = { Tier512, Tier768, Tier1K, Tier1_5K, Tier2K, Tier4K, Tier8K };
 
     /// <summary>
     /// The size combo's rows — label, tag, indicator box size — pure data here for the same reason
@@ -212,6 +214,7 @@ public static class ImageOptions
         (Tier1_5K, Tier1_5K, 14, 14),
         (Tier2K,  Tier2K,  16, 16),
         (Tier4K,  Tier4K,  20, 20),
+        (Tier8K,  Tier8K,  24, 24),
     };
 
     // ─── Quality tags (persisted on CustomPrompt.ImageQuality / TranscriptionRecord.ImageQuality) ───
@@ -295,11 +298,15 @@ public static class ImageOptions
     // 2026-10-11). Gemini-DIRECT only: OpenRouter's Image API publishes no thinking parameter.
 
     public const string ThinkingMinimal = "minimal";
+    public const string ThinkingLow = "low";
     public const string ThinkingMedium = "medium";
     public const string ThinkingHigh = "high";
 
     /// <summary>Every thinking tag, ascending — the order <see cref="ClampThinking"/> walks down.</summary>
-    public static readonly string[] AllThinkingLevels = { ThinkingMinimal, ThinkingMedium, ThinkingHigh };
+    public static readonly string[] AllThinkingLevels = { ThinkingMinimal, ThinkingLow, ThinkingMedium, ThinkingHigh };
+
+    // Nano Banana 2.1 and 3 take every level but LOW (IMG-35 probe: LOW answered 400).
+    private static readonly string[] NanoBananaThinkingLevels = { ThinkingMinimal, ThinkingMedium, ThinkingHigh };
 
     /// <summary>
     /// The thinking combo's rows. Labels are Google's own level names (IMG-15); the tag is the
@@ -310,6 +317,7 @@ public static class ImageOptions
     {
         ("Auto",    null,            10, 10),
         ("Minimal", ThinkingMinimal, 10, 10),
+        ("Low",     ThinkingLow,     11.5, 11.5),
         ("Medium",  ThinkingMedium,  13, 13),
         ("High",    ThinkingHigh,    16, 16),
     };
@@ -331,17 +339,19 @@ public static class ImageOptions
     /// <summary>
     /// Thinking levels a model accepts — Google's image-generation guide, "Controlling thinking levels"
     /// (2026-10-11): Nano Banana 2.1 <c>minimal, medium, high</c> (default medium); 3.1 Flash Image and
-    /// 3.1 Flash Lite Image <c>minimal, high</c> (default minimal). Every other model, and every
-    /// provider but Gemini-direct, gets none and the row is hidden: no level is documented for Gemini 3
-    /// Pro Image or 2.5 Flash Image, generateContent returns an error when the field reaches a model
-    /// without thinking, and OpenRouter's Image API publishes no thinking parameter. A null model is
-    /// the provider's default model, as for the other rules.
+    /// 3.1 Flash Lite Image <c>minimal, high</c> (default minimal). Gemini 3 Pro Image takes
+    /// <c>minimal, low, medium, high</c> by the IMG-41 live probe (2026-12-09; XHIGH answered 400).
+    /// 2.5 Flash Image, and every provider but Gemini-direct, gets none and the row is hidden:
+    /// generateContent returns an error when the field reaches a model without thinking, and
+    /// OpenRouter's Image API publishes no thinking parameter. A null model is the provider's default
+    /// model, as for the other rules.
     /// </summary>
     public static IReadOnlyList<string> SupportedThinkingFor(AIProvider provider, string? model)
     {
         if (provider != AIProvider.Gemini) return System.Array.Empty<string>();
         if (string.IsNullOrEmpty(model)) model = DefaultModelFor(provider);
-        if (IsNanoBanana21(model)) return AllThinkingLevels;
+        if (IsNanoBanana21(model) || IsNanoBanana3(model)) return NanoBananaThinkingLevels;
+        if (IsGeminiProImage(model)) return AllThinkingLevels;
         if (IsGemini31FlashAspectFamily(model)) return new[] { ThinkingMinimal, ThinkingHigh };
         return System.Array.Empty<string>();
     }
@@ -370,8 +380,84 @@ public static class ImageOptions
     public static string? ThinkingToGeminiLevel(string? tag) => tag switch
     {
         ThinkingMinimal => "MINIMAL",
+        ThinkingLow => "LOW",
         ThinkingMedium => "MEDIUM",
         ThinkingHigh => "HIGH",
+        _ => null,
+    };
+
+    // ─── Output format tags (persisted on CustomPrompt.ImageFormat / TranscriptionRecord.ImageFormat) ───
+    // IMG-35: Gemini's generateContent `generationConfig.responseFormat.image.mimeType`, plus
+    // `imageConfig.background` for a transparent PNG. Gemini-DIRECT only.
+
+    public const string FormatPng = "png";
+    public const string FormatJpeg = "jpeg";
+    public const string FormatTransparent = "transparent";
+
+    /// <summary>Every format tag.</summary>
+    public static readonly string[] AllFormats = { FormatPng, FormatJpeg, FormatTransparent };
+
+    /// <summary>The format combo's rows; "Auto" (null) omits the field, so the model's default (JPEG) applies.</summary>
+    public static readonly (string Label, string? Tag, double Width, double Height)[] FormatComboRows =
+    {
+        ("Auto",            null,              10, 10),
+        ("PNG",             FormatPng,         12, 12),
+        ("JPEG",            FormatJpeg,        12, 12),
+        ("Transparent PNG", FormatTransparent, 12, 12),
+    };
+
+    /// <summary>The label a format tag renders under — the combo's row label, for History.</summary>
+    public static string FormatLabelFor(string? tag) => LabelFor(FormatComboRows, tag);
+
+    /// <summary>
+    /// Output formats a model accepts, from the IMG-35 and IMG-41 live probes (2026-12-09): each model
+    /// below took <c>responseFormat</c> PNG and JPEG; only Nano Banana 3 took <c>background:
+    /// TRANSPARENT</c> (the others answered 400 "not supported by this model"). 2.5 Flash Image ignores
+    /// the field (always PNG), so it, and every provider but Gemini-direct, gets none and the row is hidden.
+    /// </summary>
+    public static IReadOnlyList<string> SupportedFormatsFor(AIProvider provider, string? model)
+    {
+        if (provider != AIProvider.Gemini) return System.Array.Empty<string>();
+        if (string.IsNullOrEmpty(model)) model = DefaultModelFor(provider);
+        if (IsNanoBanana3(model)) return AllFormats;
+        if (IsNanoBanana21(model) || IsGemini31FlashAspectFamily(model) || IsGeminiProImage(model))
+            return new[] { FormatPng, FormatJpeg };
+        return System.Array.Empty<string>();
+    }
+
+    /// <summary>The request when supported; a transparent ask falls back to plain PNG where only that is offered; else null.</summary>
+    internal static string? ClampFormat(string? requested, IReadOnlyList<string> supported)
+    {
+        if (string.IsNullOrEmpty(requested)) return null;
+        if (supported.Contains(requested)) return requested;
+        if (requested == FormatTransparent && supported.Contains(FormatPng)) return FormatPng;
+        return null;
+    }
+
+    /// <summary>A format value as it may be LOGGED — the <see cref="ThinkingForLog"/> rule.</summary>
+    public static string FormatForLog(string? value)
+        => value is null ? "(auto)"
+         : System.Array.IndexOf(AllFormats, value) >= 0 ? value
+         : "<invalid>";
+
+    /// <summary>
+    /// IMG-41: the reference-image limit Google documents for a Gemini-direct image model — 14 for
+    /// Nano Banana 3, Nano Banana 2.1, 3.1 Flash Image and 3 Pro Image (a live probe accepted 20 on
+    /// each); null for Flash Lite and 2.5 Flash Image, which publish no figure. Null model = the default.
+    /// </summary>
+    internal static int? GeminiDocumentedReferenceMax(string? model)
+    {
+        if (string.IsNullOrEmpty(model)) model = DefaultModelFor(AIProvider.Gemini);
+        return IsNanoBanana3(model) || IsNanoBanana21(model) || IsGemini31FlashImage(model) || IsGeminiProImage(model)
+            ? 14
+            : null;
+    }
+
+    /// <summary>The generateContent <c>responseFormat.image.mimeType</c> enum for a format tag; null for Auto or an unknown tag.</summary>
+    public static string? FormatToGeminiMime(string? tag) => tag switch
+    {
+        FormatPng or FormatTransparent => "IMAGE_PNG",
+        FormatJpeg => "IMAGE_JPEG",
         _ => null,
     };
 
@@ -571,7 +657,7 @@ public static class ImageOptions
         // IMG-5 Phase B: the ASPECT family includes flash-LITE (probe-proven 2026-08-02); the tier
         // rule below deliberately does not — see IsGemini31FlashAspectFamily.
         if ((provider == AIProvider.Gemini || provider == AIProvider.OpenRouter)
-            && (IsGemini31FlashAspectFamily(model) || IsNanoBanana21(model)))
+            && (IsGemini31FlashAspectFamily(model) || IsNanoBanana21(model) || IsNanoBanana3(model)))
             return Concat(CommonAspects, ExtremeAspects);
         if (provider == AIProvider.OpenAI && HasFlexibleSize(model))
             return Concat(CommonAspects, GptImage2ExtraAspects);
@@ -616,8 +702,8 @@ public static class ImageOptions
     /// When <paramref name="model"/> is null/empty, substitutes the provider's documented
     /// default model — so the answer follows the default rather than a hardcoded assumption about
     /// it. (That mattered literally while the Gemini default was <c>gemini-2.5-flash-image</c>, a
-    /// no-tier model; since 2026-08-13 it is <c>gemini-3.1-flash-image</c>, which has the full
-    /// 512/1K/2K/4K set — the substitution is what makes that change need no edit here.)
+    /// no-tier model; since 2026-12-09 (IMG-35) it is <c>gemini-nano-banana-3</c>, which has
+    /// 1K/2K/4K/8K — the substitution is what makes that change need no edit here.)
     /// IMG-2 (docs verified 2026-07-15): Gemini validates <c>imageSize</c> HARD (flash-lite
     /// rejected 2K with an API error), so unknown/lite Gemini models get the conservative
     /// `{1K}` floor — the docs state 1K is accepted by ALL models, and offering more to a
@@ -677,6 +763,10 @@ public static class ImageOptions
             if (IsNanoBanana21(model))
                 return new[] { Tier1K, Tier2K, Tier4K };
 
+            // IMG-35 Nano Banana 3: 1K/2K/4K/8K; the live probe (2026-12-09) refused 512.
+            if (IsNanoBanana3(model))
+                return new[] { Tier1K, Tier2K, Tier4K, Tier8K };
+
             // Everything else — gemini-3.1-flash-lite-image (docs: 1K ONLY, "2K and 4K are
             // unsupported") and any future/unknown Gemini image model — gets the floor.
             return new[] { Tier1K };
@@ -707,7 +797,8 @@ public static class ImageOptions
         // (gemini-3-pro-image) was the other candidate and was NOT taken: 2x this model's output
         // price for a default the user never explicitly chose. Keeping this current is now part of
         // the weekly /vw-model-review.
-        AIProvider.Gemini     => "gemini-3.1-flash-image",
+        // IMG-35 (owner, 2026-12-09): Nano Banana 3 replaced 3.1 Flash Image as the default.
+        AIProvider.Gemini     => "gemini-nano-banana-3",
         AIProvider.OpenRouter => "openai/gpt-image-2",
         _ => null,
     };
@@ -1074,6 +1165,23 @@ public static class ImageOptions
     }
 
     /// <summary>
+    /// IMG-35 Nano Banana 3 (<c>gemini-nano-banana-3</c>): the exact id, a <c>-preview</c> alias or a
+    /// dated snapshot, by <see cref="IsNanoBanana21"/>'s rule, so a <c>-3.1</c> or <c>-3-lite</c>
+    /// sibling never inherits its capabilities.
+    /// </summary>
+    private static bool IsNanoBanana3(string? model)
+    {
+        const string id = "gemini-nano-banana-3";
+        if (string.IsNullOrEmpty(model)) return false;
+        var bare = Bare(model!);
+        if (bare.Equals(id, System.StringComparison.OrdinalIgnoreCase)) return true;
+        if (!bare.StartsWith(id + "-", System.StringComparison.OrdinalIgnoreCase)) return false;
+        var suffix = bare.Substring(id.Length + 1);
+        return suffix.Equals("preview", System.StringComparison.OrdinalIgnoreCase)
+            || (suffix.Length > 0 && char.IsAsciiDigit(suffix[0]));
+    }
+
+    /// <summary>
     /// IMG-2: normalize a generation's requested options against the resolved model's
     /// capabilities. THE single normalization site — applied in both
     /// <c>AIEnhancementService.GenerateImage*</c> paths BEFORE the request log line (so the
@@ -1120,9 +1228,11 @@ public static class ImageOptions
     /// The thinking-level ask (Gemini-direct only, <see cref="SupportedThinkingFor"/>); clamped down by
     /// <see cref="ClampThinking"/>, never against <paramref name="capabilities"/> (no catalog publishes it).
     /// </param>
+    /// <param name="format">IMG-35: the output-format ask (<see cref="SupportedFormatsFor"/>); clamped by <see cref="ClampFormat"/>.</param>
     public static EffectiveImageOptions NormalizeForModel(
         AIProvider provider, string? model, string? aspect, string? sizeTier, string? quality,
-        ImageModelCapabilities? capabilities = null, PixelSize? referenceSize = null, string? thinking = null)
+        ImageModelCapabilities? capabilities = null, PixelSize? referenceSize = null, string? thinking = null,
+        string? format = null)
     {
         global::System.Collections.Generic.List<string>? adjustments = null;
 
@@ -1225,9 +1335,22 @@ public static class ImageOptions
             }
         }
 
+        var effFormat = string.IsNullOrEmpty(format) ? null : format;
+        if (effFormat != null)
+        {
+            var clamped = ClampFormat(effFormat, SupportedFormatsFor(provider, model));
+            if (clamped != effFormat)
+            {
+                (adjustments ??= new()).Add(clamped == null
+                    ? $"format {SafeTag(effFormat, AllFormats)} -> auto"
+                    : $"format {SafeTag(effFormat, AllFormats)} -> {clamped}");
+                effFormat = clamped;
+            }
+        }
+
         return new EffectiveImageOptions(effAspect, effTier, effQuality,
             adjustments ?? (global::System.Collections.Generic.IReadOnlyList<string>)global::System.Array.Empty<string>(),
-            effThinking);
+            effThinking, effFormat);
     }
 
     // Adjustment fragments are LOGGED (Information → Sentry breadcrumbs): only tags from
@@ -1356,7 +1479,8 @@ public sealed record EffectiveImageOptions(
     string? SizeTier,
     string? Quality,
     global::System.Collections.Generic.IReadOnlyList<string> Adjustments,
-    string? Thinking = null)
+    string? Thinking = null,
+    string? Format = null)
 {
     /// <summary>All-Auto instance for tests/fixtures.</summary>
     public static readonly EffectiveImageOptions Empty =

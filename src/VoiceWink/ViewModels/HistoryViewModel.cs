@@ -185,7 +185,17 @@ public partial class HistoryViewModel : ObservableObject
         if (IsSearchActive)
         {
             _searchPage++;
-            var items = await _history.SearchAsync(SearchQuery, _searchPage, PageSize, _typeFilter);
+            List<TranscriptionRecord> items;
+            try
+            {
+                items = await _history.SearchAsync(SearchQuery, _searchPage, PageSize, _typeFilter);
+            }
+            catch
+            {
+                if (generation == _loadGeneration)
+                    _searchPage--; // HIS-23: nothing was appended, so a retry must ask for the same page
+                throw;
+            }
             if (generation != _loadGeneration)
                 return;
 
@@ -197,7 +207,17 @@ public partial class HistoryViewModel : ObservableObject
         else
         {
             CurrentPage++;
-            var items = await _history.GetPageAsync(CurrentPage, PageSize, _typeFilter);
+            List<TranscriptionRecord> items;
+            try
+            {
+                items = await _history.GetPageAsync(CurrentPage, PageSize, _typeFilter);
+            }
+            catch
+            {
+                if (generation == _loadGeneration)
+                    CurrentPage--; // HIS-23: nothing was appended, so a retry must ask for the same page
+                throw;
+            }
             if (generation != _loadGeneration)
                 return;
 

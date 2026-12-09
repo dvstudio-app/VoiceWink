@@ -50,10 +50,12 @@ internal static class HttpResponseExtensions
             // response fails HERE during buffering. Translate ONLY this specific error to
             // the app-authored copy — every other HttpRequestException (network failures)
             // must propagate untouched for the existing retry/offline handling.
+            // IMG-35: the limit is the client's own (Gemini's is larger), so the copy names it.
+            var limitMb = http.MaxResponseContentBufferSize / (1024 * 1024);
             logger.Warning(ex, "Image response exceeded the {LimitMb} MB buffer limit ({Detail})",
-                MaxImageResponseBytes / (1024 * 1024), requestDescription);
+                limitMb, requestDescription);
             throw new InvalidOperationException(
-                $"Image response too large (over {MaxImageResponseBytes / (1024 * 1024)} MB)", ex);
+                $"Image response too large (over {limitMb} MB)", ex);
         }
         catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
         {
@@ -152,6 +154,9 @@ internal static class HttpResponseExtensions
     /// </summary>
     internal const long MaxImageResponseBytes = 50 * 1024 * 1024;
 
+    /// <summary>IMG-35: Gemini-direct's image-response limit — an 8K transparent PNG reply measured ~110 MB.</summary>
+    internal const long MaxGeminiImageResponseBytes = 160 * 1024 * 1024;
+
     /// <summary>
     /// Read response content as string with size limit enforcement.
     /// Throws InvalidOperationException if response exceeds MaxTextResponseBytes.
@@ -168,15 +173,15 @@ internal static class HttpResponseExtensions
     /// bytes under the image limit, never as a string — see <see cref="ImageReplyJson"/>.
     /// </summary>
     internal static async Task<ImageReplyJson> ReadImageJsonAsync(
-        this HttpContent content, CancellationToken ct = default)
+        this HttpContent content, CancellationToken ct = default, long maxBytes = MaxImageResponseBytes)
     {
         var length = content.Headers.ContentLength;
-        if (length > MaxImageResponseBytes)
+        if (length > maxBytes)
             throw new InvalidOperationException(
-                $"Response size {length} exceeds limit of {MaxImageResponseBytes} bytes.");
+                $"Response size {length} exceeds limit of {maxBytes} bytes.");
 
         using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var limited = new LimitedStream(stream, MaxImageResponseBytes);
+        using var limited = new LimitedStream(stream, maxBytes);
         var buffer = new MemoryStream((int)(length ?? 0));
         await limited.CopyToAsync(buffer, ct).ConfigureAwait(false);
 
