@@ -1883,19 +1883,11 @@ public sealed class OnboardingPage : Page
         Services.AIEnhancement.AIProvider? imageProviderInit =
             !string.IsNullOrEmpty(rawImageProvider) && Enum.TryParse<Services.AIEnhancement.AIProvider>(rawImageProvider, out var ip) ? ip : null;
 
+        // ENH-47: the image key has its own slot, so saving it leaves the text choice alone.
         var validateImageKey = BuildProviderKeyRow(imageCard, imageProviders, signupUrls, imageProviderInit,
             provider => enhancement.SelectedImageProvider = provider,
             out _,
-            isImageModels: true,
-            // The key slot is shared, and Continue runs this validator after the text one: a key saved
-            // here stores the text provider when the text box shows the same provider (Grok + Kimi diff r1).
-            onKeySaved: provider =>
-            {
-                if (shownCloud == provider)
-                    UseCloud(provider);
-                else
-                    ApplyActive();
-            });
+            isImageModels: true);
         imageSection.Children.Add(AppTheme.CreateCard(imageCard));
         panel.Children.Add(imageSection);
 
@@ -1951,6 +1943,9 @@ public sealed class OnboardingPage : Page
         bool isImageModels = false,
         Action<Services.AIEnhancement.AIProvider>? onKeySaved = null)
     {
+        // ENH-47: the image card reads and writes the image slot, the text card the shared one.
+        string SlotFor(Services.AIEnhancement.AIProvider p) => Helpers.ApiKeySlots.For(p, isImageModels);
+
         var providerCombo = new ComboBox
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -2102,7 +2097,7 @@ public sealed class OnboardingPage : Page
 
         void UpdateKeyStatus(Services.AIEnhancement.AIProvider provider)
         {
-            var providerKey = provider.ToString().ToLowerInvariant();
+            var providerKey = SlotFor(provider);
             var existingKey = _apiKeys.GetApiKey(providerKey);
             if (!string.IsNullOrEmpty(existingKey))
             {
@@ -2136,7 +2131,7 @@ public sealed class OnboardingPage : Page
                 var idx = Array.FindIndex(providers, p => p.ToString() == selectedName);
                 if (idx < 0) return true;
                 var provider = providers[idx];
-                var providerKey = provider.ToString().ToLowerInvariant();
+                var providerKey = SlotFor(provider);
                 var key = apiKeyBox.Password;
 
                 // An empty box never deletes a saved key in setup (ONB-9); keys are removed on the
@@ -2150,8 +2145,7 @@ public sealed class OnboardingPage : Page
                 var previousKey = _apiKeys.GetApiKey(providerKey) ?? "";
                 if (key == previousKey)
                 {
-                    // Already saved — idempotence, not a rollback. The key may have been saved by the
-                    // other card (the image card shares the slot), so the provider is stored here too.
+                    // Already saved — idempotence, not a rollback. The provider is stored here too.
                     onKeySaved?.Invoke(provider);
                     return true;
                 }
@@ -2296,7 +2290,7 @@ public sealed class OnboardingPage : Page
                 UpdateKeyStatus(p);
                 keyDetailsPanel.Visibility = Visibility.Visible;
                 // Load models if key already exists
-                var providerKey = p.ToString().ToLowerInvariant();
+                var providerKey = SlotFor(p);
                 if (!string.IsNullOrEmpty(_apiKeys.GetApiKey(providerKey)))
                     await LoadModelsAsync(p);
                 else
@@ -2312,7 +2306,7 @@ public sealed class OnboardingPage : Page
             UpdateSignup(currentProvider.Value);
             UpdateKeyStatus(currentProvider.Value);
             // Load models if key already exists on initial display
-            var providerKey = currentProvider.Value.ToString().ToLowerInvariant();
+            var providerKey = SlotFor(currentProvider.Value);
             if (!string.IsNullOrEmpty(_apiKeys.GetApiKey(providerKey)))
                 _ = LoadModelsAsync(currentProvider.Value);
         }
@@ -2326,15 +2320,15 @@ public sealed class OnboardingPage : Page
             if (!Enum.TryParse<Services.AIEnhancement.AIProvider>(selectedName, out var provider))
                 return true;
 
-            var pKey = provider.ToString().ToLowerInvariant();
+            var pKey = SlotFor(provider);
 
             // Empty key + none saved: proceed immediately (no confirm). Adding a key later is a Settings task.
             if (string.IsNullOrWhiteSpace(apiKeyBox.Password) && !_apiKeys.HasApiKey(pKey))
                 return true;
 
             var ok = await SaveAndValidateEnhKeyAsync();
-            // A key that reached the slot another way (the image card shares it) leaves the box empty,
-            // and the save above then returns early: the provider shown here is stored all the same.
+            // A key already saved (an earlier visit) leaves the box empty and the save above returns
+            // early: the provider shown here is stored all the same.
             if (ok && RowShows(provider) && _apiKeys.HasApiKey(pKey))
                 onKeySaved?.Invoke(provider);
             return ok;

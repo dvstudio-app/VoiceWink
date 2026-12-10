@@ -74,6 +74,30 @@ public sealed class ApiKeyManager
     public ApiKeyManager(SettingsService settings)
     {
         _settings = settings;
+        SplitImageKeysOnce();
+    }
+
+    /// <summary>
+    /// ENH-47: before image generation had its own slots it read the shared one, so each shared key is copied
+    /// into the empty image slot once, and an upgrade keeps generating images. The stored blob is copied as is.
+    /// </summary>
+    private void SplitImageKeysOnce()
+    {
+        if (_settings.GetBool(ApiKeySlots.SplitDoneSetting, false))
+            return;
+        var copied = 0;
+        foreach (var provider in ApiKeySlots.ImageProviders)
+        {
+            var shared = _settings.GetString(AppDefaults.ApiKey(ApiKeySlots.Text(provider)), "");
+            var imageSlot = AppDefaults.ApiKey(ApiKeySlots.Image(provider));
+            if (string.IsNullOrEmpty(shared) || !string.IsNullOrEmpty(_settings.GetString(imageSlot, "")))
+                continue;
+            _settings.SetString(imageSlot, shared);
+            copied++;
+        }
+        _settings.SetBool(ApiKeySlots.SplitDoneSetting, true);
+        if (copied > 0)
+            Logger.Information("Image generation keys split from the shared keys: {Count} copied", copied);
     }
 
     /// <summary>

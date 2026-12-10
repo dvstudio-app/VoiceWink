@@ -5304,7 +5304,7 @@ public partial class App : Application, Services.IAppLifetime
     }
 
     /// <summary>
-    /// Narrow, best-effort flush for the two degenerate <see cref="RequestQuitForUpdate"/> paths (no
+    /// Narrow, best-effort flush for the two degenerate <see cref="RequestQuit"/> paths (no
     /// main window / dead dispatcher) where the normal <c>Closed → Cleanup()</c> path can't run before
     /// a Velopack binary swap. The COMMON apply path is unaffected: when the UI thread is alive, the
     /// enqueued <c>win.Close()</c> runs full <see cref="Cleanup"/> on the UI thread (intentional — that
@@ -5313,13 +5313,15 @@ public partial class App : Application, Services.IAppLifetime
     /// worse, hang (a hang wouldn't be caught here) — when invoked off the UI thread or against a dead
     /// dispatcher.
     ///
-    /// <para>What actually needs flushing here is small: settings persist on every write, and in the
-    /// app's default SQLite journal mode (DELETE — nothing ever sets <c>PRAGMA journal_mode=WAL</c>)
-    /// committed rows are already in the main db file. So the meaningful work is the telemetry flush
-    /// (Sentry + Serilog); the WAL checkpoint below is a no-op today, kept only as cheap insurance if
-    /// WAL is ever enabled. Each step is wrapped in its own try/catch so a THROWING step can't stop the
-    /// others or the exit — but this is best-effort, not time-bounded: a hung Sentry/Serilog flush
-    /// would still stall here (Velopack's ≤60s exit timeout is the ultimate backstop).</para>
+    /// <para>What needs flushing here: settings writes are debounced (250 ms) and
+    /// <c>Environment.Exit</c> skips the container's disposal, so pending settings are saved first
+    /// (SET-5); then the retained-WAV drain and the telemetry flush (Sentry + Serilog). In the app's
+    /// default SQLite journal mode (DELETE — nothing ever sets <c>PRAGMA journal_mode=WAL</c>) committed
+    /// rows are already in the main db file, so the WAL checkpoint below is a no-op today, kept only as
+    /// cheap insurance if WAL is ever enabled. Each step is wrapped in its own try/catch so a THROWING
+    /// step can't stop the others or the exit — but this is best-effort, not time-bounded: a hung
+    /// Sentry/Serilog flush would still stall here (Velopack's ≤60s exit timeout is the ultimate
+    /// backstop).</para>
     ///
     /// <para>One residual gap, accepted: if the UI thread is alive but WEDGED (a long synchronous
     /// Win32/COM call), <c>TryEnqueue</c> returns true yet the queued <c>Close()</c> never pumps, so
@@ -5328,6 +5330,16 @@ public partial class App : Application, Services.IAppLifetime
     /// </summary>
     private static void FlushDurableStateBeforeForcedExit()
     {
+        // SET-5: first, so a save failure is logged before Log.CloseAndFlush; a disposed provider throws here.
+        try
+        {
+            (Services?.GetService(typeof(SettingsService)) as SettingsService)?.Flush();
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "FlushDurableStateBeforeForcedExit: settings flush failed (continuing to exit)");
+        }
+
         try
         {
             if (Services?.GetService(typeof(IDbContextFactory<VoiceWinkDbContext>))

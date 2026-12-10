@@ -1152,9 +1152,10 @@ public static class AppTheme
     ///
     /// <para>UI-46: the state's setter outranks a local Grid.Column, so the footer's other columns are zeroed instead (no state targets them).</para>
     ///
-    /// <para>Applied on <see cref="ContentDialog.Opened"/>, when the template has been applied, and
-    /// FAIL-SOFT by construction: a template without a <c>PrimaryButton</c> child leaves the dialog
-    /// exactly as it renders today rather than throwing. Nothing here needs a template RESOURCE — the
+    /// <para>UI-49: started on <see cref="ContentDialog.Opened"/>, retried after each layout pass while the footer is not in the tree yet, and re-applied whenever the button's size changes.</para>
+    ///
+    /// <para>FAIL-SOFT by construction: a template without these parts leaves the dialog exactly as
+    /// it renders today rather than throwing. Nothing here needs a template RESOURCE — the
     /// constraint that rules out unfamiliar templated controls (root CLAUDE.md #2) is untouched.</para>
     /// </summary>
     public static void CentreCommandButton(ContentDialog dialog)
@@ -1163,15 +1164,95 @@ public static class AppTheme
         {
             // A second visible button keeps the template's columns.
             if (!string.IsNullOrEmpty(d.SecondaryButtonText) || !string.IsNullOrEmpty(d.CloseButtonText)) return;
-            if (FindDescendantByName(d, "PrimaryButton") is not Button button) return;
-            if (FindDescendantByName(d, CommandSpacePartName) is not Grid commandSpace
-                || commandSpace.ColumnDefinitions.Count != CommandSpaceColumnCount) return;
-            commandSpace.ColumnDefinitions[PrimaryColumnIndex].Width = new GridLength(0);
-            commandSpace.ColumnDefinitions[SecondSpacerIndex].Width = new GridLength(0);
-            button.HorizontalAlignment = HorizontalAlignment.Center;
-            button.MinWidth = 160;
+            if (TryCentreFooter(d, 0) != FooterState.Missing) return;
+
+            // UI-49: the footer can be missing at Opened; keep looking after each layout pass, within a bound.
+            var passes = 0;
+            var done = false;
+            EventHandler<object>? retry = null;
+            retry = (_, _) =>
+            {
+                if (done) return;
+                passes++;
+                var state = TryCentreFooter(d, passes);
+                if (state == FooterState.Missing && passes < FooterSearchPassLimit) return;
+                if (state == FooterState.Missing)
+                    Serilog.Log.Warning("One-button dialog {Title}: footer not found after {Passes} layout passes; button left where the template puts it", d.Title, passes);
+                done = true;
+                d.LayoutUpdated -= retry;
+            };
+            d.LayoutUpdated += retry;
+            d.Closed += (_, _) =>
+            {
+                if (done) return;
+                done = true;
+                d.LayoutUpdated -= retry;
+                Serilog.Log.Warning("One-button dialog {Title}: closed before its footer was found", d.Title);
+            };
         };
     }
+
+    /// <summary>How many layout passes after Opened the footer search runs before giving up.</summary>
+    internal const int FooterSearchPassLimit = 60;
+
+    private enum FooterState { Missing, Centred, Unusable }
+
+    /// <summary>Centres the button if the footer is in the tree; <see cref="FooterState.Missing"/> while it is not there yet.</summary>
+    private static FooterState TryCentreFooter(ContentDialog dialog, int layoutPasses)
+    {
+        if (FindDescendantByName(dialog, "PrimaryButton") is not Button button) return FooterState.Missing;
+        if (FindDescendantByName(dialog, CommandSpacePartName) is not Grid commandSpace) return FooterState.Missing;
+        if (commandSpace.ColumnDefinitions.Count != CommandSpaceColumnCount)
+        {
+            Serilog.Log.Warning("One-button dialog {Title}: footer has {Count} columns, expected {Expected}; button left as is",
+                dialog.Title, commandSpace.ColumnDefinitions.Count, CommandSpaceColumnCount);
+            return FooterState.Unusable;
+        }
+        ApplyCentring(commandSpace, button);
+        Serilog.Log.Information("One-button dialog {Title}: button centred {Passes} layout passes after opening (footer {FooterWidth} px wide)",
+            dialog.Title, layoutPasses, commandSpace.ActualWidth);
+        // UI-49: a button that only moves keeps its 160 px minimum and raises no SizeChanged of its own, so the footer and dialog are watched too.
+        SizeChangedEventHandler reapply = (_, _) =>
+        {
+            var liveSpace = FindDescendantByName(dialog, CommandSpacePartName) as Grid ?? commandSpace;
+            var liveButton = FindDescendantByName(dialog, "PrimaryButton") as Button ?? button;
+            if (liveSpace.ColumnDefinitions.Count == CommandSpaceColumnCount && ApplyCentring(liveSpace, liveButton))
+                Serilog.Log.Information("One-button dialog {Title}: centring re-applied after a size change", dialog.Title);
+        };
+        dialog.SizeChanged += reapply;
+        commandSpace.SizeChanged += reapply;
+        button.SizeChanged += reapply;
+        return FooterState.Centred;
+    }
+
+    private static readonly int[] CollapsedColumnIndexes = [PrimaryColumnIndex, SecondSpacerIndex];
+
+    /// <summary>Collapses the footer's other columns and centres the button; true when anything had to change.</summary>
+    private static bool ApplyCentring(Grid commandSpace, Button button)
+    {
+        var changed = false;
+        foreach (var index in CollapsedColumnIndexes)
+        {
+            var column = commandSpace.ColumnDefinitions[index];
+            if (column.Width.IsAbsolute && column.Width.Value == 0) continue;
+            column.Width = new GridLength(0);
+            changed = true;
+        }
+        if (button.HorizontalAlignment != HorizontalAlignment.Center)
+        {
+            button.HorizontalAlignment = HorizontalAlignment.Center;
+            changed = true;
+        }
+        if (button.MinWidth < CentredButtonMinWidth)
+        {
+            button.MinWidth = CentredButtonMinWidth;
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// <summary>The centred button's minimum width, so a short label is not a small target.</summary>
+    internal const double CentredButtonMinWidth = 160;
 
     /// <summary>The ContentDialog template's button-row Grid, and the two of its five columns UI-46 collapses.</summary>
     internal const string CommandSpacePartName = "CommandSpace";

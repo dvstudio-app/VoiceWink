@@ -243,7 +243,7 @@ public partial class EnhancementViewModel : ObservableObject
 
     private void LoadImageApiKey()
     {
-        var key = _apiKeys.GetApiKey(SelectedImageProvider.ToString().ToLowerInvariant());
+        var key = _apiKeys.GetApiKey(Helpers.ApiKeySlots.Image(SelectedImageProvider));
         HasExistingImageKey = !string.IsNullOrEmpty(key);
         ImageApiKey = HasExistingImageKey ? MaskedKeyPlaceholder : "";
     }
@@ -569,7 +569,7 @@ public partial class EnhancementViewModel : ObservableObject
 
     partial void OnSelectedImageProviderChanged(AIProvider value)
     {
-        var hasImageKey = _apiKeys.HasApiKey(value.ToString().ToLowerInvariant());
+        var hasImageKey = _apiKeys.HasApiKey(Helpers.ApiKeySlots.Image(value));
 
         // Store it and restore its last-used image model, or clear the box if no key
         if (hasImageKey)
@@ -632,8 +632,7 @@ public partial class EnhancementViewModel : ObservableObject
         // load-bearing (Kimi, ENH-17 plan review). The fetch path has always done this via
         // IsCurrentTextFetch; the save path never did.
         var provider = SelectedProvider;
-        var providerKey = provider.ToString().ToLowerInvariant();
-        var mirrorsImageRow = SelectedImageProvider == provider;
+        var providerKey = Helpers.ApiKeySlots.Text(provider);
         var newKey = ApiKey;
 
         // Claim the slot's write generation SYNCHRONOUSLY, before the first await. Clear claims
@@ -658,14 +657,6 @@ public partial class EnhancementViewModel : ObservableObject
             // LAI-1: a keyless provider still works without the key — list its models again.
             if (!_enhancement.RequiresApiKey(provider) && TextRowStillShows(provider))
                 _ = FetchModelsAsync();
-            if (mirrorsImageRow)
-            {
-                LoadImageApiKey();
-                ImageApiKeyStatus = ApiKeyStatus.Unknown;
-                ImageModelFetchError = null;
-                CancelPendingImageFetch();
-                AvailableImageModels.Clear();
-            }
             return;
         }
 
@@ -686,8 +677,6 @@ public partial class EnhancementViewModel : ObservableObject
         // page-attach fetch completing later still passes its CTS identity check and would
         // overwrite this save's outcome.
         CancelPendingTextFetch();
-        if (mirrorsImageRow)
-            CancelPendingImageFetch();
         ApiKeyStatus = ApiKeyStatus.Unknown;
 
         try
@@ -714,14 +703,6 @@ public partial class EnhancementViewModel : ObservableObject
                 ApiKeyStatus = ApiKeyStatus.Unknown;
                 ModelFetchError = fetchError;
                 AvailableModels.Clear(); // stale models beside a fetch error would mislead
-                if (ImageRowStillShows(provider))
-                {
-                    AdoptImageProvider(provider);
-                    LoadImageApiKey();
-                    ImageApiKeyStatus = ApiKeyStatus.Unknown;
-                    ImageModelFetchError = fetchError;
-                    AvailableImageModels.Clear();
-                }
                 Logger.Warning("API key for {Provider} saved, but the model fetch failed for a non-auth reason", provider);
                 return;
             }
@@ -733,7 +714,7 @@ public partial class EnhancementViewModel : ObservableObject
             // models installed says nothing about the key.
             if (rawModelCount == 0 && _enhancement.RequiresApiKey(provider))
             {
-                RejectCandidate(providerKey, generation, provider, mirrorsImageRow);
+                RejectCandidate(providerKey, generation, provider);
                 Logger.Warning("API key for {Provider} returned no models — likely invalid, not saved", provider);
                 return;
             }
@@ -752,21 +733,12 @@ public partial class EnhancementViewModel : ObservableObject
             // so curation ran inside the fetch. No second request, and no window where the dropdown
             // sits empty next to "Key valid".
             AvailableModels.ReplaceAll(testModels);
-
-            if (ImageRowStillShows(provider))
-            {
-                AdoptImageProvider(provider);
-                LoadImageApiKey();
-                ImageApiKeyStatus = ApiKeyStatus.Valid;
-                ImageModelFetchError = null; // don't show a stale error while the refetch is in flight
-                _ = FetchImageModelsAsync();
-            }
         }
         catch (HttpRequestException ex) when (ex.StatusCode is global::System.Net.HttpStatusCode.Unauthorized
                                                    or global::System.Net.HttpStatusCode.Forbidden)
         {
             // Rejected. Nothing was ever written, so the stored key is already correct.
-            RejectCandidate(providerKey, generation, provider, mirrorsImageRow);
+            RejectCandidate(providerKey, generation, provider);
             Logger.Warning("API key invalid for {Provider}, not saved ({Status})", provider, ex.StatusCode);
         }
         catch (Exception ex)
@@ -825,7 +797,7 @@ public partial class EnhancementViewModel : ObservableObject
     /// The provider refused the candidate. Nothing was written, so this only re-derives the row
     /// from whatever is actually stored — there is no rollback to perform.
     /// </summary>
-    private void RejectCandidate(string providerKey, int generation, AIProvider provider, bool mirrorsImageRow)
+    private void RejectCandidate(string providerKey, int generation, AIProvider provider)
     {
         // Nothing is written on this path, so there is no commit to gate it — but it still
         // repaints the row, and a superseded save must not paint "Invalid" over a newer save's
@@ -838,8 +810,6 @@ public partial class EnhancementViewModel : ObservableObject
         LoadApiKey();
         ApiKeyStatus = ApiKeyStatus.Invalid;
         ModelFetchError = null; // the key status line owns auth messaging
-        if (mirrorsImageRow && ImageRowStillShows(provider)) // the image box may have moved on during the check
-            LoadImageApiKey();
     }
     [RelayCommand]
     public async Task SaveImageApiKeyAsync()
@@ -850,8 +820,8 @@ public partial class EnhancementViewModel : ObservableObject
         // Captured once — see the text row's comment for why this is key hygiene rather than a
         // UI nicety now that the only write happens after the await.
         var provider = SelectedImageProvider;
-        var providerKey = provider.ToString().ToLowerInvariant();
-        var mirrorsTextRow = SelectedProvider == provider;
+        // ENH-47: the image key has its own slot, so saving it never touches the text row.
+        var providerKey = Helpers.ApiKeySlots.Image(provider);
         var newKey = ImageApiKey;
 
         var generation = _apiKeys.BeginKeyWrite(providerKey);
@@ -869,14 +839,6 @@ public partial class EnhancementViewModel : ObservableObject
             CancelPendingImageFetch();
             Logger.Information("API key cleared for image provider {Provider}", provider);
             AvailableImageModels.Clear();
-            if (mirrorsTextRow)
-            {
-                LoadApiKey();
-                ApiKeyStatus = ApiKeyStatus.Unknown;
-                ModelFetchError = null;
-                CancelPendingTextFetch();
-                AvailableModels.Clear();
-            }
             return;
         }
 
@@ -890,8 +852,6 @@ public partial class EnhancementViewModel : ObservableObject
         }
 
         CancelPendingImageFetch();
-        if (mirrorsTextRow)
-            CancelPendingTextFetch();
         ImageApiKeyStatus = ApiKeyStatus.Unknown;
 
         try
@@ -909,21 +869,13 @@ public partial class EnhancementViewModel : ObservableObject
                 ImageApiKeyStatus = ApiKeyStatus.Unknown;
                 ImageModelFetchError = fetchError;
                 AvailableImageModels.Clear();
-                if (TextRowStillShows(provider))
-                {
-                    AdoptTextProvider(provider);
-                    LoadApiKey();
-                    ApiKeyStatus = ApiKeyStatus.Unknown;
-                    ModelFetchError = fetchError;
-                    AvailableModels.Clear();
-                }
                 Logger.Warning("API key for image provider {Provider} saved, but the model fetch failed for a non-auth reason", provider);
                 return;
             }
 
             if (rawModelCount == 0)
             {
-                RejectImageCandidate(providerKey, generation, provider, mirrorsTextRow);
+                RejectImageCandidate(providerKey, generation, provider);
                 Logger.Warning("API key for image provider {Provider} returned no models — likely invalid, not saved", provider);
                 return;
             }
@@ -939,20 +891,11 @@ public partial class EnhancementViewModel : ObservableObject
             AdoptImageProvider(provider);
 
             AvailableImageModels.ReplaceAll(testModels);
-
-            if (TextRowStillShows(provider))
-            {
-                AdoptTextProvider(provider);
-                LoadApiKey();
-                ApiKeyStatus = ApiKeyStatus.Valid;
-                ModelFetchError = null;
-                _ = FetchModelsAsync();
-            }
         }
         catch (HttpRequestException ex) when (ex.StatusCode is global::System.Net.HttpStatusCode.Unauthorized
                                                    or global::System.Net.HttpStatusCode.Forbidden)
         {
-            RejectImageCandidate(providerKey, generation, provider, mirrorsTextRow);
+            RejectImageCandidate(providerKey, generation, provider);
             Logger.Warning("API key invalid for image provider {Provider}, not saved ({Status})", provider, ex.StatusCode);
         }
         catch (Exception ex)
@@ -991,7 +934,7 @@ public partial class EnhancementViewModel : ObservableObject
     }
 
     /// <summary>Image-row twin of <see cref="RejectCandidate"/> — nothing was written.</summary>
-    private void RejectImageCandidate(string providerKey, int generation, AIProvider provider, bool mirrorsTextRow)
+    private void RejectImageCandidate(string providerKey, int generation, AIProvider provider)
     {
         if (!_apiKeys.IsCurrentKeyWrite(providerKey, generation) || !ImageRowStillShows(provider))
         {
@@ -1001,8 +944,6 @@ public partial class EnhancementViewModel : ObservableObject
         LoadImageApiKey();
         ImageApiKeyStatus = ApiKeyStatus.Invalid;
         ImageModelFetchError = null;
-        if (mirrorsTextRow && TextRowStillShows(provider)) // the text box may have moved on during the check
-            LoadApiKey();
     }
 
     /// <summary>

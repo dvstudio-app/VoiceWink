@@ -641,7 +641,7 @@ public sealed class EnhancementPage : Page
         // buttons moved to the History page's toolbar — History is where generated
         // images live; this page keeps only generation SETTINGS.
 
-        // API Key for image provider (only visible when different from text provider)
+        // API Key for image provider
         var imageApiKeyLabel = BuildApiKeyLabelRow(
             "API Key",
             () => _viewModel.SelectedImageProvider,
@@ -681,24 +681,11 @@ public sealed class EnhancementPage : Page
             Children = { imageApiKeyBox, saveImageBtn, imageApiKeyStatus }
         };
 
-        // Hide image API key section when same provider (one key suffices)
+        // ENH-47: always shown — image generation keeps its own key, even for the text provider.
         var imageKeyPanel = new StackPanel
         {
             Children = { imageApiKeyLabel, saveImageBtnRow },
-            Visibility = _viewModel.SelectedProvider == _viewModel.SelectedImageProvider
-                ? Visibility.Collapsed : Visibility.Visible
         };
-        PropertyChangedEventHandler imageKeyPanelChangedHandler = (_, e) =>
-        {
-            if (e.PropertyName is nameof(EnhancementViewModel.SelectedProvider)
-                or nameof(EnhancementViewModel.SelectedImageProvider))
-            {
-                DispatcherQueue.TryEnqueue(() =>
-                    imageKeyPanel.Visibility = _viewModel.SelectedProvider == _viewModel.SelectedImageProvider
-                        ? Visibility.Collapsed : Visibility.Visible);
-            }
-        };
-        RegisterViewModelSubscription(imageKeyPanelChangedHandler);
 
         // Per-card "Show all models" escape hatches (owner 2026-07-31): the text card's box
         // governs the text list, the image card's box the image list — one checkbox used to

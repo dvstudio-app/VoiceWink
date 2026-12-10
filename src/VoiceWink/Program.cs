@@ -47,10 +47,9 @@ public static class Program
         //   1. UpdateExeSelfHeal.EnsureDeployed() — workaround for the
         //      Velopack 0.0.1298 signed-install bug where Update.exe sometimes
         //      fails to extract at the install root.
-        //   2. PrereqInstaller.InstallAlwaysWithBudget(25_000) — WindowsApp-
-        //      Runtime install with a tight budget so we stay well under
-        //      Velopack's 30s fast-callback ceiling, leaving headroom after
-        //      the self-heal step.
+        //   2. PrereqInstaller.InstallWithinHookTimeout — WindowsAppRuntime
+        //      install whose wait ends 5s before Velopack's 30s kill, counted
+        //      from process start because Velopack's clock starts at spawn (INS-6).
         // ─────────────────────────────────────────────────────────────────────
         VelopackApp.Build()
                    .SetArgs(args)
@@ -99,14 +98,12 @@ public static class Program
                    // update hook re-runs the bundled installer. Microsoft's installer no-ops fast when the runtime
                    // is already at target. NOTE: OnAfterUpdate's hard kill is 15s
                    // (Velopack 0.0.1298 XML docs — the 30s ceiling applies to the
-                   // install/uninstall hooks, NOT this one), so the 13_000 ms wait
-                   // leaves ~2s for spawn + logging. If the wait — or the 15s kill —
-                   // expires mid-install, the spawned installer keeps running as its
-                   // own process (mutex + PID sentinel serialize the handoff) and
-                   // stage 3 (120s) remains the belt-and-braces fallback.
+                   // install/uninstall hooks, NOT this one), so the wait ends 2s
+                   // before it, counted from process start (INS-6). If the wait
+                   // expires mid-install, stage 3 (120s) remains the fallback.
                    .OnAfterUpdateFastCallback(_ =>
                    {
-                       PrereqInstaller.InstallAlwaysWithBudget(13_000);
+                       PrereqInstaller.InstallWithinHookTimeout(HookBudget.UpdateTimeoutMs, HookBudget.UpdateHeadroomMs);
                    })
                    .Run();
 

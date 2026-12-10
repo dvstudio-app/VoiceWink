@@ -90,7 +90,8 @@ public sealed class AIEnhancementService
     // Per-provider epoch, bumped on every key change: a fetch captures it before the
     // HTTP call and stores only if unchanged at completion, so a fetch in flight when
     // the user saves a different key cannot store a list fetched with the old one.
-    private readonly Dictionary<AIProvider, int> _modelListEpochs = new();
+    // ENH-47: one epoch per key slot (text, image), so a change to one key never fences a fetch made with the other.
+    private readonly Dictionary<(AIProvider Provider, bool IsImage), int> _modelListEpochs = new();
     private readonly object _modelListLock = new();
 
     public AIEnhancementService(
@@ -164,7 +165,12 @@ public sealed class AIEnhancementService
     /// address or protocol). Only a key change invalidated them before, and a list cached from the
     /// old server would otherwise bind instantly in the options dialog. Same body a key change runs.
     /// </summary>
-    public void InvalidateModelLists(AIProvider provider) => InvalidateModelListCacheForProviderName(provider.ToString());
+    public void InvalidateModelLists(AIProvider provider)
+    {
+        // ENH-47: an endpoint serves both catalogs, so both slots' lists go.
+        InvalidateModelListCacheForProviderName(Helpers.ApiKeySlots.Text(provider));
+        InvalidateModelListCacheForProviderName(Helpers.ApiKeySlots.Image(provider));
+    }
 
     /// <summary>
     /// IMG-10b key-change invalidation. NON-THROWING BY CONSTRUCTION — it runs inline
@@ -182,7 +188,8 @@ public sealed class AIEnhancementService
     /// </summary>
     private void InvalidateModelListCacheForProviderName(string providerName)
     {
-        if (!Enum.TryParse<AIProvider>(providerName, ignoreCase: true, out var provider))
+        // ENH-47: a slot invalidates only what was fetched with it; the other key's lists and evidence stay.
+        if (!Helpers.ApiKeySlots.TryParseProvider(providerName, out var provider, out var isImage))
             return;
         // _imageCapabilityLock FIRST, and this is the whole reason capability admission is
         // atomic (Codex diff r4). Two earlier attempts failed because they only excluded
@@ -196,39 +203,44 @@ public sealed class AIEnhancementService
         // is an in-memory cache edit that raises nothing — and runs no user code.
         lock (_imageCapabilityLock)
         {
-            InvalidateModelListStateLocked(provider);
+            InvalidateModelListStateLocked(provider, isImage);
             // IMG-11: fence AND clear — the key is written before this runs, so a publication admitted in that gap is removed here.
-            if (provider == AIProvider.OpenRouter)
+            // ENH-47: only the image key reads the image catalog, so only it clears the snapshot.
+            if (provider == AIProvider.OpenRouter && isImage)
                 ClearImageCapabilitySnapshotLocked();
         }
     }
 
     /// <summary>Caller must hold <see cref="_imageCapabilityLock"/>.</summary>
-    private void InvalidateModelListStateLocked(AIProvider provider)
+    private void InvalidateModelListStateLocked(AIProvider provider, bool isImage)
     {
+        // ENH-47: only the saved slot's catalog; the other slot's list and refresh were read with an unchanged key.
+        var query = isImage ? Providers.ModelCatalogQuery.Image : Providers.ModelCatalogQuery.Text;
         lock (_modelListLock)
         {
-            foreach (var key in _modelListCache.Keys.Where(k => k.Item1 == provider).ToList())
+            foreach (var key in _modelListCache.Keys.Where(k => k.Item1 == provider && k.Item2 == query).ToList())
                 _modelListCache.Remove(key);
             // Also unregister that provider's IN-FLIGHT background refreshes (Kimi diff r3): the
             // epoch bump below guarantees they will store nothing, so leaving them registered
             // makes the next dialog open JOIN a refresh that is already dead — one open cycle
             // with no live revalidation. The refresh's own finally-Remove is then a no-op, and a
             // dropped task is never awaited by anyone but its own continuation.
-            foreach (var key in _modelListRefreshes.Keys.Where(k => k.Item1 == provider).ToList())
+            foreach (var key in _modelListRefreshes.Keys.Where(k => k.Item1 == provider && k.Item2 == query).ToList())
                 _modelListRefreshes.Remove(key);
             // That provider's published ceilings were read under the OLD key, so drop them with the
             // rest of its cached state. ONE slice — the other provider's evidence is still valid,
             // and erasing it would push its models onto the conservative fallback for no reason.
             // Already inside _imageCapabilityLock, which is the slice's guard.
-            _tokenCeilings.Remove(provider);
-            _modelListEpochs[provider] = ModelListEpoch(provider) + 1;
+            // ENH-47: ceilings come from the text catalog, so an image-key change keeps them.
+            if (!isImage)
+                _tokenCeilings.Remove(provider);
+            _modelListEpochs[(provider, isImage)] = ModelListEpoch(provider, isImage) + 1;
         }
     }
 
     /// <summary>Caller must hold <see cref="_modelListLock"/>.</summary>
-    private int ModelListEpoch(AIProvider provider)
-        => _modelListEpochs.TryGetValue(provider, out var epoch) ? epoch : 0;
+    private int ModelListEpoch(AIProvider provider, bool isImage)
+        => _modelListEpochs.TryGetValue((provider, isImage), out var epoch) ? epoch : 0;
 
     /// <summary>
     /// Takes <see cref="_modelListLock"/> itself. Called as the <c>admit</c> predicate of
@@ -236,10 +248,10 @@ public sealed class AIEnhancementService
     /// held — so this is the image→model lock direction; see that method's remarks for why the
     /// reverse must never appear.
     /// </summary>
-    private bool ModelListEpochIsCurrent(AIProvider provider, int epochAtStart)
+    private bool ModelListEpochIsCurrent(AIProvider provider, bool isImage, int epochAtStart)
     {
         lock (_modelListLock)
-            return epochAtStart == ModelListEpoch(provider);
+            return epochAtStart == ModelListEpoch(provider, isImage);
     }
 
     /// <summary>
@@ -771,7 +783,7 @@ public sealed class AIEnhancementService
 
     /// <summary>
     /// Fill this provider's ceiling slice if it is empty, so the very next
-    /// <see cref="BuildConfig(string, AIProvider?, string?, string?)"/> can clamp against real
+    /// <see cref="BuildConfig(string, AIProvider?, string?, bool)"/> can clamp against real
     /// evidence rather than the conservative fallback.
     ///
     /// <para><b>Called BEFORE <c>BuildConfig</c>, never inside it</b> (Grok plan final check,
@@ -1261,8 +1273,9 @@ public sealed class AIEnhancementService
     /// persisted choice cannot change a Release request — it resolves the ENH-23 per-model
     /// dictation DEFAULT only (pinned by ReasoningReleaseGateTests, compiled only in Release).
     /// </summary>
-    private AIProviderConfig BuildConfig(string model, AIProvider? providerOverride = null, string? reasoningChoice = null)
-        => BuildConfig(model, providerOverride, reasoningChoice, candidateKey: null);
+    private AIProviderConfig BuildConfig(string model, AIProvider? providerOverride = null, string? reasoningChoice = null,
+        bool forImage = false)
+        => BuildConfig(model, providerOverride, reasoningChoice, candidateKey: null, forImage);
 
     /// <summary>
     /// ENH-17: the same config build, optionally against a CANDIDATE key that is not (yet) in
@@ -1281,13 +1294,14 @@ public sealed class AIEnhancementService
     /// on this singleton would be the rollback reincarnated as shared mutable state.</para>
     /// </remarks>
     private AIProviderConfig BuildConfig(string model, AIProvider? providerOverride, string? reasoningChoice,
-        string? candidateKey)
+        string? candidateKey, bool forImage)
     {
         var provider = providerOverride ?? SelectedProvider;
         var providerKey = provider.ToString().ToLowerInvariant();
         // A candidate is validated as given. The stored-key guard below still applies to it, so a
         // malformed candidate is refused here exactly as a malformed stored key is.
-        var apiKey = candidateKey ?? _apiKeys.GetApiKey(providerKey);
+        // ENH-47: image generation and image catalogs read the image slot, everything else the text slot.
+        var apiKey = candidateKey ?? _apiKeys.GetApiKey(Helpers.ApiKeySlots.For(provider, forImage));
         var baseUrl = _settings.GetString($"{AppDefaults.AiBaseUrlPrefix}{providerKey}", "");
 
         // ENH-15: refuse a STORED key that cannot form a header, before any header is built.
@@ -1641,6 +1655,10 @@ public sealed class AIEnhancementService
         }
     }
 
+    /// <summary>ENH-47: the refusal when the image slot is empty; image generation has its own key now.</summary>
+    internal static string NoImageKeyMessage(AIProvider provider)
+        => $"No API key for {AIProviderDisplay.Label(provider)} image generation";
+
     /// <summary>Returns true if the provider supports image generation.</summary>
     internal bool IsImageCapableProvider(AIProvider provider) => _providers.SupportsImageGeneration(provider);
 
@@ -1667,9 +1685,9 @@ public sealed class AIEnhancementService
         if (string.IsNullOrWhiteSpace(model))
             model = DefaultImageModelFor(imageProvider);
 
-        var config = BuildConfig(model, imageProvider);
+        var config = BuildConfig(model, imageProvider, forImage: true);
         if (string.IsNullOrEmpty(config.ApiKey))
-            throw new InvalidOperationException($"No API key configured for {imageProvider}");
+            throw new InvalidOperationException(NoImageKeyMessage(imageProvider));
         ThrowIfOffline(config);
 
         var referenceImages = await ReadReferenceImagesAsync(references, ct).ConfigureAwait(false);
@@ -2346,7 +2364,8 @@ public sealed class AIEnhancementService
             // trimmed anyway — a false "invalid key" on a perfectly good paste, which is the most
             // common real-world shape there is (Codex diff review).
             var config = BuildConfig(SelectedModel, provider, reasoningChoice: null,
-                candidateKey: Helpers.ApiKeyFormat.Normalize(candidateKey));
+                candidateKey: Helpers.ApiKeyFormat.Normalize(candidateKey),
+                forImage: query == Providers.ModelCatalogQuery.Image);
             if (string.IsNullOrEmpty(config.ApiKey) && RequiresApiKey(provider))
                 return (new List<string>(), 0, null);
             ThrowIfOffline(config);
@@ -2402,12 +2421,14 @@ public sealed class AIEnhancementService
         // flight when the user saves a different key must not cache a list fetched with the
         // old one. Keyed on the RESOLVED provider (a null override falls back to
         // SelectedProvider above), never the parameter.
+        // ENH-47: fenced by the epoch of the key slot this fetch reads.
+        var isImage = query == Providers.ModelCatalogQuery.Image;
         int epochAtStart;
         lock (_modelListLock)
-            epochAtStart = ModelListEpoch(provider);
+            epochAtStart = ModelListEpoch(provider, isImage);
         try
         {
-            var config = BuildConfig(SelectedModel, provider);
+            var config = BuildConfig(SelectedModel, provider, forImage: isImage);
             if (string.IsNullOrEmpty(config.ApiKey) && RequiresApiKey(provider))
                 return (new List<string>(), 0, null);
             ThrowIfOffline(config);
@@ -2425,10 +2446,10 @@ public sealed class AIEnhancementService
             // suspension, so calling it "microseconds" as an earlier revision did was wrong). An
             // old background fetch completing after a key change now provably cannot overwrite the
             // snapshot a fresh fetch captured under the new key.
-            CaptureImageCapabilities(fetched, admit: () => ModelListEpochIsCurrent(provider, epochAtStart));
+            CaptureImageCapabilities(fetched, admit: () => ModelListEpochIsCurrent(provider, isImage, epochAtStart));
             // Same commit point, same epoch fence, for the same reasons. A TEXT fetch carries the
             // published output ceilings; every other query carries none and preserves the slice.
-            CaptureTokenCeilings(provider, fetched, admit: () => ModelListEpochIsCurrent(provider, epochAtStart));
+            CaptureTokenCeilings(provider, fetched, admit: () => ModelListEpochIsCurrent(provider, isImage, epochAtStart));
             var display = DisplayList(provider, fetched, query, showAll);
             // IMG-10b: cache the display list for instant dialog binds. Only HERE — after a real
             // provider round-trip — never on the no-key early return above, whose empty list is a
@@ -2437,7 +2458,7 @@ public sealed class AIEnhancementService
             // The return value is unaffected; a stale epoch only skips the cache write.
             lock (_modelListLock)
             {
-                if (epochAtStart == ModelListEpoch(provider))
+                if (epochAtStart == ModelListEpoch(provider, isImage))
                     // A genuinely READ-ONLY snapshot, never the returned instance: callers own
                     // what they get back (one future caller sorting in place would corrupt the
                     // cache), and the wrapper also closes the read side — a cache hit hands out
@@ -2617,9 +2638,9 @@ public sealed class AIEnhancementService
         if (string.IsNullOrWhiteSpace(modelId))
             modelId = DefaultImageModelFor(imageProvider);
 
-        var config = BuildConfig(modelId, imageProvider);
+        var config = BuildConfig(modelId, imageProvider, forImage: true);
         if (string.IsNullOrEmpty(config.ApiKey))
-            throw new InvalidOperationException($"No API key configured for {imageProvider}");
+            throw new InvalidOperationException(NoImageKeyMessage(imageProvider));
         ThrowIfOffline(config);
         // IMG-4: the batch context rides the per-call config to the image clients
         // (materialization gate + buffer cap). Null on every non-batch call.

@@ -14,7 +14,7 @@ internal static class AfterInstallHook
     /// <summary>The production hook body (<c>Program.Main</c>'s <c>OnAfterInstallFastCallback</c>).</summary>
     public static void Run() => Run(
         UpdateExeSelfHeal.EnsureDeployed,
-        static () => PrereqInstaller.InstallAlwaysWithBudget(25_000));
+        static () => PrereqInstaller.InstallWithinHookTimeout(HookBudget.InstallTimeoutMs, HookBudget.InstallHeadroomMs));
 
     internal static void Run(Action selfHeal, Action prereq)
     {

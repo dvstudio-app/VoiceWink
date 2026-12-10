@@ -17,6 +17,11 @@ https://github.com/dvstudio-app/VoiceWink/releases.
 
 ## [Unreleased]
 
+## [1.137.440] - 2026-12-10
+
+- Image generation now has its own API key, separate from AI enhancement. Keys you already saved carry over.
+- Setup no longer shows a false install warning when VoiceWink is slow to start after installing.
+
 ## [1.136.439] - 2026-12-09
 
 - Gemini images now default to Nano Banana 3, with sizes up to 8K and a new Format option: PNG, JPEG or a transparent background.

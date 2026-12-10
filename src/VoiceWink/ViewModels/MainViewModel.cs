@@ -6320,6 +6320,14 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         if (ex is HttpRequestException { HttpRequestError: HttpRequestError.ConfigurationLimitExceeded })
             return new ProviderPillText("Response too large", DefaultPillMaxCodeUnits);
 
+        // REL-64: the framework's transport text ("No such host is known. (host:443)") is not pill copy.
+        if (ex is HttpRequestException
+            {
+                HttpRequestError: HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError
+                    or HttpRequestError.SecureConnectionError or HttpRequestError.ProxyTunnelError,
+            })
+            return new ProviderPillText(UnreachableProviderMessage, DefaultPillMaxCodeUnits);
+
         // 4. Statusless failures keep today's message. NOT because "no status means no response" —
         //    that would be false, e.g. GeminiImageClient derives a statusless throw from a SUCCESSFUL
         //    response's finish reason (Codex diff review round 3, 2026-07-26). It is simply that these
@@ -6361,6 +6369,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// this number only decides how much text is OFFERED to the layout.
     /// </summary>
     internal const int ProviderMessageMaxCodeUnits = 110;
+
+    /// <summary>REL-64 the pill reason when a provider's host cannot be reached; fits the 26-unit fallback reason budget.</summary>
+    internal const string UnreachableProviderMessage = "Can't reach AI provider";
 
     // The four pill surfaces. Each owns its own 401 copy (which screen holds THAT key) and its own
     // formatting, because only three of them render the string directly.

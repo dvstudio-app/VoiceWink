@@ -77,11 +77,25 @@ internal static class PrereqInstaller
         global::System.AppContext.BaseDirectory, ExeFileName);
 
     /// <summary>Called by the OnAfterInstall (30s ceiling) and OnAfterUpdate
-    /// (15s ceiling) fast callbacks — the caller's budget must fit its hook's
-    /// kill window. Idempotent — Microsoft's installer no-ops fast when runtime
-    /// is already at target version.</summary>
-    public static void InstallAlwaysWithBudget(int waitMs) =>
-        RunInstaller(waitMs, recheck: null);
+    /// (15s ceiling) fast callbacks. INS-6: the wait ends <paramref name="headroomMs"/>
+    /// before the hook's kill, counted from process start like Velopack's own clock.
+    /// Idempotent — Microsoft's installer no-ops fast when runtime is already at
+    /// target version.</summary>
+    public static void InstallWithinHookTimeout(int hookTimeoutMs, int headroomMs)
+    {
+        var start = HookBudget.ProcessStartUtc();
+        var now = global::System.DateTime.UtcNow;
+        var budgetMs = HookBudget.RemainingMs(hookTimeoutMs, headroomMs, start, now);
+        var elapsed = HookBudget.ElapsedMs(start, now);
+        Log($"hook: {(elapsed is { } ms ? ms + " ms" : "unknown time")} since process start; installer budget {budgetMs} ms");
+        if (budgetMs < HookBudget.MinInstallerBudgetMs)
+        {
+            // INS-6: a child spawned this late is killed with the hook; the normal-launch guard installs instead.
+            Log("installer budget too short; skipping installer (the normal-launch guard installs it)");
+            return;
+        }
+        RunInstaller(budgetMs, recheck: null);
+    }
 
     /// <summary>Called by stage 3. After serializing against any in-flight install,
     /// re-evaluates <paramref name="recheck"/> before spawning a new installer.</summary>
@@ -94,9 +108,27 @@ internal static class PrereqInstaller
 
     private static void RunInstaller(int waitMs, global::System.Func<bool>? recheck)
     {
+        // INS-6: a spent budget must not reach WaitOne, where -1 waits forever and below -1 throws.
+        if (waitMs <= 0)
+        {
+            Log("no budget left; skipping installer (the normal-launch guard installs it)");
+            return;
+        }
+
         var startedUtc = global::System.DateTime.UtcNow;
-        using var mutex = new global::System.Threading.Mutex(
-            initiallyOwned: false, name: InstallMutexName, createdNew: out _);
+        global::System.Threading.Mutex mutex;
+        try
+        {
+            mutex = new global::System.Threading.Mutex(
+                initiallyOwned: false, name: InstallMutexName, createdNew: out _);
+        }
+        catch (global::System.Exception ex)
+        {
+            // INS-6: another account's Global\ mutex can refuse us; a throw here would fail the hook.
+            Log($"install mutex unavailable ({ex.GetType().Name}); skipping");
+            return;
+        }
+        using var ownedMutex = mutex;
 
         bool acquired;
         try { acquired = mutex.WaitOne(waitMs / 4); }
@@ -104,6 +136,11 @@ internal static class PrereqInstaller
         {
             Log("WARN: AbandonedMutexException — prior install crashed; proceeding");
             acquired = true;
+        }
+        catch (global::System.Exception ex)
+        {
+            Log($"install mutex wait failed ({ex.GetType().Name}); skipping");
+            return;
         }
 
         if (!acquired)
