@@ -1,21 +1,22 @@
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
 using System.Runtime.InteropServices.WindowsRuntime;
+using Serilog;
 
 namespace VoiceWink.Helpers;
 
-/// <summary>A decoded image ready to hand to the clipboard as CF_DIB.</summary>
-internal sealed record ClipboardDib(byte[] Bytes, int Width, int Height);
+/// <summary>CF_DIB and, for targets that understand transparency, a PNG of the same pixels.</summary>
+internal sealed record ClipboardDib(byte[] Bytes, int Width, int Height, byte[]? Png);
 
 /// <summary>
-/// Turns encoded image bytes into a CF_DIB payload.
+/// Builds the image clipboard formats from one bounded decode.
 ///
 /// <para><b>Why this exists (2026-08-03).</b> <c>ClipboardService</c> decoded with
 /// <c>System.Drawing.Bitmap</c> — GDI+, which reads BMP/GIF/JPEG/PNG/TIFF and nothing else. When
 /// OpenRouter's riverflow models started returning WebP, every copy failed with
 /// <c>ArgumentException: Parameter is not valid.</c> while History rendered the same file happily,
 /// because WinUI decodes through WIC. Swapping to WIC fixes WebP and generalizes to AVIF/HEIF as
-/// providers adopt them, with no re-encode and no format assumptions.</para>
+/// providers adopt them, with no assumptions about the source format.</para>
 ///
 /// <para>Extracted rather than inlined per the hub-responsibility rule: <c>ClipboardService</c> keeps
 /// the clipboard mechanics (open/empty/set, the write lease, CF_DIB ownership) and this owns pixels.
@@ -28,18 +29,15 @@ internal static class ClipboardDibConverter
     /// <c>ReferenceImageNormalizer.MaxNormalizePixels</c> (100 MP) — that bound is sized for a
     /// single decode, and this operation holds several buffers at once.
     ///
-    /// <para><b>Peak accounting at this bound, honestly (4 bytes/pixel):</b> the decoded
-    /// <c>SoftwareBitmap</c> ~64 MB, the pixel copy ~64 MB, the DIB ~64 MB, and then
-    /// <c>ClipboardService</c>'s <c>GlobalAlloc</c> block another ~64 MB — plus the encoded bytes
-    /// the caller already holds. So roughly <b>260 MB + encoded</b>, not the ~128 MB a single buffer
-    /// would suggest. An earlier comment here claimed 32 MP capped the operation near 256 MB by
-    /// counting only two of the four buffers (caught in review).</para>
+    /// <para>At 16 MP a BGRA buffer is 64 MB. Release the WIC bitmap before encoding PNG and
+    /// the PNG stream before building the DIB. During publication both payloads and their native
+    /// copies can coexist. An incompressible PNG can approach another full BGRA buffer per copy.
+    /// This bound excludes source bytes, codec scratch space and buffers awaiting collection.</para>
     ///
     /// <para>16 MP is ~2× a 3840×2160 frame (8.3 MP) and keeps the whole chain inside a few hundred
     /// MB. It is NOT a ceiling on provider output: Gemini's "4K" tier returns up to ~17–18 MP
     /// (5632×3072 at Auto, measured 2026-10-07, IMG-19). An image above this bound is therefore
-    /// DOWNSCALED to fit — WIC hands back the smaller size, so the four buffers this method and
-    /// the clipboard hold stay within the bound — and the file in History keeps its full
+    /// DOWNSCALED to fit — WIC hands back the smaller size for both formats and History keeps its full
     /// resolution. A decoder that must decode the whole frame before scaling (WebP, AVIF/HEIF,
     /// interlaced PNG, by assumption) still holds the full-size frame inside WIC for that moment;
     /// <see cref="MaxSourcePixels"/> bounds it.</para>
@@ -56,7 +54,51 @@ internal static class ClipboardDibConverter
     private const int BitmapInfoHeaderSize = 40;
 
     /// <summary>
-    /// Decode <paramref name="imageBytes"/> and build the CF_DIB payload.
+    /// Decode <paramref name="imageBytes"/> once. BI_RGB has no alpha contract, so offer PNG
+    /// for transparent images. Re-encoding keeps the same size limit and omits source metadata.
+    /// </summary>
+    internal static async Task<ClipboardDib> ConvertAsync(byte[] imageBytes)
+    {
+        var (pixels, width, height) = await DecodeAsync(imageBytes);
+        var png = HasTransparency(pixels) ? await TryEncodePngAsync(pixels, width, height) : null;
+        return new ClipboardDib(BuildDib(pixels, width, height), width, height, png);
+    }
+
+    private static bool HasTransparency(byte[] pixels)
+    {
+        for (var i = 3; i < pixels.Length; i += 4)
+            if (pixels[i] != byte.MaxValue) return true;
+        return false;
+    }
+
+    private static async Task<byte[]?> TryEncodePngAsync(byte[] pixels, int width, int height)
+    {
+        try
+        {
+            using var output = new InMemoryRandomAccessStream();
+            var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, output);
+            encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Straight,
+                (uint)width, (uint)height, 96, 96, pixels);
+            await encoder.FlushAsync();
+
+            if (output.Size == 0) throw new InvalidDataException("Empty clipboard PNG");
+            var png = new byte[checked((int)output.Size)];
+            output.Seek(0);
+            using var reader = output.AsStreamForRead();
+            await reader.ReadExactlyAsync(png);
+            return png;
+        }
+        catch (Exception ex)
+        {
+            Log.ForContext(typeof(ClipboardDibConverter)).Warning(
+                "Clipboard PNG encoding failed, using DIB ({ErrorType}, HResult=0x{HResult:X8})",
+                ex.GetType().Name, ex.HResult);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Decode into top-down BGRA for both clipboard formats.
     ///
     /// <para><b>Straight alpha, not premultiplied.</b> The GDI+ path this replaces locked
     /// <c>Format32bppArgb</c>, which is straight — and a BI_RGB CF_DIB carries no alpha semantics, so
@@ -67,7 +109,7 @@ internal static class ClipboardDibConverter
     /// <para><c>IgnoreExifOrientation</c> for the same reason: GDI+ never applied EXIF rotation, so
     /// respecting it now would silently rotate images that used to paste upright.</para>
     /// </summary>
-    internal static async Task<ClipboardDib> ConvertAsync(byte[] imageBytes)
+    private static async Task<(byte[] Pixels, int Width, int Height)> DecodeAsync(byte[] imageBytes)
     {
         using var input = new InMemoryRandomAccessStream();
         await input.WriteAsync(imageBytes.AsBuffer());
@@ -107,7 +149,7 @@ internal static class ClipboardDibConverter
         var pixels = new byte[checked(outWidth * outHeight * 4)];
         bitmap.CopyToBuffer(pixels.AsBuffer());
 
-        return new ClipboardDib(BuildDib(pixels, outWidth, outHeight), outWidth, outHeight);
+        return (pixels, outWidth, outHeight);
     }
 
     /// <summary>

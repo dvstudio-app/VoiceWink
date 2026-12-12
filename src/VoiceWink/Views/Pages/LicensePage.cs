@@ -489,7 +489,11 @@ public sealed class LicensePage : Page
             () => _vm.OpenGitHubCommand.Execute(null), VoiceWinkUrls.GitHubRepository));
         if (feedback.ShowsReview)
             row.Children.Add(AppTheme.CreateActionLink(FeedbackLinks.LeaveReviewText,
-                () => _vm.OpenReviewCommand.Execute(null), "Microsoft Store"));
+                () =>
+                {
+                    // Execute alone would start a second launch while the first is pending.
+                    if (_vm.OpenReviewCommand.CanExecute(null)) _vm.OpenReviewCommand.Execute(null);
+                }, "Microsoft Store"));
         row.Children.Add(AppTheme.CreateActionLink(FeedbackLinks.TellAFriendText, () => _ = TellAFriendAsync()));
         return row;
     }

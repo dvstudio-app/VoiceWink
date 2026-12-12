@@ -926,9 +926,9 @@ public partial class LicenseViewModel : ObservableObject
     public void OpenGitHub() => OpenOrReport(VoiceWinkUrls.GitHubRepository, "Couldn't open your browser.");
 
     [RelayCommand]
-    public void OpenReview()
+    public async Task OpenReviewAsync()
     {
-        if (!ShellLink.TryOpenStoreListing())
+        if (!await ShellLink.TryOpenStoreListingAsync())
             Announce("Couldn't open the Microsoft Store.", LicenseActivityKind.Failure);
     }
 

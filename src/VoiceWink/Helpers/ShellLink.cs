@@ -13,6 +13,8 @@ namespace VoiceWink.Helpers;
 internal static class ShellLink
 {
     private static ILogger Logger => Log.ForContext(typeof(ShellLink));
+    private static readonly object StoreLaunchGate = new();
+    private static Task<bool>? _storeLaunch;
 
     /// <summary>Open <paramref name="target"/>; false when the shell refused it.</summary>
     public static bool TryOpen(string target)
@@ -35,10 +37,21 @@ internal static class ShellLink
 
     /// <summary>
     /// VoiceWink's Microsoft Store listing in the Store app, or its web page when the Store app cannot
-    /// be started (LNC-14). False only when neither opened.
+    /// be started (LNC-14). False only when neither opened. Off the UI thread: the Store protocol's
+    /// ShellExecuteEx pumps messages on the calling thread and crashed WinUI inside a link's Click.
     /// </summary>
-    public static bool TryOpenStoreListing() =>
-        TryOpen(VoiceWinkUrls.StoreListing) || TryOpen(VoiceWinkUrls.StoreListingWeb);
+    public static Task<bool> TryOpenStoreListingAsync() =>
+        ShareStoreLaunch(static () => TryOpen(VoiceWinkUrls.StoreListing) || TryOpen(VoiceWinkUrls.StoreListingWeb));
+
+    /// <summary>One Store launch at a time across every page: a call while one is pending gets that launch.</summary>
+    internal static Task<bool> ShareStoreLaunch(Func<bool> launch)
+    {
+        lock (StoreLaunchGate)
+        {
+            if (_storeLaunch is { IsCompleted: false }) return _storeLaunch;
+            return _storeLaunch = Task.Run(launch);
+        }
+    }
 
     private static string SchemeOf(string target)
     {

@@ -62,8 +62,8 @@ internal sealed record LlamaPayloadSet(
 /// </summary>
 internal static class LlamaServerPayload
 {
-    /// <summary>The upstream build tag; also what <c>--version</c> prints as <c>build 12359</c>.</summary>
-    internal const string Build = "b12359";
+    /// <summary>The upstream build tag; also what <c>--version</c> prints as <c>build 12977</c>.</summary>
+    internal const string Build = "b12977";
 
     internal const string ExeName = "llama-server.exe";
 
@@ -93,29 +93,29 @@ internal static class LlamaServerPayload
         0x8664,
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["ggml-base.dll"] = "20e4986ec6fd88eb61630433ff172e08885f8fecfbd0c1960a5d55c8854019e3",
-            ["ggml-cpu-alderlake.dll"] = "f4bd2a5bd4c99669a5efcbc0edf5326c6f51cf556c3301ae5c8fc2994b913440",
-            ["ggml-cpu-cannonlake.dll"] = "b6a69981682c6e9dfb5fefcfc3677b9e17c112c3c33fc9d59405daa618e63304",
-            ["ggml-cpu-cascadelake.dll"] = "488337fb896ac54ec8a74a5e8163b48d8ec4c8e082da4bbb62ebe52139d3b3d8",
-            ["ggml-cpu-cooperlake.dll"] = "7d30660f15d288d6da7c1d99ae8418c46f61d1d5036e0082aad6fbf4e461d2bb",
-            ["ggml-cpu-haswell.dll"] = "26dbcf80225fe3c56aa750501247cebdc99b791f323c33d0d8fcd2ed7c4bafcb",
-            ["ggml-cpu-icelake.dll"] = "0a35f7a655bb74ce2d64cbb64e6817b17f62964b060c6a503d3267b2133199bc",
-            ["ggml-cpu-ivybridge.dll"] = "2e83b2aa5ad108445a599fcdd46fafcb227a3d2d66743994434b0bcaacb5a714",
-            ["ggml-cpu-piledriver.dll"] = "851474816a574847b264e018de02410f5905359934c2fa2411f7ff3d7706620c",
-            ["ggml-cpu-sandybridge.dll"] = "86b1c9114249492b8d39a1a3d9f9717c8969334a4bd12c279b91248a553cb254",
-            ["ggml-cpu-sapphirerapids.dll"] = "b049b5672c3c246bb320ec011c735981628a9369687cfd64a4628c5bad238b3b",
-            ["ggml-cpu-skylakex.dll"] = "183413744426f596c67fb206daf2cab17d666e22076e4a6b9a25d301de871d85",
-            ["ggml-cpu-sse42.dll"] = "5b2f04b3ab1e76b09d887c496eb61b09a0ee4fc77b28c0602e45411906946ccd",
-            ["ggml-cpu-x64.dll"] = "375434294cb7d22de0bf5da68fe67569fb5f8ca2c11e925850c8be3f52d052fe",
-            ["ggml-cpu-zen4.dll"] = "dae5d12772f0213b6d70a3c4db032146b504dea32b1b35bbcc9dff769edf57f7",
-            ["ggml-vulkan.dll"] = "9cc0d9416bf032caa58af66fc7fe700e35a476b74cab94fcb45e08f4eca8213c",
-            ["ggml.dll"] = "92b081cfb031e2efe5cd2a8c71c872e8a92cb1d4a43619ad6614dc30ad357b80",
-            ["libomp.dll"] = "a12116ba72d1d6820407cf30be23da04ce79d6bb8a71a5ee71759c5a1faa6f1c",
-            ["llama-common.dll"] = "a0e0b993dede7c95eb1ca79cdcc2a003f2f79ff59fc129cb46ec5daac80fd057",
-            ["llama-server-impl.dll"] = "c81c23738405831cacda737e64ce8f08870d4f44beb63e3aa9515b3ad2e4286e",
-            ["llama-server.exe"] = "38c5affb81c9a8f88f5538c7d11bc445e13bc46a2c6eda05694b8b31a8d45995",
-            ["llama.dll"] = "17b0063b06c4561f46929a809a60bf60c857783bb22f593528145cc1e1108d7d",
-            ["mtmd.dll"] = "558d7c41475cc6f54d6da41eea23876cd35cfd2e9d8f2b3e637b8c49c9928ed5",
+            ["ggml-base.dll"] = "1197154fccbceb288ef002e27b5901b034c9c3cb2ce488e125ba26599aae6636",
+            ["ggml-cpu-alderlake.dll"] = "7ef39a22a0afd0fe531dd4c6110071953ed998d3fe418dea71b9df116f30a0b2",
+            ["ggml-cpu-cannonlake.dll"] = "15d6747836c5a9efec9b44c0c1490168ba4b84435742113d29d1d9bbf025078d",
+            ["ggml-cpu-cascadelake.dll"] = "c07a54dd7ab4b7e6c153d0b1b7b7e12e313fc5c58d6ba025b75f3331b5df1351",
+            ["ggml-cpu-cooperlake.dll"] = "a4782c6c7084a870caa0045f0003e4979faf3dac4997f0bfb83d6887a8f15725",
+            ["ggml-cpu-haswell.dll"] = "db1acde936203c8ab302ec6d1447eb6563bef85fe85bcb54c3962e962b8b3f48",
+            ["ggml-cpu-icelake.dll"] = "29c39694f37e38a8722f4e9ccd3ebd5e914050ca6f882e2fb5e517fb6505d02c",
+            ["ggml-cpu-ivybridge.dll"] = "61bd1b00b6e21ee4b455ca69050869d4e7ea981beafed1905bef3c10fb1e4016",
+            ["ggml-cpu-piledriver.dll"] = "bd1d4efe1f27aec228465384efdc703cf6f4256be362c9710bf2e084de0e5832",
+            ["ggml-cpu-sandybridge.dll"] = "12954e62ccc62a928b0d09877fa2376c0a45cfed1efbd79beaaf3a865c687783",
+            ["ggml-cpu-sapphirerapids.dll"] = "7899b35b868773201bf3bab6cc3f14213e63fe38c00d0000a6c9b4bc7d383ced",
+            ["ggml-cpu-skylakex.dll"] = "1dcfedb4e2890e0951da82019014d974a4f519482cc8b81acf23949bcda6ae2a",
+            ["ggml-cpu-sse42.dll"] = "6f5af0fe89ab331889f13ff89a42edc254fe7ac5f9d06d26b9a53c205bc87549",
+            ["ggml-cpu-x64.dll"] = "781d113b75a4c09ae71fbca659fd34122b4eb350ca5df6cc257f007f80c3a9ee",
+            ["ggml-cpu-zen4.dll"] = "cbbb082f2d19b914915f63805909d16861f3669eaec2f9e322900bd60ae37b05",
+            ["ggml-vulkan.dll"] = "398af643eab9cb68af95963c3f35852cd36f1a2f78ab6f05f9f0055029ded7cd",
+            ["ggml.dll"] = "8d9e6adfdc1487c62e729402cf6f4647f2a6adf323f7fd96aaf77ff3a2b2112e",
+            ["libomp.dll"] = "1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40",
+            ["llama-common.dll"] = "8180d5945d2c9aae9ec5b4bedede7611dce94dfcc90d9685e5f4057c3fc562c2",
+            ["llama-server-impl.dll"] = "fd7c81480923c46db32404818229bf215fb0d98f3e074f9fa7c767d49d896cb4",
+            ["llama-server.exe"] = "7398415776427543d9c123a8473f20890f310d72cf6cc7500cf54266c6558ff6",
+            ["llama.dll"] = "cb05b45b711db2a108badc576c64f27252e4ad8d570c5f83487c6728f3a18a8d",
+            ["mtmd.dll"] = "49594a8cffb786df783f0a563cadc372ce015c12bdfd649567c9b39744cd1473",
         },
         // Vendor-signed copies vpk leaves byte-identical (measured, release run 33588250383): the
         // Vulkan loader (installer/runtime/vulkan-loader/MANIFEST.psd1) and the three VC++ DLLs
@@ -139,16 +139,16 @@ internal static class LlamaServerPayload
         0xAA64,
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["ggml-base.dll"] = "7e793b53b14449ac19b0461a63c0ea22d02114c6c7f20811d7e7bad2bcf1efae",
-            ["ggml-cpu.dll"] = "1a63d6dba3f9ffd3a636d41e2ab51aab413225e12dcaec2eb80b0608337bfbde",
-            ["ggml-opencl.dll"] = "fb831667b31de70b578b2a186272590546a70755769dda205c8c9e5f33675986",
-            ["ggml.dll"] = "53f924c2934455532cb24afbfd5686ece90f767fa1aacb6eae202c97377c9eb1",
-            ["libomp.dll"] = "26caae17f29aaf2238f664375b663cd306d596bc9e36e780fa88356c51fe876a",
-            ["llama-common.dll"] = "2803620da257ab50c8d76ebf59be055ed21bb91ef8a1bad0df8aff2a7061747d",
-            ["llama-server-impl.dll"] = "8388dc1a838223e6fefd7b3d6e70d86e03b2274b2573cdf5ac8f33b602b0877d",
-            ["llama-server.exe"] = "c8ea3fa202d22cffff0f1c01320d38d9efba63d67ff078ca04613e07265a9f60",
-            ["llama.dll"] = "cfc3a793e43a8e946dbfdb0d6c290604ad4eedf06f42d6462f1a8083a35d975f",
-            ["mtmd.dll"] = "04e3fb881eebbc6ef301596ff5160a28e0ee41b9d4f5ccda01450fbb09177328",
+            ["ggml-base.dll"] = "993488eee20e7b2b2e68ceabce59ec8e620b0f3ec27d45d2a1f455f1f37cf6de",
+            ["ggml-cpu.dll"] = "72b333b235fc5a0f5fe6b1615242375ce426232dd6ded18c7eb7cb0938b7341f",
+            ["ggml-opencl.dll"] = "07c015dd7d7db94fadb345ee4ff28c15bbf864f6e0e9569462e4ee8b36e408c6",
+            ["ggml.dll"] = "d6866452d5334d0aba8310831c72a07a163220b1dddeed96eef8d1600a33a173",
+            ["libomp.dll"] = "190b39fe8c05d985b1dce3fd01f35ce1327954562c4e128b1d107e5033f83d61",
+            ["llama-common.dll"] = "699661eb604716e29dda3298d1777c46c71f01556de5e136def8b754ed20c9ca",
+            ["llama-server-impl.dll"] = "ab18727ac58bd87a387bbbf58e908365814058542506488813f59eb7c478f211",
+            ["llama-server.exe"] = "b02c17115ebf56512beb4ae72e88e5580dca652fd813bffa116156c92eb62a8c",
+            ["llama.dll"] = "4a94c16fa9b4fe481daed9181ce2c9df4bdba2db4e2b82257b93ac2823610039",
+            ["mtmd.dll"] = "a204db52dfccbd94a1cc90cbabeb2f19b9d2fce7a413900245aa9f201f0186d2",
         },
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {

@@ -99,14 +99,17 @@ internal static class LlamaServerLaunch
         => string.Join(' ', new[] { exePath }.Concat(arguments).Select(QuoteArgument));
 
     /// <summary>The child's environment: ours minus every <c>LLAMA_*</c> name (llama.cpp reads
-    /// <c>LLAMA_ARG_*</c> for every flag, host and model download included) and
-    /// <c>GGML_BACKEND_PATH</c> (a third backend search path). Case-insensitive, like Windows.
+    /// <c>LLAMA_ARG_*</c> for every flag, host and model download included),
+    /// <c>GGML_BACKEND_PATH</c> (a third backend search path) and <c>PATH</c> (LAI-41: the ARM64
+    /// build loads an optional kernel DLL by bare name, so no inherited folder may supply one).
+    /// Case-insensitive, like Windows.
     /// <c>GGML_VK_VISIBLE_DEVICES</c> is kept: it is the documented user lever for choosing a GPU.</summary>
     internal static string? BuildEnvironmentBlock(global::System.Collections.IDictionary parent)
         => NativeChildLauncher.BuildEnvironmentBlock(parent, DropFromEnvironment, []);
 
     internal static bool DropFromEnvironment(string name)
         => name.StartsWith("LLAMA_", StringComparison.OrdinalIgnoreCase)
+           || string.Equals("PATH", name, StringComparison.OrdinalIgnoreCase)
            || string.Equals(name, "GGML_BACKEND_PATH", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Quote one argument so <c>CommandLineToArgvW</c> returns it unchanged: wrap in quotes

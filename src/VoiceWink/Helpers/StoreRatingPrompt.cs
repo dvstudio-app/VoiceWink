@@ -55,6 +55,7 @@ public sealed class StoreRatingPrompt
 
     private bool _seenThisSession;
     private bool _dismissed;
+    private bool _opening;
     private DateTime? _onScreenSince;
 
     /// <param name="isWindowOnScreen">Whether the main window is showing right now (not hidden to the
@@ -85,7 +86,7 @@ public sealed class StoreRatingPrompt
     /// </summary>
     public bool ShouldDisplay()
     {
-        if (_dismissed) return false;
+        if (_dismissed || _opening) return false;
         if (_seenThisSession) return true;
 
         var isStoreInstall = InstallSourceReporter.IsStoreInstallation(_settings, _installRootCreatedUtc());
@@ -127,6 +128,33 @@ public sealed class StoreRatingPrompt
     {
         _settings.SetBool(AppDefaults.StoreRatingLineShown, true);
         _seenThisSession = true;
+    }
+
+    /// <summary>A Store launch from the line ended: a Home page built while it was pending re-reads <see cref="ShouldDisplay"/>.</summary>
+    public event Action? LaunchEnded;
+
+    /// <summary>
+    /// The user clicked the line: opens the Store through <paramref name="open"/>, one launch at a time.
+    /// True when it opened, after which the line is gone. A click while a launch is pending opens nothing;
+    /// while it is pending <see cref="ShouldDisplay"/> is false, so a Home page built meanwhile hides it
+    /// until <see cref="LaunchEnded"/>.
+    /// </summary>
+    public async Task<bool> TryOpenStoreAsync(Func<Task<bool>> open)
+    {
+        if (_opening) return false;
+        _opening = true;
+        RecordSeen(); // the click is proof enough that it was seen
+        try
+        {
+            if (!await open()) return false; // opened nothing: it can be tried again
+            Dismiss();
+            return true;
+        }
+        finally
+        {
+            _opening = false;
+            LaunchEnded?.Invoke();
+        }
     }
 
     /// <summary>The click opened the Store: the line goes for good.</summary>

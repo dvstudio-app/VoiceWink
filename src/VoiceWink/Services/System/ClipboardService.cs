@@ -480,7 +480,7 @@ public sealed class ClipboardService
     }
 
     /// <summary>
-    /// Set clipboard to a DIB image from encoded image bytes (any format WIC can decode). under the write lease.
+    /// Copy an encoded image (any format WIC can decode) under the write lease.
     /// </summary>
     public async Task<bool> SetClipboardImageAsync(byte[] imageBytes)
     {
@@ -496,32 +496,27 @@ public sealed class ClipboardService
     }
 
     /// <summary>
-    /// Set clipboard to a DIB image from encoded image bytes (any format WIC can decode).
-    /// Decodes via WIC → BITMAPINFOHEADER + pixel data → CF_DIB.
-    /// Heavy work (decode, DIB conversion) runs on a background thread
-    /// to avoid blocking the UI thread.
+    /// Prepare all formats off the UI thread before opening the clipboard.
     /// Lock-free core — call only while holding <see cref="_writeLease"/>.
     /// </summary>
     private async Task<bool> SetClipboardImageCoreUnderLeaseAsync(byte[] imageBytes)
     {
         try
         {
-            // Decode and convert to DIB off the UI thread — the work is CPU-bound and a large
-            // image would otherwise stall the dispatcher.
-            var dib = await Task.Run(
-                () => Helpers.ClipboardDibConverter.ConvertAsync(imageBytes)).ConfigureAwait(false);
-            var (dibBytes, width, height) = (dib.Bytes, dib.Width, dib.Height);
+            var image = await Task.Run(
+                () => ClipboardDibConverter.ConvertAsync(imageBytes)).ConfigureAwait(false);
+            var pngFormat = ClipboardImageWriter.RegisterPng(image.Png);
 
             // Clipboard operations must happen on the calling thread.
             // PST-19: the image replaces the pending paste's text too.
             if (!ClipboardAccess.RunWrite(ClipboardAccess.Native, "image", onEmptied: _pendingRestore.Clear,
-                    () => WriteImageUnderOpenClipboard(dibBytes), out _))
+                    () => ClipboardImageWriter.Write(image, pngFormat, ClipboardImageWriter.SetBytes), out _))
                 return false;
 
             // seq= best-effort-tags this write for REL-16 probe correlation (manual —
             // a text attempt's verdict line is matched against this by hand in the log).
             Logger.Information("Image set on clipboard ({Width}x{Height}, {Size} bytes DIB, seq={Seq})",
-                width, height, dibBytes.Length, SafeClipboardSequence());
+                image.Width, image.Height, image.Bytes.Length, SafeClipboardSequence());
             return true;
         }
         catch (Exception ex)
@@ -529,30 +524,6 @@ public sealed class ClipboardService
             Logger.Error(ex, "Failed to set clipboard image");
             return false;
         }
-    }
-
-    /// <summary>The CF_DIB image, on a clipboard this thread opened and emptied.</summary>
-    private static ClipboardWriteStep WriteImageUnderOpenClipboard(byte[] dibBytes)
-    {
-        var hGlobal = NativeInterop.GlobalAlloc(NativeInterop.GMEM_MOVEABLE, (UIntPtr)dibBytes.Length);
-        if (hGlobal == IntPtr.Zero)
-        {
-            Logger.Warning("GlobalAlloc failed for image");
-            return ClipboardWriteStep.Failed(0);
-        }
-
-        var ptr = NativeInterop.GlobalLock(hGlobal);
-        if (ptr == IntPtr.Zero)
-        {
-            NativeInterop.GlobalFree(hGlobal);
-            return ClipboardWriteStep.Failed(0);
-        }
-
-        Marshal.Copy(dibBytes, 0, ptr, dibBytes.Length);
-        NativeInterop.GlobalUnlock(hGlobal);
-        return ClipboardAccess.SetHandle(NativeInterop.CF_DIB, hGlobal, "image", out var error)
-            ? ClipboardWriteStep.Succeeded
-            : ClipboardWriteStep.Failed(error);
     }
 
     /// <summary>

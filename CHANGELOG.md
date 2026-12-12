@@ -17,6 +17,13 @@ https://github.com/dvstudio-app/VoiceWink/releases.
 
 ## [Unreleased]
 
+- Pasting an image into Edge now preserves its transparent background.
+
+## [1.138.441] - 2026-12-12
+
+- Tell a friend shows each way to share with its own icon.
+- Clicking "Leave a review" or "Rate VoiceWink in the Microsoft Store" no longer closes VoiceWink.
+
 ## [1.137.440] - 2026-12-10
 
 - Image generation now has its own API key, separate from AI enhancement. Keys you already saved carry over.

@@ -405,6 +405,8 @@ public sealed class HomePage : Page
             _trialTimer.Tick -= OnTrialTick;
             _trialTimer.Tick += OnTrialTick;
             _trialTimer.Start();
+            _storeRating.LaunchEnded -= OnStoreRatingLaunchEnded;
+            _storeRating.LaunchEnded += OnStoreRatingLaunchEnded;
             RefreshStoreRatingLine();
             // Once per arrival: the flag keeps a missed Unloaded from subscribing twice.
             if (!_metricsAttached)
@@ -499,6 +501,17 @@ public sealed class HomePage : Page
         _trialText.FontWeight = emphasized ? FontWeights.SemiBold : FontWeights.Normal;
         AppTheme.SetActionLinkText(_trialLink, line.LinkText); // Text = would remove the link
         _trialPanel.Visibility = Visibility.Visible;
+    }
+
+    private void OnStoreRatingLaunchEnded()
+    {
+        // The prompt outlives every Home page and Unloaded is not always delivered: drop here too.
+        if (!IsLoaded)
+        {
+            _storeRating.LaunchEnded -= OnStoreRatingLaunchEnded;
+            return;
+        }
+        RefreshStoreRatingLine();
     }
 
     /// <summary>
@@ -604,13 +617,11 @@ public sealed class HomePage : Page
             && bounds.Y + bounds.Height <= scroller.ViewportHeight;
     }
 
-    private void OnStoreRatingClicked()
+    private async void OnStoreRatingClicked()
     {
-        // The click is proof enough that it was seen; it goes only once the Store (or its web page)
-        // actually opened, so a click that opened nothing can be tried again.
-        _storeRating.RecordSeen();
-        if (!ShellLink.TryOpenStoreListing()) return;
-        _storeRating.Dismiss();
+        // It goes only once the Store (or its web page) actually opened, so a click that opened nothing
+        // can be tried again.
+        if (!await _storeRating.TryOpenStoreAsync(ShellLink.TryOpenStoreListingAsync)) return;
         StopStoreRatingSeenTimer();
         _storeRatingLink.Visibility = Visibility.Collapsed;
     }
@@ -718,6 +729,7 @@ public sealed class HomePage : Page
             _trialTimer.Stop();
             _trialTimer.Tick -= OnTrialTick;
         }
+        _storeRating.LaunchEnded -= OnStoreRatingLaunchEnded;
         StopStoreRatingSeenTimer();
     }
 }

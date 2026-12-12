@@ -568,6 +568,7 @@ internal static class NativeInterop
     public const uint CF_UNICODETEXT = 13;
     public const uint CF_DIB = 8;
     public const uint GMEM_MOVEABLE = 0x0002;
+    public const uint GMEM_ZEROINIT = 0x0040;
     public const int INPUT_KEYBOARD = 1;
     public const uint KEYEVENTF_KEYUP = 0x0002;
     public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
