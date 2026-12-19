@@ -69,7 +69,7 @@ internal static class SetupAiFinish
             return Result(adopts ? WaitsFor(s.Job!) : Off);
         }
 
-        var readiness = ReadinessOf(route.ProviderOverride ?? global, route.ModelOverride);
+        var readiness = TextModelReadiness.OfRoute(route, global, s.Facts, s.EngineOffered, IsInstalled, out _);
         // An image prompt uses no text model, so it is not judged.
         if (route.IsImage || readiness == TextReadiness.Ready)
             return Result(On);
@@ -128,13 +128,7 @@ internal static class SetupAiFinish
             : null;
         var pending = settings.GetString(AppDefaults.ExpressBuiltInPending, "");
 
-        ProviderTextFacts Facts(AIProvider p)
-        {
-            var key = storedKey(p);
-            return new ProviderTextFacts(requiresKey(p),
-                string.IsNullOrEmpty(key) ? null : ApiKeyFormat.Validate(key),
-                settings.GetString(AppDefaults.AiModelKey(p), ""));
-        }
+        ProviderTextFacts Facts(AIProvider p) => FactsOf(settings, storedKey, requiresKey, p);
 
         return new SetupAiState(
             FirstFinish: !settings.Contains(AppDefaults.HasCompletedOnboarding),
@@ -151,6 +145,16 @@ internal static class SetupAiFinish
                  && LocalModelCatalog.Find(pending) is { } entry
                  && LocalModelRecommendation.IsListed(entry, installed.Contains(pending))
                 ? pending : null);
+    }
+
+    /// <summary>What is stored for <paramref name="p"/>: setup's and the AI page's one reader (ENH-48).</summary>
+    internal static ProviderTextFacts FactsOf(SettingsService settings, Func<AIProvider, string?> storedKey,
+        Func<AIProvider, bool> requiresKey, AIProvider p)
+    {
+        var key = storedKey(p);
+        return new ProviderTextFacts(requiresKey(p),
+            string.IsNullOrEmpty(key) ? null : ApiKeyFormat.Validate(key),
+            settings.GetString(AppDefaults.AiModelKey(p), ""));
     }
 
     private static string WaitsFor(string id)

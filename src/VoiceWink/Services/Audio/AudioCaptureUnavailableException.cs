@@ -15,6 +15,13 @@ public sealed class AudioCaptureUnavailableException : InvalidOperationException
     public AudioCaptureUnavailableException(string message, bool noMicrophone = false) : base(message)
         => NoMicrophone = noMicrophone;
 
+    /// <summary>AUD-59: the capture's own construction or start was refused with access denied.</summary>
+    public AudioCaptureUnavailableException(string message, Exception inner, bool accessDenied) : base(message, inner)
+        => AccessDenied = accessDenied;
+
     /// <summary>AUD-35: Windows answered "not found" for the default capture endpoint — positive evidence of no microphone.</summary>
     public bool NoMicrophone { get; }
+
+    /// <summary>AUD-59: Windows refused the capture with access denied — its microphone privacy setting blocks desktop apps.</summary>
+    public bool AccessDenied { get; }
 }

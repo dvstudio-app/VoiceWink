@@ -472,7 +472,7 @@ public sealed class SettingsPage : Page
 
         var muteSystem = AppTheme.CreateToggleSetting(
             "Mute system audio",
-            "Mute other apps while recording",
+            "Mutes PC sound while recording, calls included",
             _viewModel.IsSystemMuteEnabled,
             v => _viewModel.IsSystemMuteEnabled = v);
         StripCardBorder(muteSystem);

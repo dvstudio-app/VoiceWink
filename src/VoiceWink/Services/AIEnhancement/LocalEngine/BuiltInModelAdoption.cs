@@ -38,7 +38,7 @@ namespace VoiceWink.Services.AIEnhancement.LocalEngine;
 /// the AI page's rows render that progress (Grok plan review, Blocker 2). Nothing ever awaits the
 /// download: <see cref="Start"/> returns once the attempt is queued.</para>
 /// </summary>
-internal sealed class BuiltInModelAdoption
+public sealed class BuiltInModelAdoption
 {
     private static ILogger Logger => Log.ForContext<BuiltInModelAdoption>();
 

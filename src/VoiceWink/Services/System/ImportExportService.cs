@@ -115,6 +115,7 @@ public sealed class ImportExportService
         // App-managed / device-local runtime state — never a portable preference.
         key.Equals(AppDefaults.LifetimeMetricsState, StringComparison.OrdinalIgnoreCase) ||
         key.Equals(AppDefaults.ShowWindowAfterUpdateRestart, StringComparison.OrdinalIgnoreCase) ||
+        key.Equals(AppDefaults.StartHiddenAfterUpdateRestart, StringComparison.OrdinalIgnoreCase) ||
         // TRN-53: GPU acceleration is a property of the MACHINE, not the profile — an export
         // from a laptop where it was turned off must not silently disable the GPU on a capable
         // desktop (the recordingDeviceId reasoning exactly; self-review, regression lens).

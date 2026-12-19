@@ -179,7 +179,8 @@ public interface IUpdateService
     /// process is exiting). Only <see cref="OperationCanceledException"/> on a cancelled
     /// <paramref name="ct"/> propagates.</para>
     /// </summary>
-    Task<ApplyResult> ApplyAndRestartAsync(CancellationToken ct = default);
+    /// <param name="attended">UPD-18: false for an automatic install, so the relaunch starts in the tray instead of over the user's work.</param>
+    Task<ApplyResult> ApplyAndRestartAsync(CancellationToken ct = default, bool attended = true);
 }
 
 /// <summary>

@@ -275,6 +275,7 @@ public sealed class RecordingDeviceSelectionService
     public static bool ShouldRetryWithDefault(RecordingDeviceResolutionKind kind, Exception ex) =>
         kind == RecordingDeviceResolutionKind.SelectedDevice
         && ex is not OperationCanceledException
+        && ex is not AudioCaptureUnavailableException { AccessDenied: true } // AUD-59: Windows' privacy block refuses every device
         && ex is AudioCaptureUnavailableException
             or global::System.Runtime.InteropServices.COMException
             or InvalidOperationException;

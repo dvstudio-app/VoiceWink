@@ -105,6 +105,12 @@ public sealed class AudioDeviceManager : IDisposable
         return tcs.Task.GetAwaiter().GetResult();
     }
 
+    // UI-53: an empty list after a throw is not "no microphone".
+    private volatile bool _lastEnumerationFailed;
+
+    /// <summary>UI-53: whether the last enumeration threw, so its empty list says nothing about the devices.</summary>
+    public bool LastEnumerationFailed => _lastEnumerationFailed;
+
     public void RefreshDevices()
     {
         try
@@ -152,9 +158,11 @@ public sealed class AudioDeviceManager : IDisposable
             Logger.Information("Found {Count} audio input devices ({Kinds})",
                 _availableDevices.Count,
                 DescribeKinds(_availableDevices));
+            _lastEnumerationFailed = false;
         }
         catch (Exception ex)
         {
+            _lastEnumerationFailed = true;
             Logger.Error(ex, "Failed to enumerate audio devices");
             _availableDevices = new List<AudioDeviceInfo>();
         }

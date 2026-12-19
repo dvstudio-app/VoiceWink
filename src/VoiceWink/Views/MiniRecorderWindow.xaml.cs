@@ -1869,6 +1869,9 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         var tooltip = action switch
         {
             PillMessageAction.OpenLicensePage => "Click to open the License page",
+            PillMessageAction.OpenModelsPage => "Click to open the Models page",
+            PillMessageAction.OpenEnhancementPage => "Click to open the AI Enhancement page",
+            PillMessageAction.OpenMicrophonePrivacySettings => "Click to open Windows microphone privacy settings",
             PillMessageAction.CopyEnhancedText => Services.AIEnhancement.LocalEngine.FirstUseFollowUpPolicy.CopyCue,
             _ => null,
         };

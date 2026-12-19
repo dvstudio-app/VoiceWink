@@ -29,6 +29,12 @@ public sealed class HomePage : Page
     private readonly MainViewModel _viewModel;
     private readonly LicenseService _license;
     private readonly TextBlock _statusBlock;
+    // UI-53: what dictation still needs replaces the idle status, with one link that fixes or tests it.
+    private readonly Services.DictationReadinessService _readiness;
+    private readonly TextBlock _fixLink;
+    private ReadinessFix _fix;
+    private bool _readinessAttached;
+    private readonly Services.System.AppRestartService _restart;
     private readonly TextBlock _transcriptionBlock;
     private readonly Button _copyButton;
     private readonly PropertyChangedEventHandler _vmPropertyChanged;
@@ -89,6 +95,14 @@ public sealed class HomePage : Page
     private readonly TextBlock _speechCutText;
     private bool _speechCutsAttached;
 
+    // REL-67: shown on the start after a session ended without a clean exit, until dismissed.
+    private readonly Helpers.UnexpectedExitMarker _unexpectedExit;
+    private readonly Border _unexpectedExitNotice;
+    private const string UnexpectedExitText = "VoiceWink closed unexpectedly.";
+    private const string UnexpectedExitAction = "Report a problem";
+    private const string UnexpectedExitDismiss = "Dismiss";
+    private const string UnexpectedExitReportSubject = "VoiceWink closed unexpectedly";
+
     // Spacing, top to bottom, as the owner tuned it on a local build (2026-10-14): more air above the
     // mic and between the status and the hotkey line, less between the hotkey line and the last
     // transcription (the section header adds its own 24 above itself).
@@ -104,8 +118,13 @@ public sealed class HomePage : Page
     /// navigation, so a change made in Settings shows on return.</param>
     public HomePage(StoreRatingPrompt storeRating, Services.Data.LifetimeMetricsService metrics,
         Services.System.ClipboardService clipboard, string recordingHotkey,
-        Services.Audio.SpeechCutTracker speechCuts, Func<Services.Audio.MicrophoneCheckRecorder> microphoneCheck)
+        Services.Audio.SpeechCutTracker speechCuts, Func<Services.Audio.MicrophoneCheckRecorder> microphoneCheck,
+        Services.DictationReadinessService readiness, Services.System.AppRestartService restart,
+        Helpers.UnexpectedExitMarker unexpectedExit)
     {
+        _unexpectedExit = unexpectedExit;
+        _readiness = readiness;
+        _restart = restart;
         _storeRating = storeRating;
         _metrics = metrics;
         _speechCuts = speechCuts;
@@ -187,33 +206,15 @@ public sealed class HomePage : Page
         ToolTipService.SetToolTip(_timeSavedPill, TimeSavedEstimate.HomeCardTooltip);
         _timeSavedPill.Click += (_, _) => App.MainWindowInstance?.NavigateToPage("metrics");
 
+        // ── Unexpected-exit notice (REL-67) ──────────────────────────
+        _unexpectedExitNotice = BuildNotice(out var unexpectedExitText, UnexpectedExitAction,
+            () => _ = OpenUnexpectedExitReportAsync(), UnexpectedExitDismiss, DismissUnexpectedExitNotice);
+        unexpectedExitText.Text = UnexpectedExitText;
+        AutomationProperties.SetName(_unexpectedExitNotice, UnexpectedExitText);
+
         // ── Speech cut-out notice (AUD-51) ───────────────────────────
-        var warningBrush = AppTheme.Brush(AppTheme.WarningText);
-        _speechCutText = new TextBlock
-        {
-            FontSize = 13,
-            Foreground = warningBrush,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        var testLink = AppTheme.CreateActionLink(MicrophoneCheckText.CutNoticeAction,
-            () => _ = OpenMicrophoneCheckAsync());
-        testLink.Margin = new Thickness(0, 2, 0, 0);
-        var warningIcon = new FontIcon { Glyph = "", FontSize = 14, Foreground = warningBrush, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0) };
-        var hideButton = AppTheme.CreateIconButton("", MicrophoneCheckText.CutNoticeHide, (_, _) => _speechCuts.Dismiss());
-        hideButton.VerticalAlignment = VerticalAlignment.Top;
-        var noticeGrid = new Grid { ColumnSpacing = 10 };
-        noticeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        noticeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        noticeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var noticeText = new StackPanel { Children = { _speechCutText, testLink } };
-        Grid.SetColumn(noticeText, 1);
-        Grid.SetColumn(hideButton, 2);
-        noticeGrid.Children.Add(warningIcon);
-        noticeGrid.Children.Add(noticeText);
-        noticeGrid.Children.Add(hideButton);
-        _speechCutNotice = AppTheme.CreateNoticeBox(AppTheme.AccentAmber, noticeGrid, new Thickness(12, 8, 6, 8));
-        _speechCutNotice.Margin = new Thickness(0, 0, 0, LineGapBelow);
-        _speechCutNotice.Visibility = Visibility.Collapsed;
+        _speechCutNotice = BuildNotice(out _speechCutText, MicrophoneCheckText.CutNoticeAction,
+            () => _ = OpenMicrophoneCheckAsync(), MicrophoneCheckText.CutNoticeHide, () => _speechCuts.Dismiss());
 
         // ── Free-trial line (LNC-11) ─────────────────────────────────
         // Countdown / ended line + a link to the License page, whose Buy-primary panel carries
@@ -316,7 +317,17 @@ public sealed class HomePage : Page
             TextWrapping = TextWrapping.Wrap,
             TextAlignment = TextAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 0, 0, StatusGapBelow)
+        };
+        _fixLink = AppTheme.CreateActionLink("", OnFixClicked);
+        _fixLink.HorizontalAlignment = HorizontalAlignment.Center;
+        _fixLink.TextAlignment = TextAlignment.Center;
+        _fixLink.Margin = new Thickness(0, 4, 0, 0);
+        _fixLink.Visibility = Visibility.Collapsed;
+        var statusPanel = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, StatusGapBelow),
+            Children = { _statusBlock, _fixLink },
         };
 
         // ── Hotkey line, under the status ───────────────────────────
@@ -387,8 +398,8 @@ public sealed class HomePage : Page
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (e.PropertyName == nameof(MainViewModel.StatusText))
-                    _statusBlock.Text = _viewModel.StatusText;
+                if (e.PropertyName is nameof(MainViewModel.StatusText) or nameof(MainViewModel.RecordingState))
+                    RenderStatus();
                 else if (e.PropertyName == nameof(MainViewModel.LastTranscription))
                     ShowLastTranscription();
             });
@@ -421,8 +432,15 @@ public sealed class HomePage : Page
                 _speechCutsAttached = true;
             }
             RefreshSpeechCutNotice();
+            _unexpectedExitNotice.Visibility = _unexpectedExit.HasPendingNotice ? Visibility.Visible : Visibility.Collapsed;
+            if (!_readinessAttached)
+            {
+                _readiness.Changed += OnReadinessChanged;
+                _readinessAttached = true;
+            }
+            _ = _readiness.RefreshAsync(includeMicrophone: true);
             // Refresh with current values in case they changed while on another page
-            _statusBlock.Text = _viewModel.StatusText;
+            RenderStatus();
             ShowLastTranscription();
         };
 
@@ -437,12 +455,13 @@ public sealed class HomePage : Page
             {
                 title,
                 _timeSavedPill,
+                _unexpectedExitNotice,
                 _speechCutNotice,
                 _trialPanel,
                 _downloadsCard.Element,
                 _storeRatingLink,
                 buttonContainer,
-                _statusBlock,
+                statusPanel,
                 hotkeyLine,
                 sectionHeader,
                 transcriptionCard
@@ -462,6 +481,67 @@ public sealed class HomePage : Page
     }
 
     private void OnTrialTick(object? sender, object e) => RefreshTrialLine();
+
+    /// <summary>UI-53: while idle, what dictation still needs and its fix; otherwise the pipeline's own status.</summary>
+    private void RenderStatus()
+    {
+        var readiness = _readiness.Current;
+        var showReadiness = !readiness.IsReady && _viewModel.RecordingState == Models.Enums.RecordingState.Idle;
+        _statusBlock.Text = showReadiness ? readiness.Text : _viewModel.StatusText;
+        _fix = showReadiness ? readiness.Fix : ReadinessFix.None;
+        if (_fix != ReadinessFix.None && readiness.FixLabel is { } label)
+        {
+            AppTheme.SetActionLinkText(_fixLink, label);
+            AutomationProperties.SetName(_fixLink, label);
+            _fixLink.Visibility = Visibility.Visible;
+        }
+        else _fixLink.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>Changed is raised on any thread; a page that left the tree drops it here.</summary>
+    private void OnReadinessChanged() => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!IsLoaded)
+        {
+            _readiness.Changed -= OnReadinessChanged;
+            _readinessAttached = false;
+            return;
+        }
+        RenderStatus();
+    });
+
+    private void OnFixClicked()
+    {
+        switch (_fix)
+        {
+            case ReadinessFix.License: App.MainWindowInstance?.NavigateToPage("license"); break;
+            case ReadinessFix.Models: App.MainWindowInstance?.NavigateToPage("models"); break;
+            case ReadinessFix.AiEnhancement: App.MainWindowInstance?.NavigateToPage("enhancement"); break;
+            case ReadinessFix.MicrophoneCheck: _ = TestMicrophoneAsync(); break;
+            case ReadinessFix.Restart: _ = OfferRestartAsync(); break;
+        }
+    }
+
+    // HKY-21: the shared restart dialog, which says why when VoiceWink cannot restart now.
+    private async Task OfferRestartAsync()
+    {
+        try
+        {
+            var dialog = new Dialogs.RestartToApplyDialog(_restart, Dialogs.RestartToApplyDialog.HotkeyNotWorkingBody,
+                Services.System.AppRestartReason.HotkeyNotWorking) { XamlRoot = XamlRoot };
+            await DialogLease.MainWindow.ShowAsync(dialog, "Dead hotkey restart offer");
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning(ex, "Could not offer the restart for the dead hotkey");
+        }
+    }
+
+    private async Task TestMicrophoneAsync()
+    {
+        await OpenMicrophoneCheckAsync();
+        await _readiness.RefreshAsync(includeMicrophone: true);
+    }
 
     /// <summary>
     /// LNC-11: one snapshot read (LIC-14 — status, remaining and ended from one clock sample; it
@@ -710,9 +790,65 @@ public sealed class HomePage : Page
             await Dialogs.MicrophoneCheckDialog.OpenAsync(root, _microphoneCheck);
     }
 
+    /// <summary>Home's amber notice: a warning icon, the text over an action link, and a hide button; collapsed until shown.</summary>
+    private static Border BuildNotice(out TextBlock text, string actionText, Action action, string hideLabel, Action hide)
+    {
+        var warningBrush = AppTheme.Brush(AppTheme.WarningText);
+        text = new TextBlock
+        {
+            FontSize = 13,
+            Foreground = warningBrush,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var actionLink = AppTheme.CreateActionLink(actionText, action);
+        actionLink.Margin = new Thickness(0, 2, 0, 0);
+        var warningIcon = new FontIcon { Glyph = "\uE7BA", FontSize = 14, Foreground = warningBrush, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0) };
+        var hideButton = AppTheme.CreateIconButton("\uE711", hideLabel, (_, _) => hide());
+        hideButton.VerticalAlignment = VerticalAlignment.Top;
+        var grid = new Grid { ColumnSpacing = 10 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var textPanel = new StackPanel { Children = { text, actionLink } };
+        Grid.SetColumn(textPanel, 1);
+        Grid.SetColumn(hideButton, 2);
+        grid.Children.Add(warningIcon);
+        grid.Children.Add(textPanel);
+        grid.Children.Add(hideButton);
+        var notice = AppTheme.CreateNoticeBox(AppTheme.AccentAmber, grid, new Thickness(12, 8, 6, 8));
+        notice.Margin = new Thickness(0, 0, 0, LineGapBelow);
+        notice.Visibility = Visibility.Collapsed;
+        return notice;
+    }
+
+    // REL-67: the existing problem report, so the user still chooses what to attach and sends it themselves.
+    private async Task OpenUnexpectedExitReportAsync()
+    {
+        try
+        {
+            var dialog = new Dialogs.ReportProblemDialog(UnexpectedExitReportSubject) { XamlRoot = this.XamlRoot };
+            await DialogLease.MainWindow.ShowAsync(dialog, "Report a problem");
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning(ex, "Failed to show Report a problem dialog");
+        }
+    }
+
+    private void DismissUnexpectedExitNotice()
+    {
+        _unexpectedExit.DismissNotice();
+        _unexpectedExitNotice.Visibility = Visibility.Collapsed;
+    }
+
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         _viewModel.PropertyChanged -= _vmPropertyChanged;
+        if (_readinessAttached)
+        {
+            _readiness.Changed -= OnReadinessChanged;
+            _readinessAttached = false;
+        }
         if (_speechCutsAttached)
         {
             _speechCuts.Changed -= OnSpeechCutsChanged;

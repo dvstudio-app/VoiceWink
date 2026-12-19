@@ -45,7 +45,9 @@ internal enum PasteAttemptOutcome
     /// clipboard fallback — but nothing implemented it, and a zero handle passes every
     /// gate in <c>ClipboardService</c>, so the text was Ctrl+V'd into whatever held the
     /// foreground. This outcome is that claim made true.</para></summary>
-    NoTarget
+    NoTarget,
+    /// <summary>PST-26: a failed translation, deliberately neither pasted nor copied; it stays in History.</summary>
+    Withheld
 }
 
 /// <summary>
@@ -102,6 +104,8 @@ internal static class PasteResultPresentation
     // care about that distinction, they care where their words are and what to do next.
     public const string PickerOpenMessage = "Dialog was open — paste from clipboard with Ctrl+V";
     public const string NoTargetMessage = "Nowhere to paste — paste from clipboard with Ctrl+V";
+    // PST-26: nothing was pasted or copied, so this copy never points at the clipboard.
+    public const string WithheldMessage = "Translation failed — nothing pasted";
 
     public static MiniRecorderTone ToneFor(PasteResult result) =>
         result.Succeeded ? MiniRecorderTone.Success
@@ -127,6 +131,10 @@ internal static class PasteResultPresentation
         // message is exactly what the caller should supply.
         if (result.Outcome == PasteAttemptOutcome.ClipboardSetFailed)
             return (ClipboardFailedMessage, tone);
+
+        // PST-26: a withheld paste left the clipboard alone, so it never gets clipboard-available copy.
+        if (result.Outcome == PasteAttemptOutcome.Withheld)
+            return (WithheldMessage, tone);
 
         return (result.UserMessage ?? GenericDeclineMessage, tone);
     }

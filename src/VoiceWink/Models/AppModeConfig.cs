@@ -52,6 +52,14 @@ public class AppModeConfig : IJsonOnDeserializing, IJsonOnDeserialized
         Name ??= string.Empty;
     }
 
+    /// <summary>TRN-118: a detached copy, so an edit during a recording cannot change the rule that recording uses.</summary>
+    internal AppModeConfig CopyForRecording()
+    {
+        var copy = (AppModeConfig)MemberwiseClone();
+        copy.ProcessPatterns = (string[])ProcessPatterns.Clone();
+        return copy;
+    }
+
     private string MintId()
     {
         Id = Guid.NewGuid().ToString();

@@ -128,6 +128,9 @@ internal sealed class MiniRecorderPresentationController : IDisposable
             : new PillLifetime.UntilUtc(_scheduler.UtcNow + TimeSpan.FromSeconds(seconds ?? MiniRecorderTimings.AttentionSeconds));
         // A NEW message is always a new instance (two identical "Recording failed" emissions are
         // distinct — the first's pending click must be rejected).
+        // PILL-11: a message that names the Models or AI Enhancement page opens it unless the caller set an action.
+        if (action == PillMessageAction.None)
+            action = PillPageLink.ActionFor(text);
         _message = new Slot { Handle = NextHandle(), Content = new PillContent.Message(text, tone, action), Lifetime = lifetime };
         _download = null; // supersession: a message clears the download
         Reconcile();
@@ -155,6 +158,23 @@ internal sealed class MiniRecorderPresentationController : IDisposable
     {
         if (_message?.Content is PillContent.Message message && message.Action == action)
             ClearMessage();
+    }
+
+    /// <summary>PILL-11: clears the message or affordance slot only while it still holds <paramref name="handle"/>, timed or persistent alike.</summary>
+    public void ClearByHandle(PillHandle handle)
+    {
+        if (_message is { } slot && slot.Handle == handle)
+        {
+            ClearMessage();
+            return;
+        }
+        if (_affordance is { Content: PillContent.Affordance aff } affordanceSlot && affordanceSlot.Handle == handle)
+        {
+            // Tombstoned like a dismiss; the retained Retry/Redo context stays, so the hotkey still works.
+            _affordance = null;
+            SetEligible(aff.Kind, false);
+            Reconcile();
+        }
     }
 
     public void PublishDownload(double fraction, string modelName)
@@ -440,7 +460,8 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         _affordance = new Slot
         {
             Handle = NextHandle(),
-            Content = new PillContent.Affordance(kind, text, tone),
+            // PILL-11: a key error arrives as a Retry/Redo pill, so its page link is read here too.
+            Content = new PillContent.Affordance(kind, text, tone, PillPageLink.ActionFor(text)),
             Lifetime = lifetime,
             Remaining = timedBudget ?? TimeSpan.Zero,
             Counting = false,

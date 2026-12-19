@@ -38,12 +38,15 @@ public sealed class ModelsPage : Page
     private readonly Action _onSpeedMeasured;
     private TextBlock? _activeModelName;
     private TextBlock? _activeModelSize;
+    private TextBlock? _activeRouteTag;
     private TextBlock? _languageNote;
+    private readonly EnhancementViewModel _enhancement;
 
-    public ModelsPage()
+    public ModelsPage(EnhancementViewModel enhancement)
     {
         RequestedTheme = AppTheme.ElementTheme;
         Background = AppTheme.Brush(AppTheme.ContentBg);
+        _enhancement = enhancement;
         _viewModel = App.Services.GetRequiredService<ModelManagementViewModel>();
         _speedNotice = _viewModel.CreateSpeedNotice();
         _apiKeyManager = App.Services.GetRequiredService<ApiKeyManager>();
@@ -141,6 +144,7 @@ public sealed class ModelsPage : Page
 
         // ── Local Models section ──────────────────────────────────────
         var localSection = AppTheme.CreateSectionHeader("Built-in Models");
+        var localRoute = CreateSectionRouteLine("Audio stays on this PC.");
         // UI-11: the GPU acceleration row leads the section, above the rows whose speed stars it
         // governs — those are rendered per engine from LocalComputeSnapshot, so this is the one
         // page where the toggle's effect is visible.
@@ -153,6 +157,7 @@ public sealed class ModelsPage : Page
 
         // ── Cloud Providers section ─────────────────────────────────
         var cloudSection = AppTheme.CreateSectionHeader("Cloud Providers");
+        var cloudRoute = CreateSectionRouteLine("Audio is sent to the provider you choose.");
         _cloudProviderList = new StackPanel { Spacing = 16 };
 
         var root = new StackPanel
@@ -165,9 +170,11 @@ public sealed class ModelsPage : Page
                 languageSection,
                 languageCombo,
                 localSection,
+                localRoute,
                 gpuCard,
                 _modelList,
                 cloudSection,
+                cloudRoute,
                 _cloudProviderList
             }
         };
@@ -440,6 +447,56 @@ public sealed class ModelsPage : Page
         _languageNote.Visibility = note is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
+    /// <summary>UI-58: the line under a section header that says where that section's audio goes.</summary>
+    private static TextBlock CreateSectionRouteLine(string text) => new()
+    {
+        Text = text,
+        FontSize = 12,
+        Foreground = AppTheme.Brush(AppTheme.SubtleText),
+        TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(0, -6, 0, 12),
+    };
+
+    private static TextBlock CreateRouteTagText() => new()
+    {
+        FontSize = 12,
+        Foreground = AppTheme.Brush(AppTheme.SubtleText),
+        TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(0, 2, 0, 0),
+        Visibility = Visibility.Collapsed,
+    };
+
+    /// <summary>UI-58: where the selected speech model sends audio; null while it cannot run (not downloaded, no key, no model).</summary>
+    private DataRouteTag.Route? CurrentSpeechRoute()
+    {
+        if (_viewModel.Models.FirstOrDefault(m => m.IsSelected) is { } local)
+            return local.IsDownloaded && local.UnavailableReason.Length == 0 ? DataRouteTag.Route.ThisPc : null;
+        var selectedName = CloudModels.Canonicalize(_viewModel.SelectedModelName);
+        return CloudModels.Models.FirstOrDefault(m => m.Name == selectedName) is { } cloud
+               && _apiKeyManager.HasApiKey(cloud.Provider.ToString().ToLowerInvariant())
+            ? new DataRouteTag.Route(cloud.Provider.ToString())
+            : null;
+    }
+
+    /// <summary>UI-58: the Active Model card's tag, hidden while either route is undecided.</summary>
+    private void RefreshRouteTag()
+    {
+        if (_activeRouteTag is null || _isUnloaded) return;
+        string? tag = null;
+        try
+        {
+            var (aiOn, text) = _enhancement.StoredTextRoute();
+            tag = DataRouteTag.Compose(CurrentSpeechRoute(), aiOn, text);
+        }
+        catch (Exception ex)
+        {
+            // A tag must never take the page down; an unreadable route reads as undecided.
+            Logger.Warning(ex, "Models page: data route tag unavailable");
+        }
+        _activeRouteTag.Text = tag ?? "";
+        _activeRouteTag.Visibility = tag is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     /// <summary>
     /// Creates a highlighted card showing the currently active model at the top of the page.
     /// </summary>
@@ -489,11 +546,12 @@ public sealed class ModelsPage : Page
             Margin = new Thickness(0, 2, 0, 0)
         };
 
+        _activeRouteTag = CreateRouteTagText();
         var textPanel = new StackPanel
         {
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(14, 0, 0, 0),
-            Children = { _activeModelName, _activeModelSize }
+            Children = { _activeModelName, _activeModelSize, _activeRouteTag }
         };
 
         // Active badge
@@ -621,6 +679,7 @@ public sealed class ModelsPage : Page
                             _viewModel.SelectedLanguage);
                 }
             }
+            RefreshRouteTag();
 
             // Sync language combo with ViewModel (may have changed on model select)
             if (_languageCombo != null)
@@ -1287,6 +1346,7 @@ public sealed class ModelsPage : Page
                     }
                     Logger.Information("API key cleared for provider: {Provider}", providerKey);
                     RefreshCloudProviders();
+                    RefreshRouteTag();
                     return;
                 }
 
@@ -1328,6 +1388,7 @@ public sealed class ModelsPage : Page
                     statusLabel.Foreground = AppTheme.Brush(AppTheme.AccentGreenText);
                     await Task.Delay(1500);
                     RefreshCloudProviders();
+                    RefreshRouteTag();
                 }
                 else if (couldNotValidate)
                 {
@@ -1349,6 +1410,7 @@ public sealed class ModelsPage : Page
                     statusIcon.Foreground = AppTheme.Brush(AppTheme.WarningText);
                     statusLabel.Text = "Could not validate — key saved";
                     statusLabel.Foreground = AppTheme.Brush(AppTheme.WarningText);
+                    RefreshRouteTag();
                 }
                 else
                 {

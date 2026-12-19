@@ -20,4 +20,13 @@ public enum PillMessageAction
 
     /// <summary>LAI-32: copy the built-in model's late AI version to the clipboard; never pasted.</summary>
     CopyEnhancedText,
+
+    /// <summary>PILL-11: open the Models page and dismiss the pill; set from the message's own wording (<c>PillPageLink</c>).</summary>
+    OpenModelsPage,
+
+    /// <summary>PILL-11: open the AI Enhancement page and dismiss the pill; set from the message's own wording (<c>PillPageLink</c>).</summary>
+    OpenEnhancementPage,
+
+    /// <summary>AUD-59: open Windows' microphone privacy page and dismiss the pill; set only when the capture start failed with access denied.</summary>
+    OpenMicrophonePrivacySettings,
 }

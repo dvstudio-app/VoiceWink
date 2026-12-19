@@ -17,12 +17,33 @@ https://github.com/dvstudio-app/VoiceWink/releases.
 
 ## [Unreleased]
 
-- Pasting an image into Edge now preserves its transparent background.
+## [1.139.442] - 2026-12-19
+
+- Home and the tray icon now say what dictation still needs, such as a speech model, an API key or a microphone, with a link to fix it.
+- When the hotkey stops working, Home and the tray icon say so, and Home offers to restart VoiceWink.
+- A notification says when VoiceWink is ready after the first speech model downloads.
+- After VoiceWink closes unexpectedly, Home says so at the next start, with a link to report it.
+- The Models page and setup now say whether your audio stays on this PC or goes to a provider; the active model card also says where AI text goes.
+- Setup now asks whether holding the hotkey also presses Enter after pasting. On a new install it is off unless you pick it.
+- Setup preselects your Windows display language and shows which languages Auto-detect covers.
+- Push-to-talk no longer presses Enter after a failed or skipped AI rewrite, lost speech or a Retry: the text is pasted but not sent.
+- A failed translation is no longer pasted in the original language; the transcript stays in History.
+- An App Mode rule that picks a local model no longer falls back to a cloud model when that model fails to load or the app can't be identified.
+- When Windows blocks microphone access, the recorder now says so instead of "Recording failed", and clicking it opens the Windows privacy setting.
+- Turning on AI Enhancement with no model ready offers the built-in model for this PC, or a cloud API key.
+- Clicking a recorder pill message that names the Models or AI Enhancement page now opens that page.
+- The first time you close the window or minimize it to the tray, a notification says VoiceWink is still running and which key starts dictation. The tray icon's tooltip shows that key too.
+- Settings and setup now say the recording mute silences PC sound, calls included. Setup has a switch to turn it off.
+- Automatic updates now wait for 10 minutes without keyboard or mouse input, restart in the tray, and show What's new when you next open the window.
+- If part of a dictation isn't transcribed and the paste fails, the recorder now says so, keeps the recording and offers Retry.
+- An empty reply from the AI model now counts as a failed rewrite, with a warning, and Enter is not pressed.
+- Quitting VoiceWink while it measures a speech model's speed no longer crashes it.
 
 ## [1.138.441] - 2026-12-12
 
 - Tell a friend shows each way to share with its own icon.
 - Clicking "Leave a review" or "Rate VoiceWink in the Microsoft Store" no longer closes VoiceWink.
+- Pasting an image into Edge now preserves its transparent background.
 
 ## [1.137.440] - 2026-12-10
 

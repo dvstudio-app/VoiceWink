@@ -4,7 +4,7 @@ using Serilog;
 
 namespace VoiceWink.Services.Audio;
 
-/// <summary>AUD-20: endpoint notifications for the Settings Microphone list; callbacks run on MMDevAPI threads, so onChange only hands off.</summary>
+/// <summary>AUD-20: endpoint notifications for the Settings Microphone list and Home's readiness; callbacks run on MMDevAPI threads, so onChange only hands off.</summary>
 internal sealed class CaptureDeviceChangeWatcher : IDisposable
 {
     private static ILogger Logger => Log.ForContext<CaptureDeviceChangeWatcher>();
@@ -15,6 +15,9 @@ internal sealed class CaptureDeviceChangeWatcher : IDisposable
     private bool _disposed;
 
     private CaptureDeviceChangeWatcher(Action onChange) => _client = new Client(onChange);
+
+    /// <summary>True once notifications are registered; false while registering or after registration failed.</summary>
+    internal bool IsListening { get { lock (_gate) return _enumerator is not null; } }
 
     /// <summary>Returns at once; registration runs on the thread pool, never the UI thread.</summary>
     internal static CaptureDeviceChangeWatcher Start(Action onChange)
@@ -50,7 +53,7 @@ internal sealed class CaptureDeviceChangeWatcher : IDisposable
         }
         catch (Exception ex)
         {
-            Logger.Warning("Device-change notifications unavailable: {ExType} — the Microphone list refreshes on dropdown open only",
+            Logger.Warning("Device-change notifications unavailable: {ExType} — microphone changes are seen on the next refresh only",
                 ex.GetType().Name);
             if (enumerator is not null) Release(enumerator, null);
         }

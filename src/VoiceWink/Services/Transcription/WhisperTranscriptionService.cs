@@ -807,7 +807,13 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         }
         try
         {
-            _processor?.Dispose();
+            // TRN-112: a cancelled decode releases the lock before the native worker stops, and the sync Dispose throws on a busy processor.
+            if (_processor != null && !Helpers.BoundedDispose.TryDispose(_processor, DisposeLockTimeout))
+            {
+                Logger.Warning("WhisperTranscriptionService.Dispose: the processor did not dispose within {Timeout}s (still busy, or its disposal failed); " +
+                    "skipping native disposal (process exit reclaims it)", DisposeLockTimeout.TotalSeconds);
+                return;
+            }
             _processor = null;
             _factory?.Dispose();
             _factory = null;

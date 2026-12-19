@@ -280,7 +280,7 @@ public sealed class UpdateService : IUpdateService
         }
     }
 
-    public async Task<ApplyResult> ApplyAndRestartAsync(CancellationToken ct = default)
+    public async Task<ApplyResult> ApplyAndRestartAsync(CancellationToken ct = default, bool attended = true)
     {
         if (!_featureEnabled)
         {
@@ -488,21 +488,20 @@ public sealed class UpdateService : IUpdateService
             // cancels the token from INSIDE the second poll.
             ct.ThrowIfCancellationRequested();
             _source.ApplyDownloadedUpdate(token);
-            // UPD-3c: one-shot visible-restart flag — the relaunched build shows its window
-            // (and the What's-new dialog) even when StartMinimized is on; an update restart is
-            // an attended action, not a cold boot. Written only AFTER the updater hand-off
-            // succeeded (a failed hand-off must not leak a spurious visible launch), flushed
-            // explicitly (settings writes are debounced 250 ms), and best-effort — the update
-            // matters more than the confirmation.
+            // UPD-3c: one-shot restart-visibility flag — an attended restart shows its window
+            // (and the What's-new dialog) even when StartMinimized is on; UPD-18: an automatic one
+            // starts in the tray instead. Written only AFTER the updater hand-off succeeded (a
+            // failed hand-off must not leak a one-shot), flushed explicitly (settings writes are
+            // debounced 250 ms), and best-effort — the update matters more than the confirmation.
             try
             {
-                _settings.SetBool(AppDefaults.ShowWindowAfterUpdateRestart, true);
+                UpdateRestartVisibility.MarkUpdateRestart(_settings, attended);
                 if (!_settings.TryFlushOrThrow()) // LIC-36: suppressed means nothing was written
-                    Logger.Warning("Could not persist the visible-restart flag (settings persistence is suppressed); the relaunch may start minimized");
+                    Logger.Warning("Could not persist the restart-visibility flag (settings persistence is suppressed)");
             }
             catch (Exception ex)
             {
-                Logger.Warning(ex, "Could not persist the visible-restart flag; the relaunch may start minimized");
+                Logger.Warning(ex, "Could not persist the restart-visibility flag");
             }
             _appLifetime?.RequestQuitForUpdate();
             Logger.Information("Update apply initiated; graceful shutdown requested.");

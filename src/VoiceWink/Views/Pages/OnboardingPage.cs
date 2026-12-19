@@ -57,7 +57,11 @@ public sealed class OnboardingPage : Page
 
     // Session state — preserved across Back/Forward navigation
     private string? _selectedHotkey;
+    // ONB-18: the hotkey step's hold option, null until the step is first built.
+    private bool? _holdSendsEnter;
     private string _selectedLanguage = "auto";
+    /// <summary>LNG-4: the Windows display language this run preselected, or null when it preselected none.</summary>
+    private readonly string? _windowsLanguage;
     private bool _useCloudTranscription;
     private List<Func<Task<bool>>>? _enhancementKeyValidators;
     // Bumped by any provider or key-box change in setup's key rows. A Continue whose key checks
@@ -143,6 +147,11 @@ public sealed class OnboardingPage : Page
         }
         // Initialize from settings so re-running the wizard reflects current config.
         _selectedLanguage = _settings.GetString(AppDefaults.SelectedLanguage, "auto");
+        // LNG-4: a first setup still on the default starts on the Windows language, shown on the language step.
+        _windowsLanguage = WindowsLanguageSuggestion(
+            !_settings.Contains(AppDefaults.HasCompletedOnboarding), _selectedLanguage,
+            global::System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName);
+        if (_windowsLanguage is not null) _selectedLanguage = _windowsLanguage;
         _useCloudTranscription = InitialUseCloud(_settings.GetString(AppDefaults.SelectedModelName, ""));
         _step = 0;
         BuildUI();
@@ -635,13 +644,34 @@ public sealed class OnboardingPage : Page
         // text, and `SelectedItem = <display>` would land on whichever comes first (Codex r12).
         languageCombo.SelectedIndex = comboRows.ResolvedIndex;
 
+        // LNG-4: where the preselection came from, or what Auto-detect will cover.
+        var languageHint = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = Microsoft.UI.Xaml.TextAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            MaxWidth = 300,
+            Margin = new Thickness(0, 8, 0, 0),
+        };
+        void UpdateLanguageHint()
+        {
+            var hint = LanguageStepHint(_selectedLanguage, _windowsLanguage, _parakeetAvailable);
+            languageHint.Text = hint ?? "";
+            languageHint.Visibility = hint is null ? Visibility.Collapsed : Visibility.Visible;
+        }
+        UpdateLanguageHint();
+
         languageCombo.SelectionChanged += (_, _) =>
         {
             if (comboRows.CodeAt(languageCombo.SelectedIndex) is { } code)
                 _selectedLanguage = code;
+            UpdateLanguageHint();
         };
 
         _contentPanel.Children.Add(languageCombo);
+        _contentPanel.Children.Add(languageHint);
 
         // Continue button — saves language setting and advances
         var langContinueBtn = AppTheme.CreateAccentButton("Continue");
@@ -685,7 +715,7 @@ public sealed class OnboardingPage : Page
             // NEITHER card says "Recommended" (ONB-1): the ask was a default, not a ranking, and
             // the pre-selected highlight is what carries the default.
             "Cloud Transcription",
-            "Fast, accurate, no download. Requires a free API key.",
+            "Audio is sent to the provider you choose. Requires a free API key.",
             _useCloudTranscription);
 
         // ── Local option card ──
@@ -1254,7 +1284,7 @@ public sealed class OnboardingPage : Page
     /// rendered sentence against the resolvers, so the pin is "both screens agree" rather than a
     /// re-implementation of the arithmetic.</para></summary>
     internal static string LocalOptionDescription(bool parakeetAvailable, string? selectedLanguage) =>
-        "Works offline. Downloads a model "
+        "Audio stays on this PC. Downloads a model "
         + $"({FormatSize(RecommendedLocalModelFor(parakeetAvailable, selectedLanguage))}).";
 
     /// <summary>The two cards step 4 offers.</summary>
@@ -1461,6 +1491,37 @@ public sealed class OnboardingPage : Page
         bool parakeetAvailable, string? selectedLanguage) =>
         PredefinedModels.Models.Single(
             m => m.Name == RecommendedLocalModelName(parakeetAvailable, selectedLanguage));
+
+    /// <summary>LNG-4: the picker code for the Windows display language on a first setup still on the default "auto"; otherwise null.</summary>
+    internal static string? WindowsLanguageSuggestion(bool firstSetup, string? persisted, string? windowsLanguage)
+    {
+        if (!firstSetup || !string.Equals(persisted, "auto", StringComparison.OrdinalIgnoreCase)) return null;
+        // Windows names three picker languages differently (Whisper's codes).
+        windowsLanguage = windowsLanguage?.ToLowerInvariant() switch
+        {
+            "nb" => "no",
+            "fil" => "tl",
+            "jv" => "jw",
+            _ => windowsLanguage,
+        };
+        return ModelManagementViewModel.SupportedLanguages.FirstOrDefault(code =>
+            !string.Equals(code, "auto", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(code, windowsLanguage, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>LNG-4: the line under the language picker, or null when there is nothing to say.</summary>
+    internal static string? LanguageStepHint(string? selected, string? windowsLanguage, bool parakeetAvailable)
+    {
+        if (string.Equals(selected, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            var model = RecommendedLocalModelFor(parakeetAvailable, "auto");
+            var coverage = ModelRatings.LanguagesFor(model.Name);
+            return coverage is null ? null : $"Auto-detect with {model.DisplayName} covers {coverage}.";
+        }
+        return windowsLanguage is not null && string.Equals(selected, windowsLanguage, StringComparison.OrdinalIgnoreCase)
+            ? "Suggested from your Windows display language."
+            : null;
+    }
 
     /// <summary>
     /// Why this model is the recommendation — one clause, the same for both engines since ONB-4.
@@ -2518,6 +2579,23 @@ public sealed class OnboardingPage : Page
         UpdateWarning();
         _contentPanel.Children.Add(warningWrapper);
 
+        // ONB-18: a hold also pressing Enter is chosen here, so a first test in a chat app is not sent unread.
+        _holdSendsEnter ??= InitialHoldSendsEnter();
+        var holdOnly = CreateSelectableOption("\uE720", "Hold to dictate", "Release to paste.", _holdSendsEnter == false);
+        var holdEnter = CreateSelectableOption("\uE751", "Hold to dictate, then press Enter",
+            "Release to paste and press Enter. In chat apps, this sends the message.", _holdSendsEnter == true);
+        holdOnly.Margin = new Thickness(0, 12, 0, 0);
+        void ChooseHold(bool sendsEnter)
+        {
+            _holdSendsEnter = sendsEnter;
+            UpdateOptionStyle(holdOnly, !sendsEnter);
+            UpdateOptionStyle(holdEnter, sendsEnter);
+        }
+        holdOnly.Click += (_, _) => ChooseHold(false);
+        holdEnter.Click += (_, _) => ChooseHold(true);
+        _contentPanel.Children.Add(holdOnly);
+        _contentPanel.Children.Add(holdEnter);
+
         // Instant recording (AUD-6) is ON by default and the wizard never mentioned it (launch
         // defaults audit, 2026-09-13) — so the first thing a new user noticed after setup was the
         // Windows microphone-in-use indicator lit for good, with nothing having said why. This is
@@ -2548,6 +2626,12 @@ public sealed class OnboardingPage : Page
         };
         AddButtonRow(CreateBackButton(), hotkeyNextBtn);
     }
+
+    /// <summary>ONB-18: the hold option the hotkey step selects first — Contains first, as <see cref="SetupAiFinish"/> reads "first setup".</summary>
+    private bool InitialHoldSendsEnter() => HoldEnterChoice.Initial(
+        _settings.Contains(AppDefaults.SendEnterAfterPaste) ? _settings.GetBoolDefaulted(AppDefaults.SendEnterAfterPaste) : null,
+        firstSetup: !_settings.Contains(AppDefaults.HasCompletedOnboarding),
+        builtInDefault: AppDefaults.BoolDefault(AppDefaults.SendEnterAfterPaste));
 
     // ────────────────────────────────────────────────────────────────
     // Step 8: Microphone test (AUD-50)
@@ -3208,12 +3292,18 @@ public sealed class OnboardingPage : Page
         // like every other surface (the seeded first-run default reads "Right Ctrl" here, not
         // "RightControl" \u2014 all three self-review lenses caught the mismatch).
         var hotkeyDisplay = HotkeyKeyDisplay.Describe(_selectedHotkey ?? "RightAlt");
+        // ONB-18: the hold choice rides the hotkey row, read from the field the finish stores.
+        if (_holdSendsEnter ?? InitialHoldSendsEnter()) hotkeyDisplay += " · presses Enter after a hold";
         summaryPanel.Children.Add(CreateSummaryRow("\uE765", "Recording hotkey", hotkeyDisplay));
 
         // Startup. LNC-15 dropped the Startup screen, so this row is the one place setup says the app
         // now starts with Windows; the other dropped screens' settings live only in Settings.
         var launchLogin = _settings.GetBool(AppDefaults.LaunchAtLogin, true);
         summaryPanel.Children.Add(CreateSummaryRow("", "Launch at login", launchLogin ? "ON" : "OFF"));
+        // AUD-60: the default mute also silences a call on the same device, so setup names it and lets it be turned off.
+        summaryPanel.Children.Add(CreateSummaryToggleRow("\uE74F", "Mute PC sound, calls included",
+            _settings.GetBoolDefaulted(AppDefaults.IsSystemMuteEnabled),
+            on => _settings.SetBool(AppDefaults.IsSystemMuteEnabled, on)));
         // Updates: the row repeats what the Updates step set (shown on both paths since A42).
         summaryPanel.Children.Add(CreateSummaryRow("\uE895", "Updates", UpdatesSummary(
             _settings.GetBoolDefaulted(AppDefaults.AutomaticUpdateCheckEnabled),
@@ -3272,6 +3362,8 @@ public sealed class OnboardingPage : Page
             // their stored values are left as they are.
             _settings.SetString(AppDefaults.HotkeyModifier, recordingBinding);
             App.Services.GetRequiredService<Services.Input.HotkeyService>().ReloadHotkeys();
+            // ONB-18: stored on every finish, so a first setup keeps Enter off unless it was picked.
+            _settings.SetBool(AppDefaults.SendEnterAfterPaste, _holdSendsEnter ?? InitialHoldSendsEnter());
 
             // Apply LaunchAtLogin to the Windows registry via the dedicated service.
             // Going through SettingsViewModel.LaunchAtLogin would no-op when the singleton VM
@@ -3674,8 +3766,7 @@ public sealed class OnboardingPage : Page
     }
 
     /// <summary>
-    /// A Done-step row whose value is a switch: Express setup's AI enhancement row, which the user can
-    /// still turn off before anything downloads.
+    /// A Done-step row whose value is a switch (Express AI enhancement, the recording mute).
     /// </summary>
     private static Border CreateSummaryToggleRow(string glyph, string label, bool isOn, Action<bool> toggled)
     {

@@ -61,6 +61,9 @@ public sealed class RestartToApplyDialog : ContentDialog
         PrimaryButtonClick += OnRestartNow;
     }
 
+    /// <summary>HKY-21: the body when Home's Restart fixes a dead hotkey.</summary>
+    internal const string HotkeyNotWorkingBody = "Restart VoiceWink to turn the hotkey back on.";
+
     /// <summary>The body: what changed, that it needs a restart, and that "Later" is a real choice.</summary>
     private static string BodyText(bool gpuAccelerationOn)
         => $"GPU acceleration is now {(gpuAccelerationOn ? "on" : "off")}. It takes effect the next " +
@@ -107,7 +110,7 @@ public sealed class RestartToApplyDialog : ContentDialog
         {
             // The service releases its lease on any throw; here the throw only has to become a
             // refusal the user can read rather than an unhandled exception that ends the process.
-            Logger.Warning(ex, "Restart now failed unexpectedly; the change applies at the next start");
+            Logger.Warning(ex, "Restart now failed unexpectedly");
             result = AppRestartResult.LaunchFailed(ex.GetType().Name);
         }
 
@@ -117,9 +120,9 @@ public sealed class RestartToApplyDialog : ContentDialog
             return;
         }
 
-        // Refused: stay open and say why. The setting is written either way.
+        // Refused: stay open and say why. A pending setting is written either way.
         args.Cancel = true;
-        _status.Text = result.Describe() ?? "";
+        _status.Text = result.Describe(changePending: _reason != AppRestartReason.HotkeyNotWorking) ?? "";
         _status.Visibility = Visibility.Visible;
         IsPrimaryButtonEnabled = result.CanRetry;
     }

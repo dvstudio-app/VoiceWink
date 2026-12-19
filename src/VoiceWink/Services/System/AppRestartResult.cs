@@ -13,6 +13,8 @@ public enum AppRestartReason
     /// the user chose "Restart now" to run it on the processor. No setting was written on this
     /// path — the pin is already in the marker — so the flush step has nothing pending.</summary>
     GpuSelfTestFailed,
+    /// <summary>HKY-21: the hotkey hook gave up or could not start, and the user chose Restart on Home. No setting is pending.</summary>
+    HotkeyNotWorking,
 }
 
 /// <summary>What <see cref="AppRestartService.TryRestart"/> did.</summary>
@@ -63,9 +65,24 @@ public sealed record AppRestartResult(AppRestartOutcome Outcome, IReadOnlyList<s
     /// works — the setting IS written (the flush precedes the spawn), and the refusal sentence
     /// itself says it applies at the next start (UI-12 removed the row's standing copy). <see cref="Detail"/> is path-free by construction
     /// (<c>AppRestartService.DescribeError</c>).</summary>
-    public string? Describe()
+    /// <param name="changePending">HKY-21: false when the restart applies no setting (the dead hotkey), which drops the "applies next time" clauses.</param>
+    public string? Describe(bool changePending = true)
     {
         var detail = string.IsNullOrWhiteSpace(Detail) ? "" : $" ({Detail})";
+        if (!changePending)
+        {
+            return Outcome switch
+            {
+                AppRestartOutcome.Initiated => null,
+                AppRestartOutcome.Busy =>
+                    $"VoiceWink is busy ({string.Join(", ", Blockers)}). Wait for it to finish and try again.",
+                AppRestartOutcome.SettingsNotDurable =>
+                    $"The settings couldn't be saved{detail}, so VoiceWink wasn't restarted. Try again.",
+                AppRestartOutcome.LaunchFailed =>
+                    $"VoiceWink couldn't start a new copy of itself{detail}. Try again.",
+                _ => "VoiceWink couldn't restart. Close VoiceWink and open it again.",
+            };
+        }
         return Outcome switch
         {
             AppRestartOutcome.Initiated => null,

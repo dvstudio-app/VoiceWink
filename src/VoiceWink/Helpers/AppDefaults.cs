@@ -259,6 +259,10 @@ public static class AppDefaults
     /// </summary>
     public const string ShowWindowAfterUpdateRestart = "showWindowAfterUpdateRestart";
 
+    /// <summary>UPD-18 one-shot, the automatic-install twin of <see cref="ShowWindowAfterUpdateRestart"/>:
+    /// the relaunch after an unattended update starts in the tray. App-managed, not in <see cref="Defaults"/>.</summary>
+    public const string StartHiddenAfterUpdateRestart = "startHiddenAfterUpdateRestart";
+
     // Debug & Logging
     public const string VerboseLoggingEnabled = "verboseLoggingEnabled";
     /// <summary>REL-17: the RAW prompt/output trace opt-in — when ON, every prompt actually
@@ -518,6 +522,12 @@ public static class AppDefaults
 
     /// <summary>AUD-51: per microphone, which recent dictations had a speech cut-out (JSON, <c>Helpers.SpeechCutHistory</c>), written only by <c>Services.Audio.SpeechCutTracker</c>; app-managed, NOT in <see cref="Defaults"/>.</summary>
     public const string SpeechCutHistory = "speechCutHistory";
+
+    /// <summary>UI-54: whether the first-hide tray notice was shown, written only by <c>Helpers.TrayHideNotice</c>; app-managed, NOT in <see cref="Defaults"/>.</summary>
+    public const string TrayHideNoticeShown = "trayHideNoticeShown";
+
+    /// <summary>UI-53: whether the "VoiceWink is ready" notice was shown or is not owed, written only by <c>Services.DictationReadinessService</c>; app-managed, NOT in <see cref="Defaults"/>.</summary>
+    public const string ReadyNoticeShown = "readyNoticeShown";
 
     // AI Enhancement
     public const string AiEnhancementEnabled = "aiEnhancementEnabled";

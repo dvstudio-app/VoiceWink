@@ -362,6 +362,9 @@ public sealed class DataErasureService
             // RootDir state like the two stores above.
             Path.Combine(root, "transcription-speed.json"),
             Path.Combine(root, "transcription-speed.json.tmp"),
+            // REL-67: the running marker and the pending "closed unexpectedly" notice.
+            Path.Combine(root, Helpers.UnexpectedExitMarker.RunningFileName),
+            Path.Combine(root, Helpers.UnexpectedExitMarker.NoticeFileName),
         };
 
         if (Directory.Exists(root))

@@ -371,7 +371,10 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// recording start AND by <c>DiscardRecordingPreflight</c> on pre-transcription aborts, so a
     /// stale task can never be awaited by a later, unrelated stop. UI-thread only.
     /// </summary>
-    private (Task<PreflightOutcome> Task, CancellationTokenSource StartupCts)? _recordingPreflight;
+    private (Task<PreflightOutcome> Task, CancellationTokenSource StartupCts, global::System.Runtime.CompilerServices.StrongBox<Helpers.RecordingRule?> RuleBox)? _recordingPreflight;
+
+    /// <summary>TRN-118: this recording's App Mode rule, published with the other snapshot fields and read once by the stop.</summary>
+    private Helpers.RecordingRule? _recordingRule;
 
     /// <summary>
     /// AUD-6 (Codex diff r3): the in-flight WARM start. The state flips to Recording BEFORE the
@@ -756,6 +759,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // the capture block used to provide by running first. Harmless on every other caller
         // (they run post-consumption, when it is already null).
         _activeAppModeConfig = null;
+        _recordingRule = null;
         MarkTerminalPresentation(); // IMG-BG epoch fence — terminal presentation
         RecordingState = RecordingState.Idle;
         StatusText = statusText;
@@ -929,6 +933,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         if (RecordingState == RecordingState.Starting)
         {
             _activeAppModeConfig = null; // Clear App Mode override on cancel
+            _recordingRule = null;
             _pendingPromptOverride = null; // PRM-10: a start cancelled before recording must not hand its prompt to the next one.
             ClearRedoState();
             MarkTerminalPresentation(); // IMG-BG epoch fence — terminal presentation
@@ -950,6 +955,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     private void PresentCancelledRecording()
     {
         _activeAppModeConfig = null; // Clear App Mode override on cancel
+        _recordingRule = null;
         ClearRedoState();
         MarkTerminalPresentation(); // IMG-BG epoch fence — terminal presentation
         RecordingState = RecordingState.Idle;
@@ -2845,7 +2851,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// budget math at MiniRecorderWindow.PillWidthDips.
     /// </summary>
     internal static string ComposeFallbackFailureStatus(
-        bool wasImageAttempt, bool pasteLanded, string? reason, int maxLength = 55, bool deliveryUncertain = false)
+        bool wasImageAttempt, bool pasteLanded, string? reason, int maxLength = 55, bool deliveryUncertain = false,
+        bool notSent = false, bool withheld = false)
     {
         var what = wasImageAttempt ? "Image generation failed" : "Enhancement failed";
         // Name WHAT survived, not just that something did (owner, 2026-07-25): a bare "pasted"
@@ -2854,7 +2861,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // plain transcription. Costs the reason budget ~14 chars; the reason is already
         // truncated for length, the outcome never is, so the outcome wins.
         // PST-23: an unconfirmed paste keeps PST-16's warning, or a landed text gets pasted twice.
-        var outcome = pasteLanded ? "pasted transcription"
+        // PST-26: Enter held back after the paste, or the translation that failed kept out of the target.
+        var outcome = withheld ? "nothing pasted"
+            : pasteLanded ? (notSent ? "transcription pasted, not sent" : "pasted transcription")
             : deliveryUncertain ? "check before Ctrl+V"
             : "transcription on clipboard";
         if (string.IsNullOrWhiteSpace(reason))
@@ -3180,16 +3189,16 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // here starved that queue. DetectActiveAppModeAsync runs the slow
             // lookup on a thread-pool
             // worker bounded to 250 ms; the await yields the UI thread so the
-            // dispatcher can pump the queued recreate, and abandonment under extreme
-            // contention falls back to "no App Mode override" (benign degradation,
-            // equivalent to the existing no-match branch).
+            // dispatcher can pump the queued recreate; abandonment under extreme
+            // contention leaves the rule unknown (TRN-118), which the stop refuses
+            // for a cloud attempt while a rule may name a local model.
             // Pre-flight extracted VERBATIM to RunRecordingPreflightAsync (AUD-6) so the warm
             // path can run it concurrently with the live recording; the cold path awaits it
             // HERE, at the exact position the inline block occupied. Superseded carries the old
             // inline supersession `return`s out of the extracted method — the cold session must
             // still exit before it opens a microphone it no longer owns.
             if (await RunRecordingPreflightAsync(
-                    startupCts, startupToken, targetProcessId, () => _pendingPromptOverride)
+                    startupCts, startupToken, targetProcessId, () => _pendingPromptOverride, ruleBox: null)
                 == PreflightOutcome.Superseded)
             {
                 return;
@@ -3398,6 +3407,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 {
                     _currentRecordingPath = null;
                     _activeAppModeConfig = null;
+                    _recordingRule = null;
                     ReleaseCapturedFocusedElement(CapturedFocusOwner.Recording);
 
                     // Codex 2026-05-19 review-loop round-5 P2: CancelRecording-
@@ -3459,10 +3469,22 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
 
             if (ex.NoMicrophone)
                 Logger.Warning("Recording start failed: no microphone found");
+            else if (ex.AccessDenied)
+                Logger.Warning("Recording start failed: Windows denied microphone access");
             else
                 Logger.Warning("Recording start failed: audio device contention. {Message}", ex.Message);
             HandleStartRecordingFailureCleanup(startupRecordingPath);
             RestoreHeldRecordings(); // REL-59: before the message — arming an affordance clears the message slot
+            if (ex.AccessDenied)
+            {
+                // AUD-59: the denial is confirmed by the capture itself, so the pill opens the privacy page.
+                MarkTerminalPresentation();
+                StatusText = "Windows is blocking the microphone."; // Home's status line cannot be clicked
+                ShowMiniRecorderError?.Invoke(MicrophoneBlockedPillMessage, MiniRecorderTone.Error,
+                    PillMessageAction.OpenMicrophonePrivacySettings);
+                ResetHotkeyState?.Invoke();
+                return;
+            }
             StatusText = ex.NoMicrophone ? NoMicrophonePillMessage : "Microphone unavailable";
             // EmitMiniRecorderError publishes a message pill, whose render shows the pill; an
             // Error-tone pill PERSISTS (no auto-hide) until the corner × or a newer presentation
@@ -3507,7 +3529,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             else if (unknownModel)
                 Logger.Warning("Failed to start recording, selected speech model unknown");
             else if (notReady is not null)
-                Logger.Warning("Failed to start recording, speech model not ready: {Reason}", notReady.Reason);
+                Logger.Warning("Failed to start recording, speech model not ready: {Reason} {Cause}: {CauseMessage}",
+                    notReady.Reason, notReady.InnerException?.GetType().Name, notReady.InnerException?.Message);
             else if (logLevel == Serilog.Events.LogEventLevel.Warning) // REL-58/62: a stalled or short model download, a network failure
                 Logger.Warning("Failed to start recording: {ErrorType}: {ErrorMessage}",
                     ex.GetType().Name, ex.Message);
@@ -3600,9 +3623,11 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         lock (_preflightPublishGate)
         {
             _activeAppModeConfig = null;
+            _recordingRule = null;
             _recordingModelSnapshot = null;
             _recordingLanguageOverride = null;
         }
+        var ruleBox = new global::System.Runtime.CompilerServices.StrongBox<Helpers.RecordingRule?>();
 
         // PRM-5 (Kimi diff r1 #2): snapshot the prompt-hotkey override AT THE CLAIM INSTANT.
         // The preflight reads it after a 250 ms await — on the warm path that window overlaps
@@ -3618,8 +3643,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // few ms earlier. StopAndTranscribeAsync awaits this task before it consumes the
         // snapshot fields; the forget-continuation observes faults on the paths nobody awaits.
         var preflight = RunRecordingPreflightAsync(
-            startupCts, startupToken, targetProcessId, () => promptOverrideAtClaim);
-        _recordingPreflight = (preflight, startupCts);
+            startupCts, startupToken, targetProcessId, () => promptOverrideAtClaim, ruleBox);
+        _recordingPreflight = (preflight, startupCts, ruleBox);
         _ = preflight.ContinueWith(
             t => Helpers.PreflightFaultLog.Write(Logger, t.Exception?.InnerException, "Recording preflight faulted in background"),
             CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
@@ -3732,12 +3757,38 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// language/model (PRM-5; Kimi diff r1 #2).</param>
     private async Task<PreflightOutcome> RunRecordingPreflightAsync(
         CancellationTokenSource startupCts, CancellationToken startupToken, int? targetProcessId,
-        Func<CustomPrompt?> resolvePendingPromptOverride)
+        Func<CustomPrompt?> resolvePendingPromptOverride,
+        global::System.Runtime.CompilerServices.StrongBox<Helpers.RecordingRule?>? ruleBox)
     {
-        var detectedAppMode = await _appModeManager.DetectActiveAppModeAsync(
+        // TRN-118: the rules are read before the first await, so an edit during the recording cannot change them.
+        var snapshotAtPress = _appModeManager.SnapshotConfigs();
+        var configsAtPress = snapshotAtPress.Configs;
+        var anyLocalRuleAtStart = Helpers.AppRuleModelGuard.AnyLocalRuleOrUnknown(snapshotAtPress);
+        // TRN-118: the picker leaves no target app by design, so the rule is known to be none.
+        var noAppByDesign = _pasteSuppressedByPicker;
+        var globalLanguage = _settings.GetString(AppDefaults.SelectedLanguage, "auto");
+        static string? RuleModel(AppModeConfig? mode) => string.IsNullOrEmpty(mode?.ModelOverride) ? null : mode.ModelOverride;
+        Helpers.RecordingRule ProvisionalRule(bool known, AppModeConfig? mode)
+        {
+            var (language, source) = Helpers.TranscriptionLanguageResolver.Resolve(
+                retryLanguage: null, effectivePrePrompt: null, appModeLanguage: mode?.LanguageOverride, globalLanguage: globalLanguage);
+            return new Helpers.RecordingRule(known, mode, RuleModel(mode), language, source, anyLocalRuleAtStart);
+        }
+        if (ruleBox != null)
+            ruleBox.Value = ProvisionalRule(noAppByDesign, null);
+
+        var detection = await _appModeManager.DetectAppRuleAsync(
             targetProcessId,
             TimeSpan.FromMilliseconds(250),
+            configsAtPress,
             startupToken);
+        // TRN-118: unreadable rules leave no rule to match, so the app's rule is unknown, never "none".
+        if (snapshotAtPress.Unreadable)
+            detection = new(null, Known: false);
+        var detectedAppMode = detection.Mode;
+        // TRN-118: the detected rule reaches the box before any check below can end the preflight.
+        if (ruleBox != null)
+            ruleBox.Value = ProvisionalRule(detection.Known || noAppByDesign, detectedAppMode);
 
         // Superseded-session guard: the await above yielded the UI thread; a
         // newer hotkey press during that yield could have replaced
@@ -3779,7 +3830,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             retryLanguage: null,
             effectivePrePrompt: startPrompt,
             appModeLanguage: appMode?.LanguageOverride,
-            globalLanguage: _settings.GetString(AppDefaults.SelectedLanguage, "auto"));
+            globalLanguage: globalLanguage);
         Logger.Information(
             "Recognition language {Language} from {Source} (via {PromptSource}) userTerm={Prompt}",
             startLanguage, startLanguageSource, startPromptSource,
@@ -3806,8 +3857,17 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // Determine which model to use: App Mode override takes priority over settings.
         // The stop path reads the published SNAPSHOT rather than asking the registry to re-read
         // Settings, so preparation and transcription cannot diverge (see _recordingModelSnapshot).
-        var selectedModel = (string.IsNullOrEmpty(appMode?.ModelOverride)
-            ? null : appMode.ModelOverride)
+        var rule = new Helpers.RecordingRule(
+            Known: detection.Known || noAppByDesign,
+            AppMode: appMode,
+            Model: RuleModel(appMode),
+            Language: startLanguage,
+            LanguageSource: startLanguageSource,
+            AnyLocalRuleAtStart: anyLocalRuleAtStart);
+        // TRN-118: written before the model load, so a failed load still leaves the stop this recording's rule.
+        if (ruleBox != null)
+            ruleBox.Value = rule;
+        var selectedModel = rule.Model
             ?? _settings.GetString(AppDefaults.SelectedModelName, AppDefaults.DefaultWhisperModel);
         var isCloudModel = Models.CloudModels.IsCloudModel(selectedModel);
 
@@ -3847,6 +3907,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             if (_modelDownloadCts != null && !ReferenceEquals(_modelDownloadCts, startupCts))
                 return PreflightOutcome.Superseded;
             _activeAppModeConfig = appMode;
+            _recordingRule = rule;
             _recordingLanguageOverride = startLanguage;
             _recordingModelSnapshot = selectedModel;
         }
@@ -3891,11 +3952,10 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// <para>Cancellable via <paramref name="ct"/> (the pipeline token — the pill stop button's
     /// CancelPipeline cancels it): a WaitAsync cancellation propagates to the caller's existing
     /// user-cancel handling. A preflight that FAULTED or was superseded degrades honestly:
-    /// App-Mode overrides stay null (the bounded detect already degrades to null under contention
-    /// today), the language resolves NOW from the global setting (logged — the one case that
-    /// reads settings at stop; today's answer to the same fault is refusing the whole recording),
-    /// and the model falls through the existing snapshot ?? override ?? settings chain, with one
-    /// inline prep attempt at the attemptModel site.</para>
+    /// it adopts the rule the preflight boxed at the press (TRN-118: App Mode, its model and
+    /// language, or "unknown"), so the model falls through snapshot ?? the rule's model ?? settings,
+    /// with one inline prep attempt at the attemptModel site; an unknown rule never falls through
+    /// to a cloud model while a rule may name a local one (AppRuleModelGuard.MustStop).</para>
     /// </summary>
     private async Task AwaitRecordingPreflightAsync(CancellationToken ct)
     {
@@ -3928,6 +3988,23 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         catch (Exception ex)
         {
             Helpers.PreflightFaultLog.Write(Logger, ex, "Recording preflight failed — stop-side defaults apply");
+        }
+
+        // TRN-118: keep the rule this recording captured, so a failed model load cannot drop it for the cloud default.
+        if (preflight.RuleBox.Value is { } captured)
+        {
+            _recordingRule = captured;
+            _activeAppModeConfig = captured.AppMode;
+            _recordingLanguageOverride = captured.Language;
+            Logger.Warning("Recording preflight did not complete — keeping the rule captured at the press (known={Known}, model={Model}, language={Language} from {Source})",
+                captured.Known, captured.Model ?? "default", captured.Language, captured.LanguageSource);
+            Helpers.PromptTraceLog.Write(Helpers.PromptTraceOp.LanguageResolution,
+                new Helpers.TraceMeta(),
+                "language resolution (preflight did not complete)",
+                ("language", captured.Language),
+                ("language source", captured.LanguageSource.ToString()),
+                ("app mode", captured.AppMode?.Name));
+            return;
         }
 
         if (_recordingLanguageOverride == null)
@@ -4009,6 +4086,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     private void HandleStartRecordingFailureCleanup(string? startupRecordingPath)
     {
         _activeAppModeConfig = null;
+        _recordingRule = null;
         _pendingPromptOverride = null; // PRM-10: only the non-superseded failure paths reach here, so a newer session's prompt survives.
         _currentRecordingPath = null;
         MarkTerminalPresentation(); // IMG-BG epoch fence — terminal presentation
@@ -4214,13 +4292,15 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // clear it (the byte-check aborts above do so via AbortToIdle)
             var appModeConfig = retry == null ? _activeAppModeConfig : null;
             _activeAppModeConfig = null;
+            var rule = retry == null ? _recordingRule : null;
+            _recordingRule = null;
+            // TRN-118: a retry's model is a choice the user made in the picker, never an unchecked rule.
+            var ruleUnknown = retry == null && rule is not { Known: true };
 
-            // Extract overrides as local variables — do NOT mutate the cached AppModeConfig
-            // object (it's a shared reference from AppModeManager._cache). A retry replays
-            // the overrides its failed attempt captured ([R3] — identical to what a fresh
-            // recording in the same target app would resolve).
-            var modelOverride = retry != null ? retry.ModelOverride
-                : string.IsNullOrEmpty(appModeConfig?.ModelOverride) ? null : appModeConfig.ModelOverride;
+            // Extract overrides as local variables. A retry replays the overrides its failed
+            // attempt captured ([R3] — identical to what a fresh recording in the same target
+            // app would resolve); a recording uses the rule captured at the press (TRN-118).
+            var modelOverride = retry != null ? retry.ModelOverride : rule?.Model;
             // PRM-5: the language was fully resolved at RECORDING START (see StartRecordingAsync) and
             // stashed as a CONCRETE value — prompt override, else App-Mode, else the global setting
             // as it was when recording began. Two reasons it must not be re-derived here: the
@@ -4403,6 +4483,12 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                     capturedLanguage: retry.LanguageOverride,
                     globalLanguage: _settings.GetString(AppDefaults.SelectedLanguage, "auto"))
                 : languageOverride;
+
+            // TRN-118: an unchecked app with a local-model rule never falls through to a cloud model; Retry offers a choice.
+            if (Helpers.AppRuleModelGuard.MustStop(ruleUnknown, Models.CloudModels.IsCloudModel(attemptModel),
+                    rule != null ? rule.AnyLocalRuleAtStart
+                        : Helpers.AppRuleModelGuard.AnyLocalRuleOrUnknown(_appModeManager.SnapshotConfigs())))
+                throw new SpeechModelNotReadyException(SpeechModelNotReadyReason.AppRuleUnknown);
 
             if (retry != null)
             {
@@ -4933,6 +5019,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             //   (allows "enhancement on but only via hotkey/trigger" when no prompt is active)
             string? enhancedText = null;
             bool enhancementFailed = false;
+            // PST-26: the stop-button skip is the user's own choice, so a skipped translation still pastes.
+            bool enhancementSkipped = false;
             // Text + its pill budget travel as ONE value from catch to compose (Codex plan round 3,
             // 2026-07-26): a split string/budget pair is exactly how a budget drifts from its text —
             // and a default-initialized struct would carry MaxCodeUnits = 0 into the composer, so the
@@ -4980,8 +5068,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                     var enhancementVocab = await _customVocabulary.GetVocabularyContextAsync(enhancementSkipCts.Token);
                     enhancementTerms = enhancementVocab.Terms;
                     enhancedText = await _enhancement.EnhanceAsync(text, prompt, enhancementVocab.Terms, ct: enhancementSkipCts.Token);
-                    // Whitespace check, matching the service-side fallback — a custom prompt may
-                    // legitimately return punctuation only. See AIEnhancementService for why.
+                    // Defensive only: the service throws on an empty reply (ENH-57); a punctuation-only reply stays valid.
                     if (!string.IsNullOrWhiteSpace(enhancedText))
                     {
                         text = enhancedText;
@@ -5001,6 +5088,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                     // the raw transcript; paste, history, and redo proceed normally.
                     Logger.Information("Enhancement skipped via stop button — using unenhanced text");
                     enhancementFailed = true;
+                    enhancementSkipped = true;
                     // App copy on the app budget — this path bypasses ProviderPillSafeText, so it
                     // states its own budget explicitly rather than inheriting a struct default of 0.
                     enhancementFailure = new ProviderPillText("Enhancement skipped", DefaultPillMaxCodeUnits);
@@ -5045,8 +5133,14 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
 
             // Append trailing space if configured — but skip when Enter will be sent after paste
             var appendSpace = _settings.GetBool(AppDefaults.AppendTrailingSpace, true);
-            var willSendEnter = _settings.GetBoolDefaulted(AppDefaults.SendEnterAfterPaste)
-                && wasPushToTalk;
+            // PST-26: Enter only for a clean take — never for a retry, lost speech or a failed or skipped rewrite.
+            var enterWanted = _settings.GetBoolDefaulted(AppDefaults.SendEnterAfterPaste) && wasPushToTalk;
+            var enterHold = Helpers.EnterAfterPaste.Hold(
+                enterWanted, isRetry: retry != null, lostChunks, enhancementFailed);
+            var willSendEnter = enterWanted && enterHold == Helpers.EnterHold.None;
+            if (enterHold != Helpers.EnterHold.None)
+                Logger.Information("Enter-after-paste held: {EnterHold} (PST-26)", enterHold);
+            var withholdPaste = Helpers.EnterAfterPaste.WithholdPaste(enhancementFailed, enhancementSkipped, prompt);
             var textToPaste = (appendSpace && !willSendEnter) ? text + " " : text;
 
             // Hide mini recorder BEFORE pasting so it doesn't interfere with focus
@@ -5072,7 +5166,13 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // and the targetless-capture edge. Both reviewers asked for the unification rather than
             // a UI-7-only special case; the flag now only chooses which sentence the user reads.
             PasteResult pasteResult;
-            if (_targetWindowHandle == IntPtr.Zero)
+            if (withholdPaste)
+            {
+                // PST-26: no paste and no clipboard copy; History and the redo pill keep the text.
+                Logger.Information("Translation failed — transcript kept in VoiceWink, nothing pasted (PST-26)");
+                pasteResult = PasteResult.Fail(PasteAttemptOutcome.Withheld);
+            }
+            else if (_targetWindowHandle == IntPtr.Zero)
             {
                 Logger.Information(
                     "No paste target ({Reason}) — copying the transcript to the clipboard",
@@ -5181,16 +5281,20 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // TRN-96b: part of the recording decoded empty — keep it and offer Retry; outranks the redo pill, so no redo is armed (see PartialDecodeNotice).
             var offerPartialDecodeRetry = echoRetryCandidate != null
                 && Helpers.PartialDecodeNotice.ShouldOfferRetry(
-                    lostChunks, pasteLanded, File.Exists(echoRetryCandidate.WavPath));
+                    lostChunks, pasteResult.Outcome, File.Exists(echoRetryCandidate.WavPath));
             var trackFirstUse = Services.AIEnhancement.LocalEngine.FirstUseFollowUpPolicy.ShouldTrack(
                 firstUseWarming != null && _firstUseFollowUp != null, pasteLanded, offerPartialDecodeRetry);
             if (offerPartialDecodeRetry)
             {
                 Logger.Warning("Transcription pasted with {LostChunks} chunk(s) decoded empty — recording kept for Retry (TRN-96b)", lostChunks);
-                StatusText = Helpers.PartialDecodeNotice.Message;
+                // PST-26: any hold, Retry included (a failure-retry keeps push-to-talk), says "not sent".
+                StatusText = Helpers.PartialDecodeNotice.MessageFor(
+                    pasteResult.Outcome, pasteLanded, enterHeld: enterHold != Helpers.EnterHold.None) ?? StatusText;
                 keepWavForRetry = true;
                 _wavLedger.Track(echoRetryCandidate!.WavPath);
-                ArmRetry(Helpers.PartialDecodeNotice.RetryContextFor(echoRetryCandidate), MiniRecorderTone.Warning);
+                // A failed copy stays a red error: the text is nowhere but in the recording.
+                ArmRetry(Helpers.PartialDecodeNotice.RetryContextFor(echoRetryCandidate),
+                    pasteResult.Outcome == PasteAttemptOutcome.ClipboardSetFailed ? MiniRecorderTone.Error : MiniRecorderTone.Warning);
                 IsMiniRecorderVisible = true;
             }
             // Show enhancement error AFTER state is Idle and text is pasted,
@@ -5207,7 +5311,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 // Unwrap the ONE captured value — text and budget together, so a structured provider
                 // reason composes at 110 (two lines) while app copy and internal text stay at 55.
                 var (fallbackStatus, fallbackTone) = EnhancementFallbackPresentation(
-                    pasteResult.Outcome, enhancementFailure, enhancementFailureTone);
+                    pasteResult.Outcome, enhancementFailure, enhancementFailureTone,
+                    notSent: enterHold != Helpers.EnterHold.None);
                 if (trackFirstUse)
                     (fallbackStatus, fallbackTone) = (Services.AIEnhancement.LocalEngine.FirstUseFollowUpPolicy.WaitingMessage, MiniRecorderTone.Warning);
                 StatusText = fallbackStatus;
@@ -5300,7 +5405,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                     text.Length, pasteResult.Outcome,
                     pasteResult.Outcome == Helpers.PasteAttemptOutcome.ClipboardSetFailed
                         ? "clipboard write failed — text not recoverable from the clipboard"
-                        : "left on clipboard for manual Ctrl+V");
+                        : pasteResult.Outcome == Helpers.PasteAttemptOutcome.Withheld
+                            ? "kept in VoiceWink, not on the clipboard"
+                            : "left on clipboard for manual Ctrl+V");
         }
         catch (OperationCanceledException oce)
             when (!Helpers.TranscribeFailureSurface.IsUserCancel(pipelineCt.IsCancellationRequested))
@@ -5693,6 +5800,12 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 {
                     throw new Services.Transcription.SpeechModelNotReadyException(
                         Services.Transcription.SpeechModelNotReadyReason.DownloadCancelled);
+                }
+                catch (Exception ex) when (Helpers.PreflightFaultLog.IsNetworkOrSourceFault(ex))
+                {
+                    // TRN-118.1: name the missing model's download, not a bare network error the user can't place.
+                    throw new Services.Transcription.SpeechModelNotReadyException(
+                        Services.Transcription.SpeechModelNotReadyReason.DownloadFailed, ex);
                 }
                 // Only persist model name if this is a user-initiated download, not an App Mode override
                 if (modelNameOverride == null)
@@ -6561,14 +6674,17 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// FAILED wins over the enhancement reason (Codex diff r1, LAI-17): the transcription is neither
     /// pasted nor on the clipboard, so the pill states that, red and persistent — the amber a
     /// refused reply earns must never hide it. An unconfirmed paste ends "check before Ctrl+V" (PST-23).
+    /// PST-26: a paste whose Enter was held ends "transcription pasted, not sent"; a withheld one "nothing pasted".
     /// </summary>
     internal static (string Status, MiniRecorderTone Tone) EnhancementFallbackPresentation(
-        Helpers.PasteAttemptOutcome pasteOutcome, ProviderPillText? failure, MiniRecorderTone failureTone)
+        Helpers.PasteAttemptOutcome pasteOutcome, ProviderPillText? failure, MiniRecorderTone failureTone,
+        bool notSent = false)
         => pasteOutcome == Helpers.PasteAttemptOutcome.ClipboardSetFailed
             ? (Helpers.PasteResultPresentation.ClipboardFailedMessage, MiniRecorderTone.Error)
             : (ComposeFallbackFailureStatus(wasImageAttempt: false, pasteLanded: pasteOutcome == Helpers.PasteAttemptOutcome.Pasted,
                 failure?.Text, failure?.MaxCodeUnits ?? DefaultPillMaxCodeUnits,
-                deliveryUncertain: pasteOutcome == Helpers.PasteAttemptOutcome.PasteDeliveryUncertain), failureTone);
+                deliveryUncertain: pasteOutcome == Helpers.PasteAttemptOutcome.PasteDeliveryUncertain,
+                notSent: notSent, withheld: pasteOutcome == Helpers.PasteAttemptOutcome.Withheld), failureTone);
 
     /// <summary>NET-5c: the pill for a model download that hit a full disk, on the cold
     /// recording-start path (the catch in <c>StartRecordingAsync</c>, reached when the standing
@@ -6581,6 +6697,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
 
     /// <summary>AUD-35: Windows reports no capture endpoint at all; also the window status line.</summary>
     internal const string NoMicrophonePillMessage = "No microphone found";
+
+    /// <summary>AUD-59: Windows' microphone privacy setting refused the capture; the pill opens that page.</summary>
+    internal const string MicrophoneBlockedPillMessage = "Windows is blocking the microphone. Click for settings.";
 
     /// <summary>REL-42: the level a failed recording start logs at — Error is what the Sentry sink
     /// forwards. A full disk is environmental (NET-5c, Warning), and so is a stalled or short

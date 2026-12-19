@@ -1,7 +1,8 @@
 # release-version.ps1 — the ONE answer to "which version is this release".
 #
 # Dot-sourced by scripts/resolve-release-version.ps1 (the CLI entry point the shell chains call),
-# installer/release-update.ps1, scripts/bump-version.ps1 and scripts/check-uat-staleness.ps1.
+# installer/release-update.ps1, scripts/bump-version.ps1, scripts/check-uat-staleness.ps1 and
+# the release changelog gate (check-release-changelog.ps1).
 # Pinned by scripts/test-release-version.ps1.
 #
 # ---------------------------------------------------------------------------------------------
@@ -273,4 +274,27 @@ function Resolve-ReleaseVersion {
     }
 
     return @{ Ok = $true; Version = $version; HasCommentedVersion = $commented; Errors = @() }
+}
+
+# ---------------------------------------------------------------------------------------------
+# CHANGELOG [Unreleased] state — shared by bump-version.ps1 (whether to roll) and
+# check-release-changelog.ps1 (the release gate), so the two can never disagree.
+# ---------------------------------------------------------------------------------------------
+function Get-UnreleasedChangelogState {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$ChangelogText)
+
+    $header = '## [Unreleased]'
+    $headerIdx = $ChangelogText.IndexOf($header, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($headerIdx -lt 0) {
+        return [pscustomobject]@{ Ok = $false; HasBullets = $false; HeaderIndex = -1; AfterHeader = -1; SectionEnd = -1; Bullets = @()
+                                  Error = "CHANGELOG.md has no '## [Unreleased]' header" }
+    }
+    $afterHeader = $headerIdx + $header.Length
+    $nextIdx = $ChangelogText.IndexOf("`n## [", $afterHeader, [System.StringComparison]::Ordinal)
+    $sectionEnd = if ($nextIdx -ge 0) { $nextIdx } else { $ChangelogText.Length }
+    $body = $ChangelogText.Substring($afterHeader, $sectionEnd - $afterHeader)
+    # A bullet's marker and text sit on ONE line ([ \t], not \s), so an empty "- " never borrows the next heading.
+    $bullets = @([regex]::Matches($body, '(?m)^[ \t]*[-*][ \t]+\S.*$') | ForEach-Object { $_.Value.TrimEnd("`r") })
+    return [pscustomobject]@{ Ok = $true; HasBullets = ($bullets.Count -gt 0); HeaderIndex = $headerIdx; AfterHeader = $afterHeader
+                              SectionEnd = $sectionEnd; Bullets = $bullets; Error = $null }
 }

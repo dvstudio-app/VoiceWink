@@ -10,9 +10,9 @@
     <UseWinUI>true</UseWinUI>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>1.138.441</Version>
-    <AssemblyVersion>1.138.441.0</AssemblyVersion>
-    <FileVersion>1.138.441.0</FileVersion>
+    <Version>1.139.442</Version>
+    <AssemblyVersion>1.139.442.0</AssemblyVersion>
+    <FileVersion>1.139.442.0</FileVersion>
     <Company>DV Studio</Company>
     <Authors>Dieter Verlaeckt</Authors>
     <Product>VoiceWink</Product>

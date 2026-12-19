@@ -41,6 +41,7 @@ public sealed class AppModeManager
         if (_cache != null)
             return _cache;
 
+        _configsUnreadable = false;
         // Defensive re-run of the one-way legacy-key migration (App.OnLaunched runs it eagerly;
         // this covers managers constructed outside app startup, e.g. in tests). No-op once the
         // legacy key is gone.
@@ -102,11 +103,22 @@ public sealed class AppModeManager
 
     private readonly object _readLock = new();
 
+    // TRN-118: the cached list stands in for a stored value that could not be read.
+    private bool _configsUnreadable;
+
+    /// <summary>TRN-118: detached copies of the configs, and whether the stored list could not be read.</summary>
+    internal (IReadOnlyList<AppModeConfig> Configs, bool Unreadable) SnapshotConfigs()
+    {
+        var configs = GetConfigs().Select(c => c.CopyForRecording()).ToList();
+        return (configs, _configsUnreadable);
+    }
+
     private string? _reportedUnreadableConfigs;
 
     // ENH-38: failure kind and length only, never the text (App Mode names and patterns are user data, SEC-3).
     private void KeepUnreadableConfigs(string raw, string failure)
     {
+        _configsUnreadable = true;
         if (_settings.GetString(AppDefaults.AppModeConfigsUnreadableCopy, "") != raw)
             _settings.SetString(AppDefaults.AppModeConfigsUnreadableCopy, raw);
         if (_reportedUnreadableConfigs == raw)
@@ -324,16 +336,30 @@ public sealed class AppModeManager
         CancellationToken ct = default)
     {
         if (targetPid is null) return null;
+        var processName = await LookUpProcessNameAsync(targetPid.Value, timeout, ct);
+        return processName != null ? DetectActiveAppMode(processName) : null;
+    }
 
-        var processName = await Helpers.BoundedComCall.RunBoundedAsync(
-            () => _activeWindow.GetProcessNameById(targetPid.Value),
+    /// <summary>TRN-118: matches the app at the press against a config snapshot and says whether the answer is known.</summary>
+    /// <param name="targetPid">PID captured from the target window; null means the app is unknown.</param>
+    internal async Task<AppRuleDetection> DetectAppRuleAsync(
+        int? targetPid,
+        TimeSpan timeout,
+        IReadOnlyList<AppModeConfig> configs,
+        CancellationToken ct = default)
+    {
+        if (targetPid is null) return new AppRuleDetection(null, Known: false);
+        var processName = await LookUpProcessNameAsync(targetPid.Value, timeout, ct);
+        return DetectAppRule(processName, configs);
+    }
+
+    private Task<string?> LookUpProcessNameAsync(int pid, TimeSpan timeout, CancellationToken ct) =>
+        Helpers.BoundedComCall.RunBoundedAsync(
+            () => _activeWindow.GetProcessNameById(pid),
             timeout,
             "appmode-GetProcessNameById",
             dependency: null,
             ct: ct);
-
-        return processName != null ? DetectActiveAppMode(processName) : null;
-    }
 
     /// <summary>
     /// Detect active App Mode for a given process name.
@@ -354,12 +380,17 @@ public sealed class AppModeManager
     /// pattern runs from <c>mode=</c> to end-of-line, so it covers both in one match and neither
     /// value can forge its own terminator.</para>
     /// </summary>
-    internal AppModeConfig? DetectActiveAppMode(string? processName)
+    internal AppModeConfig? DetectActiveAppMode(string? processName) =>
+        DetectAppRule(processName, GetConfigs()).Mode;
+
+    /// <summary>TRN-118: an empty process name, or a timed-out pattern on an earlier local-model rule, leaves the answer unknown.</summary>
+    internal static AppRuleDetection DetectAppRule(string? processName, IReadOnlyList<AppModeConfig> allConfigs)
     {
         if (string.IsNullOrEmpty(processName))
-            return null;
+            return new AppRuleDetection(null, Known: false);
 
-        var configs = GetConfigs().Where(c => c.IsEnabled).ToList();
+        var known = true;
+        var configs = allConfigs.Where(c => c.IsEnabled).ToList();
         foreach (var config in configs)
         {
             try
@@ -369,16 +400,22 @@ public sealed class AppModeManager
                     Logger.Information("App Mode matched: appMode={AppModeName} proc={AppModeProcess}",
                         Helpers.LogValueSanitizer.SingleLine(config.Name),
                         Helpers.LogValueSanitizer.SingleLine(processName));
-                    return config;
+                    return new AppRuleDetection(config, Known: known);
                 }
             }
             catch (global::System.Text.RegularExpressions.RegexMatchTimeoutException tex)
             {
+                // TRN-118: only a skipped rule that names a local model can hide a local choice.
+                if (Helpers.AppRuleModelGuard.AnyEnabledRuleNamesLocalModel(new[] { config }))
+                    known = false;
                 Logger.Warning(tex, "App Mode pattern match timed out — skipping to next: appMode={AppModeName}",
                     Helpers.LogValueSanitizer.SingleLine(config.Name));
             }
         }
 
-        return null;
+        return new AppRuleDetection(null, known);
     }
 }
+
+/// <summary>TRN-118: the App Mode rule for the app at the press; Known is false when that app could not be checked.</summary>
+internal readonly record struct AppRuleDetection(AppModeConfig? Mode, bool Known);

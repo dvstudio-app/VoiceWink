@@ -10,6 +10,7 @@ namespace VoiceWink.Services.Updates;
 /// <summary>
 /// UPD-4b — turns a background-detected update into an applied one, without a user click, when
 /// <see cref="AppDefaults.AutomaticUpdateInstallEnabled"/> is on (the shipped default).
+/// UPD-18: only after 10 minutes without user input, as an unattended apply that restarts into the tray.
 ///
 /// <para><b>It owns the decision and the retry, never the mechanism.</b> Applying is
 /// <see cref="IUpdateService.ApplyAndRestartAsync"/> and nothing else — the same maintenance-gated
@@ -44,6 +45,12 @@ namespace VoiceWink.Services.Updates;
 /// surface has to tell this class anything (there is no settings change event to subscribe to),
 /// and the manual "Apply &amp; restart" button never passes through here, so it is never
 /// cancelled by the automatic path's rules.</para>
+///
+/// <para><b>UPD-18: an automatic install waits for the user to be away.</b> It applies only after
+/// <see cref="RequiredIdle"/> without mouse or keyboard input, so the restart never lands on someone
+/// typing. A not-yet-idle user arms the same loop, on its own budget of
+/// <see cref="MaxIdleWaitAttempts"/> (about a day); a user who is never idle that long keeps the
+/// sidebar dot and the "Apply &amp; restart" button. The relaunch starts in the tray.</para>
 /// </summary>
 public sealed class AutoUpdateInstaller : IDisposable
 {
@@ -56,6 +63,12 @@ public sealed class AutoUpdateInstaller : IDisposable
     /// <summary>Attempt budget for ONE armed retry (60 × 60 s ≈ one hour). Bounded so a machine
     /// that is never idle stops waking; the next scheduled check re-arms from scratch.</summary>
     internal const int MaxRetryAttempts = 60;
+
+    /// <summary>UPD-18: no input for this long before an automatic install may restart the app.</summary>
+    internal static readonly TimeSpan RequiredIdle = TimeSpan.FromMinutes(10);
+
+    /// <summary>UPD-18: attempt budget for waits on an active user (1440 × 60 s ≈ one day), counted apart from <see cref="MaxRetryAttempts"/>.</summary>
+    internal const int MaxIdleWaitAttempts = 1440;
 
     /// <summary>How often an IN-FLIGHT automatic apply re-reads the two preferences so an opt-out
     /// can cancel it (see the poll loop in <see cref="TryInstallCoreAsync"/>). Network-free — it
@@ -74,6 +87,7 @@ public sealed class AutoUpdateInstaller : IDisposable
     // Separate from _delay on purpose: the retry-budget tests count _delay invocations to prove
     // the bound, and the in-apply preference poll would pollute that count.
     private readonly Func<TimeSpan, CancellationToken, Task> _pollDelay;
+    private readonly Func<TimeSpan> _userIdle;
 
     private readonly object _retryLock = new();
     private CancellationTokenSource? _retryCts;
@@ -111,7 +125,8 @@ public sealed class AutoUpdateInstaller : IDisposable
         Func<bool> isOnUiThread,
         Func<Action, bool>? postToUi = null,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
-        Func<TimeSpan, CancellationToken, Task>? pollDelay = null)
+        Func<TimeSpan, CancellationToken, Task>? pollDelay = null,
+        Func<TimeSpan>? userIdle = null)
     {
         _updates = updates;
         _settings = settings;
@@ -123,6 +138,8 @@ public sealed class AutoUpdateInstaller : IDisposable
         _postToUi = postToUi ?? (a => { a(); return true; });
         _delay = delay ?? ((d, ct) => Task.Delay(d, ct));
         _pollDelay = pollDelay ?? ((d, ct) => Task.Delay(d, ct));
+        // Tests that do not care about the idle gate see a user who has long gone.
+        _userIdle = userIdle ?? (() => TimeSpan.MaxValue);
     }
 
     /// <summary>
@@ -150,7 +167,8 @@ public sealed class AutoUpdateInstaller : IDisposable
         bool featureEnabled,
         Func<bool> exclusiveMaintenanceProbe,
         DispatcherSeam seam)
-        : this(updates, settings, featureEnabled, exclusiveMaintenanceProbe, seam.IsOnUiThread, seam.Post)
+        : this(updates, settings, featureEnabled, exclusiveMaintenanceProbe, seam.IsOnUiThread, seam.Post,
+               userIdle: UserIdleTime.Read)
     {
     }
 
@@ -215,7 +233,8 @@ public sealed class AutoUpdateInstaller : IDisposable
         }
     }
 
-    private async Task TryInstallCoreAsync(bool isRetry)
+    /// <summary>One attempt; true when it only waited for the user to go idle (counted on the idle budget).</summary>
+    private async Task<bool> TryInstallCoreAsync(bool isRetry)
     {
         if (!_isOnUiThread())
         {
@@ -226,10 +245,10 @@ public sealed class AutoUpdateInstaller : IDisposable
                 "Automatic update install refused: not on the UI thread. ApplyAndRestartAsync's " +
                 "guard/lease prefix is UI-thread-affine; servicing this off-thread would reopen " +
                 "the start-vs-apply race.");
-            return;
+            return false;
         }
 
-        if (_installInFlight) return; // an attempt is already awaiting the service
+        if (_installInFlight) return false; // an attempt is already awaiting the service
 
         var automaticCheck = _settings.GetBoolDefaulted(AppDefaults.AutomaticUpdateCheckEnabled);
         var automaticInstall = _settings.GetBoolDefaulted(AppDefaults.AutomaticUpdateInstallEnabled);
@@ -258,7 +277,21 @@ public sealed class AutoUpdateInstaller : IDisposable
                     _featureEnabled, automaticCheck, automaticInstall);
                 DisarmRetry();
             }
-            return;
+            return false;
+        }
+
+        // UPD-18: restart only while nobody is at the keyboard.
+        var idle = _userIdle();
+        if (idle < RequiredIdle)
+        {
+            if (string.IsNullOrEmpty(_updates.PendingUpdateVersion))
+            {
+                DisarmRetry(); // withdrawn or applied: nothing left to wait for
+                return false;
+            }
+            Logger.Debug("Automatic update install waiting for the user to be idle (idle {IdleSeconds} s)", (int)idle.TotalSeconds);
+            ArmRetry();
+            return true;
         }
 
         _installInFlight = true;
@@ -290,7 +323,7 @@ public sealed class AutoUpdateInstaller : IDisposable
             // the watcher; everything it does (settings reads, a CTS cancel) is thread-safe.
             var applyCts = new CancellationTokenSource();
             Volatile.Write(ref _activeApplyCts, applyCts);   // published: NotifyPreferencesChanged can now cancel
-            var applyTask = _updates.ApplyAndRestartAsync(applyCts.Token);
+            var applyTask = _updates.ApplyAndRestartAsync(applyCts.Token, attended: false);
             _ = Task.Run(() => WatchPreferencesWhileApplyRunsAsync(applyTask, applyCts));
 
             ApplyResult result;
@@ -349,6 +382,7 @@ public sealed class AutoUpdateInstaller : IDisposable
         {
             _installInFlight = false;
         }
+        return false;
     }
 
     // Arms the bounded re-attempt loop. Already-armed is a NO-OP rather than a restart: each
@@ -382,7 +416,8 @@ public sealed class AutoUpdateInstaller : IDisposable
     {
         try
         {
-            for (var attempt = 1; attempt <= MaxRetryAttempts; attempt++)
+            int busyAttempts = 0, idleWaits = 0;
+            while (busyAttempts < MaxRetryAttempts && idleWaits < MaxIdleWaitAttempts)
             {
                 await _delay(RetryInterval, ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested || generation != Volatile.Read(ref _retryGeneration)) return;
@@ -408,29 +443,33 @@ public sealed class AutoUpdateInstaller : IDisposable
                 // The generation re-check inside the posted action closes the shutdown window:
                 // Dispose/DisarmRetry bumps the generation, so an item already sitting in the
                 // dispatcher queue when teardown began does not start an apply on the way out.
-                var attemptRan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var attemptRan = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 if (!_postToUi(() =>
                 {
                     // An async method never throws synchronously — a fault surfaces on the task —
                     // so ContinueWith observes every completion shape, and the stale-generation
                     // branch contributes an already-completed task.
                     var attemptTask = generation != Volatile.Read(ref _retryGeneration)
-                        ? Task.CompletedTask
+                        ? Task.FromResult(false)
                         : TryInstallCoreAsync(isRetry: true);
                     attemptTask.ContinueWith(
-                        static (_, state) => ((TaskCompletionSource)state!).TrySetResult(),
+                        static (t, state) => ((TaskCompletionSource<bool>)state!).TrySetResult(
+                            t.Status == TaskStatus.RanToCompletion && t.Result),
                         attemptRan, CancellationToken.None,
                         TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 })) return;
                 // Not ct-linked on purpose: abandoning the wait would reintroduce the very race
                 // this await removes. The attempt always settles (TryInstallCoreAsync never
                 // throws out), and a cancel is observed at the next loop checkpoint.
-                await attemptRan.Task.ConfigureAwait(false);
+                if (await attemptRan.Task.ConfigureAwait(false)) idleWaits++;
+                else busyAttempts++;
+                // UPD-18: an attempt that disarmed (opt-out, nothing pending) ends the loop here, not after one more wait.
+                if (ct.IsCancellationRequested || generation != Volatile.Read(ref _retryGeneration)) return;
             }
 
             Logger.Information(
-                "Automatic update install: retry budget exhausted after {Attempts} attempts; the next scheduled check will re-arm.",
-                MaxRetryAttempts);
+                "Automatic update install: retry budget exhausted after {Attempts} attempts ({IdleWaits} waiting for idle); the next scheduled check will re-arm.",
+                busyAttempts + idleWaits, idleWaits);
         }
         catch (OperationCanceledException)
         {

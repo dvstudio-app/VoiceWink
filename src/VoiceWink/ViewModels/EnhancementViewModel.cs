@@ -23,6 +23,7 @@ public partial class EnhancementViewModel : ObservableObject
     private readonly AIEnhancementService _enhancement;
     private readonly ApiKeyManager _apiKeys;
     private readonly Services.System.SettingsService _settings;
+    private readonly Services.AIEnhancement.LocalEngine.BuiltInModelAdoption? _adoption;
 
     [ObservableProperty] private bool _isEnabled;
     [ObservableProperty] private AIProvider _selectedProvider;
@@ -139,11 +140,13 @@ public partial class EnhancementViewModel : ObservableObject
     public EnhancementViewModel(AIEnhancementService enhancement, ApiKeyManager apiKeys, Services.System.SettingsService settings,
         Services.AIEnhancement.LocalEngine.LocalModelStore? localModels = null,
         Services.AIEnhancement.LocalEngine.OnThisPcEngine? onThisPc = null,
-        Services.System.AppRestartService? appRestart = null)
+        Services.System.AppRestartService? appRestart = null,
+        Services.AIEnhancement.LocalEngine.BuiltInModelAdoption? adoption = null)
     {
         LocalModels = localModels;
         OnThisPc = onThisPc;
         AppRestart = appRestart;
+        _adoption = adoption;
         _enhancement = enhancement;
         _apiKeys = apiKeys;
         _settings = settings;
@@ -295,6 +298,61 @@ public partial class EnhancementViewModel : ObservableObject
         }
         // The built-in models' model is loaded when enhancement turns on and unloaded when it turns off.
         _enhancement.SyncOnThisPcResidency();
+    }
+
+    /// <summary>ENH-48: the prompt the switch runs (or <paramref name="prompt"/>), whether its text model can clean a dictation, and that model.</summary>
+    internal (PromptRoute Route, TextReadiness Readiness, string? Model) TextModelCheck(CustomPrompt? prompt = null)
+    {
+        var route = prompt is null
+            ? PromptThatWillRun.Route(_enhancement, _settings, IsEnabled)
+            : PromptThatWillRun.Route(prompt, [], "", IsEnabled);
+        var readiness = ReadinessOf(route, out var model);
+        return (route, readiness, model);
+    }
+
+    private TextReadiness ReadinessOf(PromptRoute route, out string? model) =>
+        TextModelReadiness.OfRoute(route, _enhancement.SelectedProvider,
+            p => SetupAiFinish.FactsOf(_settings, q => _apiKeys.GetApiKey(q.ToString().ToLowerInvariant()), _enhancement.RequiresApiKey, p),
+            Services.AIEnhancement.LocalEngine.OnThisPcAvailability.IsOffered,
+            id => LocalModels?.IsInstalled(id) == true, out model);
+
+    /// <summary>UI-58: whether a dictation runs AI and where its text goes, from the stored switch and provider, never this view model's cached copies.</summary>
+    internal (bool AiOn, DataRouteTag.Route? Text) StoredTextRoute()
+    {
+        if (!_enhancement.IsEnabled)
+            return (false, null);
+        var route = PromptThatWillRun.Route(_enhancement, _settings, viewModelIsEnabled: true);
+        return (true, DataRouteTag.Text(route, ReadinessOf(route, out _), _enhancement.SelectedProvider, LocalServerRemoteHost));
+    }
+
+    /// <summary>ENH-48: the switch, once turned on, restores <paramref name="prompt"/>.</summary>
+    internal void RestorePromptOnSwitch(CustomPrompt prompt)
+    {
+        _settings.SetString(AppDefaults.LastActivePromptId, prompt.Id);
+        if (IsEnabled)
+        {
+            if (!prompt.IsActive)
+                SetActivePrompt(prompt);
+        }
+        // A fresh install leaves a prompt marked active with the switch off, and an active prompt wins over the stored id.
+        else if (Prompts.FirstOrDefault(p => p.IsActive) is { } active)
+            SetActivePrompt(active);
+    }
+
+    /// <summary>ENH-48: the switch's offer — the one adopter takes built-in <paramref name="id"/> into use and turns AI on once it is installed.</summary>
+    internal void TakeBuiltInModelForSwitch(string id)
+    {
+        if (_adoption is null)
+            return;
+        if (LocalModels?.IsInstalled(id) == true)
+        {
+            _adoption.UseNow(id);
+            return;
+        }
+        // The click is the user choosing AI on: a stored OFF would stop the adoption.
+        _settings.Remove(AppDefaults.AiEnhancementEnabled);
+        SelectedProvider = AIProvider.OnThisPc;
+        _ = _adoption.Start(id);
     }
 
     /// <summary>A key is stored for <paramref name="provider"/> (the page's "Active" marker).</summary>

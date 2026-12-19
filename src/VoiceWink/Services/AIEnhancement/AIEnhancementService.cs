@@ -1247,7 +1247,11 @@ public sealed class AIEnhancementService
             // over (Codex diff review r2). The comma incident is already stopped upstream, at
             // the machine/user boundary inside TextPipelineRunner, so nothing here needs it.
             if (string.IsNullOrWhiteSpace(filtered))
-                return transcribedText;
+            {
+                // ENH-57: an empty reply is a failed rewrite, so the fallback pill shows and Enter is held (PST-26).
+                Logger.Warning("AI enhancement not used: the {Provider} reply was empty after filtering; the transcription was used unchanged", provider);
+                throw new InvalidOperationException(Helpers.LocalOutputGuard.RefusedReason);
+            }
             ThrowIfOutputRefused(provider, prompt, transcribedText, filtered);
             return filtered;
         }

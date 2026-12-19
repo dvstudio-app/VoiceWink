@@ -64,8 +64,17 @@ public sealed partial class MainWindow : Window
     private readonly Services.Audio.SpeechCutTracker _speechCuts;
     private readonly Func<Services.Audio.MicrophoneCheckRecorder> _microphoneCheck;
 
+    // UI-53: Home's status line says what dictation still needs.
+    private readonly Services.DictationReadinessService _readiness;
+    // HKY-21: Home's Restart for a dead hotkey.
+    private readonly Services.System.AppRestartService _restart;
+    private readonly Helpers.UnexpectedExitMarker _unexpectedExit;
+
     // TRN-100: Transcribe File reads the active prompt's language override; injected so the page adds no service lookup.
     private readonly Services.AIEnhancement.AIEnhancementService _enhancement;
+
+    // UI-58: the Models page's tag says where the AI text goes; injected so the page adds no service lookup.
+    private readonly ViewModels.EnhancementViewModel _enhancementView;
 
     // LIC-43: Transcribe File passes the dictation licence gate; injected so the page adds no service lookup.
     private readonly Services.Licensing.LicenseService _license;
@@ -77,15 +86,11 @@ public sealed partial class MainWindow : Window
     /// <summary>The recording hotkey the hook is actually using: the stored binding, or Right Alt
     /// when the stored value does not parse — the fallback <c>HotkeyService.ResolveRecordingBinding</c>
     /// applies, so Home never shows a key that does nothing.</summary>
-    private string RecordingHotkeyForHome()
-    {
-        var stored = _settings.GetString(AppDefaults.HotkeyModifier, "RightAlt");
-        return HotkeyBinding.TryParse(stored, out var binding, out _) ? binding.Canonical : "RightAlt";
-    }
+    private string RecordingHotkeyForHome() => TrayHideNotice.RecordingHotkey(_settings);
 
     /// <summary>Whether this window is showing — not hidden to the tray, not minimized (LNC-14: the Store
-    /// rating line counts as seen only while it is).</summary>
-    private bool IsOnScreen()
+    /// rating line counts as seen only while it is; UPD-18: a deferred What's new waits for it).</summary>
+    internal bool IsOnScreen()
     {
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         return Helpers.NativeInterop.IsWindowVisible(hwnd) && !Helpers.NativeInterop.IsIconic(hwnd);
@@ -104,9 +109,15 @@ public sealed partial class MainWindow : Window
     public MainWindow(bool deferLicenseRoute, Services.Data.LifetimeMetricsService lifetimeMetrics,
         Services.System.ClipboardService clipboard, Services.AIEnhancement.AIEnhancementService enhancement,
         Services.Audio.SpeechCutTracker speechCuts, Func<Services.Audio.MicrophoneCheckRecorder> microphoneCheck,
-        Services.Licensing.LicenseService license)
+        Services.Licensing.LicenseService license, ViewModels.EnhancementViewModel enhancementView,
+        Services.DictationReadinessService readiness, Services.System.AppRestartService restart,
+        Helpers.UnexpectedExitMarker unexpectedExit)
     {
+        _readiness = readiness;
+        _restart = restart;
+        _unexpectedExit = unexpectedExit;
         _license = license;
+        _enhancementView = enhancementView;
         _speechCuts = speechCuts;
         _microphoneCheck = microphoneCheck;
         _lifetimeMetrics = lifetimeMetrics;   // before BuildUI: building the UI navigates to Home
@@ -977,8 +988,8 @@ public sealed partial class MainWindow : Window
         var page = prebuilt ?? tag switch
         {
             "home" => (Page?)new HomePage(_storeRatingPrompt, _lifetimeMetrics, _clipboard, RecordingHotkeyForHome(),
-                _speechCuts, _microphoneCheck),
-            "models" => new ModelsPage(),
+                _speechCuts, _microphoneCheck, _readiness, _restart, _unexpectedExit),
+            "models" => new ModelsPage(_enhancementView),
             "history" => new HistoryPage(),
             "enhancement" => new EnhancementPage(),
             "dictionary" => new DictionaryPage(),

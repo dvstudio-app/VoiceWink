@@ -638,14 +638,7 @@ public sealed class AudioTranscribePage : Page
         var licenseRefused = false;
         try
         {
-            // Convert to WAV. The token IS threaded (AUD-9): the decode checks it every second of
-            // output (TRN-80), the normalization after it too, and a cancelled call deletes its
-            // conversion rather than stranding it in the recordings root.
-            wavPath = await _processor.ConvertToWavAsync(filePath, ct);
-
-            ct.ThrowIfCancellationRequested();
-
-            // Ensure model is ready — cloud models don't need a local download.
+            // TRN-118: the model and language are read before the conversion, so a change made during it does not reach this job.
             // Canonicalize (PRM-3): a retired or oddly-cased persisted name must
             // classify as its cloud successor — an exact lookup would treat it as a
             // local model and refuse with "not downloaded" (Codex diff review).
@@ -653,6 +646,31 @@ public sealed class AudioTranscribePage : Page
                 _settings.GetString(AppDefaults.SelectedModelName, AppDefaults.DefaultWhisperModel));
             var cloudModel = Models.CloudModels.Models.FirstOrDefault(m => m.Name == selectedModel);
             var isCloudModel = cloudModel != null;
+
+            // Resolved ONCE, before preparation, and used for BOTH prepare and transcribe below.
+            //
+            // It was previously resolved here and then the RAW setting was re-read at the transcribe
+            // call — so an English-only model prepared as `en` and then transcribed as `nl`, making
+            // WhisperTranscriptionService rebuild its processor under the language the prepare step
+            // had already ruled out, and rebuild again on the next recording. That is precisely the
+            // prepare-vs-transcribe disagreement this helper exists to prevent, reintroduced one
+            // file over; a diff reviewer caught it twice, in two different places.
+            // The REQUESTED language is kept beside the effective one: the filler stage below gates
+            // on what the user asked for (Parakeet's effective language is always `auto`, which
+            // would re-apply the English list to a German file — the live-dictation site has the
+            // same split, and this page mirrors it).
+            // TRN-73: the same resolution the page's "Language:" line shows.
+            var enhancementOn = _settings.GetBool(AppDefaults.AiEnhancementEnabled, false);
+            var (requestedLanguage, effectiveLanguage) = AudioTranscribeLanguage.Resolve(
+                selectedModel, enhancementOn, _activePrompt(), _settings.GetString(AppDefaults.SelectedLanguage, "auto"));
+            _activeJobLine = AudioTranscribeLanguage.DisplayLine(selectedModel, requestedLanguage);
+
+            // Convert to WAV. The token IS threaded (AUD-9): the decode checks it every second of
+            // output (TRN-80), the normalization after it too, and a cancelled call deletes its
+            // conversion rather than stranding it in the recordings root.
+            wavPath = await _processor.ConvertToWavAsync(filePath, ct);
+
+            ct.ThrowIfCancellationRequested();
 
             // Warn if WAV exceeds the cloud provider's known file size limit
             if (isCloudModel)
@@ -698,24 +716,6 @@ public sealed class AudioTranscribePage : Page
                     SetTranscribing(true);
                 }
             }
-
-            // Resolved ONCE, before preparation, and used for BOTH prepare and transcribe below.
-            //
-            // It was previously resolved here and then the RAW setting was re-read at the transcribe
-            // call — so an English-only model prepared as `en` and then transcribed as `nl`, making
-            // WhisperTranscriptionService rebuild its processor under the language the prepare step
-            // had already ruled out, and rebuild again on the next recording. That is precisely the
-            // prepare-vs-transcribe disagreement this helper exists to prevent, reintroduced one
-            // file over; a diff reviewer caught it twice, in two different places.
-            // The REQUESTED language is kept beside the effective one: the filler stage below gates
-            // on what the user asked for (Parakeet's effective language is always `auto`, which
-            // would re-apply the English list to a German file — the live-dictation site has the
-            // same split, and this page mirrors it).
-            // TRN-73: the same resolution the page's "Language:" line shows.
-            var enhancementOn = _settings.GetBool(AppDefaults.AiEnhancementEnabled, false);
-            var (requestedLanguage, effectiveLanguage) = AudioTranscribeLanguage.Resolve(
-                selectedModel, enhancementOn, _activePrompt(), _settings.GetString(AppDefaults.SelectedLanguage, "auto"));
-            _activeJobLine = AudioTranscribeLanguage.DisplayLine(selectedModel, requestedLanguage);
 
             if (!isCloudModel)
             {

@@ -63,14 +63,15 @@ public sealed class ReportProblemDialog : ContentDialog
     // REL-41: set when the dialog closes, so a hand-off that answers after Cancel touches nothing.
     private bool _closed;
 
-    public ReportProblemDialog()
+    /// <param name="subject">REL-67: pre-fills the Subject box (Home's unexpected-exit notice).</param>
+    public ReportProblemDialog(string? subject = null)
     {
         Title = "Report a problem";
         PrimaryButtonText = "Open email";
         CloseButtonText = "Cancel";
         DefaultButton = ContentDialogButton.Primary;
 
-        _subject = new TextBox { PlaceholderText = "Subject" };
+        _subject = new TextBox { PlaceholderText = "Subject", Text = subject ?? "" };
         _description = new TextBox
         {
             PlaceholderText = "Describe what happened…",

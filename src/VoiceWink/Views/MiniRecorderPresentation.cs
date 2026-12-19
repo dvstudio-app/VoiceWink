@@ -91,7 +91,7 @@ public abstract record PillContent
 
     /// <summary>A redo/retry affordance pill. Its retained CONTEXT lives in RedoCoordinator/VM; this
     /// is only the visible surface.</summary>
-    public sealed record Affordance(AffordanceKind Kind, string Text, MiniRecorderTone Tone) : PillContent;
+    public sealed record Affordance(AffordanceKind Kind, string Text, MiniRecorderTone Tone, PillMessageAction Action = PillMessageAction.None) : PillContent;
 }
 
 /// <summary>
@@ -114,8 +114,8 @@ public readonly record struct PillHandle(long Value)
 /// <item><see cref="CanDismiss"/> ⇔ lifetime is <see cref="PillLifetime.UntilDismissed"/> (shows ×).</item>
 /// <item>The stop button shows for a cancellable live source (Pipeline/ImageJob/Download).</item>
 /// <item>The action button shows for an <see cref="PillContent.Affordance"/>.</item>
-/// <item><see cref="MessageAction"/> is the message's own click action (LNC-11) — <c>None</c> for
-/// every non-message content and for a plain message.</item>
+/// <item><see cref="MessageAction"/> is the body click of a message or affordance (LNC-11, PILL-11) — <c>None</c>
+/// for a live source and for text that carries no action.</item>
 /// </list>
 /// </summary>
 public sealed record PillPresentation(PillHandle Handle, PillContent Content, PillLifetime Lifetime)
@@ -123,7 +123,12 @@ public sealed record PillPresentation(PillHandle Handle, PillContent Content, Pi
     public bool CanDismiss => Lifetime is PillLifetime.UntilDismissed;
     public bool ShowsActionButton => Content is PillContent.Affordance;
     public bool ShowsStopButton => Content is PillContent.Pipeline or PillContent.ImageJob or PillContent.Download;
-    public PillMessageAction MessageAction => Content is PillContent.Message m ? m.Action : PillMessageAction.None;
+    public PillMessageAction MessageAction => Content switch
+    {
+        PillContent.Message m => m.Action,
+        PillContent.Affordance a => a.Action,
+        _ => PillMessageAction.None,
+    };
 }
 
 /// <summary>

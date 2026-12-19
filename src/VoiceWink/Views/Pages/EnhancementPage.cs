@@ -47,6 +47,8 @@ public sealed class EnhancementPage : Page
     // superseded control generation — combo.IsLoaded alone lags (Unloaded dispatch is async).
     private int _uiGeneration;
     private readonly AIEnhancementService _enhancement;
+    // ENH-48: the current generation's status line refresh; a prompt edit raises no view-model change.
+    private Action? _applyStatusLine;
 
     public EnhancementPage()
     {
@@ -211,6 +213,7 @@ public sealed class EnhancementPage : Page
 
         // -- Enable toggle --
         var syncingEnableToggle = false;
+        ToggleSwitch? enableSwitchRef = null;
         var enableToggle = AppTheme.CreateToggleSetting(
             "Enable AI Enhancement",
             "Turn on AI-powered enhancement features",
@@ -218,10 +221,39 @@ public sealed class EnhancementPage : Page
             isOn =>
             {
                 if (syncingEnableToggle) return;
+                // ENH-48: ON with nothing able to run the prompt would fail every dictation, so it offers a model instead.
+                if (isOn && enableSwitchRef is { } sw && _viewModel.TextModelCheck().Readiness != TextReadiness.Ready)
+                {
+                    syncingEnableToggle = true;
+                    try { sw.IsOn = false; }
+                    finally { syncingEnableToggle = false; }
+                    _ = OfferModelForSwitchAsync();
+                    return;
+                }
                 _viewModel.IsEnabled = isOn;
                 BuildUI(); // rebuild to reflect prompt active states
             },
             out var enableSwitch);
+        enableSwitchRef = enableSwitch;
+
+        // ENH-48: one line naming the model the switch runs, or that it needs one.
+        var statusLine = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) };
+        var statusGeneration = _uiGeneration;
+        void ApplyStatusLine()
+        {
+            var (route, readiness, model) = _viewModel.TextModelCheck();
+            var text = TextModelReadiness.StatusLine(route, readiness, model);
+            statusLine.Text = text ?? "";
+            statusLine.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
+            statusLine.Foreground = AppTheme.Brush(readiness == TextReadiness.Ready ? AppTheme.SubtleText : AppTheme.WarningText);
+        }
+        ApplyStatusLine();
+        _applyStatusLine = ApplyStatusLine;
+        RegisterViewModelSubscription((_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (statusGeneration == _uiGeneration)
+                ApplyStatusLine();
+        }));
         // ENH-37: a writer outside the page (a finished built-in download, a settings reload) can flip it while the page is open.
         var enableGeneration = _uiGeneration;
         PropertyChangedEventHandler enabledChangedHandler = (_, e) =>
@@ -251,6 +283,7 @@ public sealed class EnhancementPage : Page
             {
                 header,
                 enableToggle,
+                statusLine,
                 providerSection,
             }
         };
@@ -262,6 +295,61 @@ public sealed class EnhancementPage : Page
         // handlers go live here. The ctor-time call leaves attachment to Loaded as before.
         if (IsLoaded)
             AttachHandlers();
+    }
+
+    /// <summary>ENH-48: the switch was turned on with no model able to run the prompt: offer a built-in model or a cloud key.</summary>
+    private async Task OfferModelForSwitchAsync(CustomPrompt? prompt = null)
+    {
+        if (XamlRoot is null)
+            return;
+        const string title = "AI Enhancement needs a model";
+        var route = _viewModel.TextModelCheck(prompt).Route;
+        var engine = _viewModel.OnThisPc;
+        var offered = OnThisPcAvailability.IsOffered && _viewModel.LocalModels is not null;
+        var offerId = TextModelReadiness.BuiltInOffer(route,
+            offered ? LocalModelsSection.RecommendedPick(engine, LocalHardwareProfile.Read()) : null,
+            engine?.InstalledModelIds() ?? [], offered);
+        var offer = offerId is null ? null : LocalModelCatalog.Find(offerId);
+        var installed = offer is not null && _viewModel.LocalModels!.IsInstalled(offer.Id);
+
+        ContentDialog dialog;
+        if (offer is null)
+        {
+            dialog = AppDialog.Confirm(title, "Add an API key for a cloud provider.", "Add API key", destructive: false, XamlRoot);
+        }
+        else
+        {
+            dialog = installed
+                ? AppDialog.Confirm(title, $"Use {offer.DisplayName} on this PC, or add an API key for a cloud provider.",
+                    "Use", destructive: false, XamlRoot)
+                : AppDialog.Confirm(title, $"Download {offer.DisplayName} ({LocalModelsSection.FormatSize(offer.Model.SizeBytes)}) to run on this PC, "
+                    + "or add an API key for a cloud provider. AI Enhancement turns on when the download finishes.",
+                    "Download", destructive: false, XamlRoot);
+            dialog.SecondaryButtonText = "Add API key";
+        }
+
+        var result = await DialogLease.MainWindow.ShowAsync(dialog, title);
+        if (result == ContentDialogResult.None)
+            return;
+        // Use, Download and Add API key all continue an Activate click; only Cancel leaves the restored prompt unchanged.
+        if (prompt is not null)
+        {
+            _viewModel.RestorePromptOnSwitch(prompt);
+            RefreshPromptList();
+        }
+        if (offer is not null && result == ContentDialogResult.Primary)
+        {
+            _viewModel.TakeBuiltInModelForSwitch(offer.Id);
+            // Rebuilt by hand: with the built-in provider already selected, its rows raise no change.
+            DispatcherQueue.TryEnqueue(BuildUI);
+            return;
+        }
+        if (result == (offer is null ? ContentDialogResult.Primary : ContentDialogResult.Secondary)
+            && _textProviderCombo is { } combo)
+        {
+            combo.StartBringIntoView();
+            combo.Focus(FocusState.Programmatic);
+        }
     }
 
     private UIElement BuildProviderSection()
@@ -1119,6 +1207,7 @@ public sealed class EnhancementPage : Page
     private void RefreshPromptList()
     {
         if (_promptListPanel == null) return;
+        _applyStatusLine?.Invoke();
         _promptListPanel.Children.Clear();
 
         if (_viewModel.Prompts.Count == 0)
@@ -1446,6 +1535,12 @@ public sealed class EnhancementPage : Page
                 // If activating while enhancement is off, ask to enable it
                 if (!prompt.IsActive && !_viewModel.IsEnabled)
                 {
+                    // ENH-48: nothing can run this prompt, so the switch's offer replaces "Turn on"; the switch then restores it.
+                    if (_viewModel.TextModelCheck(prompt).Readiness != TextReadiness.Ready)
+                    {
+                        await OfferModelForSwitchAsync(prompt);
+                        return;
+                    }
                     var dialog = AppDialog.Confirm("AI enhancement is off", "Turn it on to use this enhancement.",
                         "Turn on", destructive: false, this.XamlRoot);
                     if (await DialogLease.MainWindow.ShowAsync(dialog, "AI enhancement is off") != ContentDialogResult.Primary)

@@ -56,6 +56,25 @@ public sealed class HotkeyService : IDisposable
     /// <summary>Test seam: whether a hook is still held (HKY-12).</summary>
     internal bool HasHookForTests => Volatile.Read(ref _hook) != null;
 
+    /// <summary>UI-53: whether the global hook is installed and running right now.</summary>
+    internal bool IsHookRunning => Volatile.Read(ref _hook)?.IsRunning == true;
+
+    private bool _hookDead;
+
+    /// <summary>HKY-21: the hook gave up restarting or a start threw; cleared when a hook starts.</summary>
+    internal bool IsHookDead => Volatile.Read(ref _hookDead);
+
+    /// <summary>HKY-21: raised on any thread, under the restart lock, when <see cref="IsHookDead"/> turns true; handlers must not block or await a restart.</summary>
+    internal event Action? HookDied;
+
+    private void MarkHookDead()
+    {
+        if (Volatile.Read(ref _hookDead)) return; // callers hold _restartLock, so check-then-set is safe
+        Volatile.Write(ref _hookDead, true);
+        try { HookDied?.Invoke(); }
+        catch (Exception ex) { Logger.Error(ex, "HookDied subscriber failed"); }
+    }
+
     private DispatcherTimer? _watchdogTimer;
     /// <summary>UTC timestamp of the most recent keyboard event our hook received (key down/up).</summary>
     private DateTime _lastHookEventUtc = DateTime.UtcNow;
@@ -756,6 +775,17 @@ public sealed class HotkeyService : IDisposable
     /// </summary>
     private async Task<bool> StartHookAsync()
     {
+        // HKY-21: a throw usually leaves no hook-ended continuation to recover from, so the hotkey may stay dead.
+        try { return await StartHookCoreAsync().ConfigureAwait(false); }
+        catch
+        {
+            MarkHookDead();
+            throw;
+        }
+    }
+
+    private async Task<bool> StartHookCoreAsync()
+    {
         // Refresh the AltGr verdict per hook lifetime — a user can add a keyboard layout while
         // the app runs, and this is the one place cheap enough to ask (never per keystroke).
         _altGrLayout = KeyboardLayoutProfile.AnyInstalledLayoutUsesAltGr();
@@ -835,6 +865,7 @@ public sealed class HotkeyService : IDisposable
         }
 
         _restartCount = 0; // successful start — reset the counter
+        Volatile.Write(ref _hookDead, false);
         Logger.Information("Global hotkey hook started");
         return true;
     }
@@ -903,6 +934,7 @@ public sealed class HotkeyService : IDisposable
         if (attempt > MaxRestartAttempts)
         {
             Logger.Error("Global hotkey hook restart limit reached ({Max} attempts, reason={Reason}) — giving up. Restart the app to restore hotkey.", MaxRestartAttempts, reason);
+            MarkHookDead();
             return false;
         }
 

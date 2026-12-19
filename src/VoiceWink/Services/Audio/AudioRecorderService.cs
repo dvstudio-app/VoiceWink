@@ -290,6 +290,10 @@ public sealed class AudioRecorderService : IDisposable
     internal CaptureDownsampler? CreateDownsamplerFor(int sourceRate) =>
         _antiAliasEnabled ? new CaptureDownsampler(sourceRate, TargetSampleRate) : null;
 
+    /// <summary>AUD-59: only the capture's own access-denied becomes the "Windows is blocking" error; a file write refused the same way stays generic.</summary>
+    internal static AudioCaptureUnavailableException MicrophoneBlocked(Exception inner) =>
+        new("Windows denied access to the microphone.", inner, accessDenied: true);
+
     // Audio metering
     private readonly object _meterLock = new();
     private float _averagePower = -160f;
@@ -546,6 +550,10 @@ public sealed class AudioRecorderService : IDisposable
                     _captureDevice = null;
                     throw;
                 }
+                catch (Exception ex) when (MicrophoneCheckRecorder.IsAccessDenied(ex))
+                {
+                    throw MicrophoneBlocked(ex); // AUD-59
+                }
 
                 if (_capture == null)
                 {
@@ -653,7 +661,14 @@ public sealed class AudioRecorderService : IDisposable
 
                 Interlocked.Exchange(ref _liveSessionId, session);
                 phaseSw.Restart();
-                _capture.StartRecording();
+                try
+                {
+                    _capture.StartRecording();
+                }
+                catch (Exception ex) when (MicrophoneCheckRecorder.IsAccessDenied(ex))
+                {
+                    throw MicrophoneBlocked(ex); // AUD-59
+                }
                 startCallMs = phaseSw.ElapsedMilliseconds;
                 phaseSw.Restart(); // AUD-11: everything from here to the finally is `tail`.
 
@@ -716,7 +731,7 @@ public sealed class AudioRecorderService : IDisposable
                 if (ex is OperationCanceledException && ct.IsCancellationRequested)
                     Logger.Information("Recording start cancelled ({ErrorType})", ex.GetType().Name);
                 // AUD-35: no microphone is the view-model's one Warning; an Error here was a second Sentry event.
-                else if (ex is AudioCaptureUnavailableException { NoMicrophone: true })
+                else if (ex is AudioCaptureUnavailableException { NoMicrophone: true } or AudioCaptureUnavailableException { AccessDenied: true })
                     Logger.Information("Recording start failed: {Reason}", ex.Message);
                 else
                     Logger.Error(ex, "Failed to start recording");

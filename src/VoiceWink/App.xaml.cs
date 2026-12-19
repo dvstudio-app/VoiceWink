@@ -38,6 +38,8 @@ public partial class App : Application, Services.IAppLifetime
     // GRACEFULLY. Disposing it would silently close the channel and send every uninstall
     // back to killing the app, which is exactly what that card exists to stop.
     private static EventWaitHandle? _uninstallQuitSignal;
+    // REL-67: written in the constructor, so Home can say the previous session ended unexpectedly.
+    private Helpers.UnexpectedExitMarker? _unexpectedExit;
     private const string MutexName = "VoiceWink-SingleInstance-9F3A7B2C";
 
     private VoiceWink.Views.MainWindow? _mainWindow;
@@ -88,6 +90,8 @@ public partial class App : Application, Services.IAppLifetime
     private readonly CancellationTokenSource _trayIconRetryCancel = new();
     // UI-26: read live, because a retry or Explorer's TaskbarCreated can add the icon mid-session.
     private bool TrayIconReady => _trayIcon?.IsCreated == true;
+    // UI-54: built from the settings OnLaunched already resolved, so the hide paths add no lookup.
+    private Helpers.TrayHideNotice? _trayHideNotice;
     // DCT-1: what InitializeDatabase learned, for the Dictionary seed that runs after it — the
     // factory it already resolved (no second service-locator lookup for the same singleton;
     // AGENTS.md) and whether InitializeDatabaseCore CREATED the database this launch (a fresh
@@ -121,6 +125,8 @@ public partial class App : Application, Services.IAppLifetime
     // can leave the window visible independently. Consumed by the post-legal hide path and
     // the What's-new guard so both agree on the same launch-visibility decision.
     private bool _startMinimizedIntentThisLaunch;
+    // UPD-18: What's new held back by a tray start, shown when the user opens the window.
+    private Helpers.DeferredWhatsNew? _deferredWhatsNew;
     private DispatcherTimer? _transcriptionCleanupTimer;
     // Serializes hook restarts triggered by system power/session events so that
     // PowerModeChanged.Resume and SessionSwitch.SessionUnlock firing close together
@@ -387,6 +393,21 @@ public partial class App : Application, Services.IAppLifetime
         // launch.
         Helpers.RestartHandoff.LogLastOutcome(Log.Logger);
 
+        // REL-67: crashes skip ProcessExit and SessionEnded, so only they leave the marker.
+        var unexpectedExit = new Helpers.UnexpectedExitMarker(AppPaths.RootDir, Environment.ProcessId);
+        _unexpectedExit = unexpectedExit;
+        if (unexpectedExit.Start())
+            Log.Warning("The previous VoiceWink session ended unexpectedly");
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => unexpectedExit.ClearRunning();
+        // REL-67: off the UI thread and after the sleep/wake block's 3 s SystemEvents deferral, but not behind the legal gate.
+        // shortcut: a sign-out in the first 3 s leaves a false notice, upgrade if the SystemEvents start-up stall is re-measured away.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(3000);
+            try { Microsoft.Win32.SystemEvents.SessionEnded += (_, _) => unexpectedExit.ClearRunning(); }
+            catch (Exception ex) { Log.Warning(ex, "REL-67: could not subscribe to the end of the Windows session"); }
+        });
+
         // Pin process priority back to Normal + opt out of Windows 11 Efficiency Mode,
         // and install a periodic re-pin watchdog. Live diagnosis showed Windows
         // demotes the dotnet host to IDLE_PRIORITY_CLASS some seconds AFTER our
@@ -404,6 +425,7 @@ public partial class App : Application, Services.IAppLifetime
         // motivated opt-in) get lost racing process termination.
         UnhandledException += (sender, e) =>
         {
+            _unexpectedExit?.NoteCrash();
             Log.Fatal(e.Exception, "WinUI unhandled exception: {Message}", e.Message);
             if (SentryInitializer.IsInitialized)
             {
@@ -416,6 +438,7 @@ public partial class App : Application, Services.IAppLifetime
 
         AppDomain.CurrentDomain.UnhandledException += (sender, e) =>
         {
+            _unexpectedExit?.NoteCrash();
             if (e.ExceptionObject is Exception ex)
             {
                 Log.Fatal(ex, "AppDomain unhandled exception");
@@ -1109,6 +1132,8 @@ public partial class App : Application, Services.IAppLifetime
         services.AddSingleton<ITextLanguageDetector>(_ => new TextLanguageDetector(cause =>
             Log.Warning("Windows' language detector is unavailable ({Cause}); the E-mail / Chat and translation reply-language checks are off for this session", cause)));
         services.AddSingleton<AIEnhancementService>();
+        // UI-53: what dictation needs, read for Home's status line and the tray.
+        services.AddSingleton<Services.DictationReadinessService>();
         // IMG-BG: single-slot coordinator for the background image generation job.
         services.AddSingleton<Services.AIEnhancement.ImageGenerationJobService>();
         services.AddSingleton<PromptDetectionService>();
@@ -1303,13 +1328,21 @@ public partial class App : Application, Services.IAppLifetime
                     AppDefaults.ThemeMode, themeName, ThemeMode.Dark);
             }
 
+            // UI-53: resolved after the settings migrations above, since it builds the model, licence and hotkey services.
+            var readiness = Services.GetRequiredService<Services.DictationReadinessService>();
+            _trayHideNotice = new Helpers.TrayHideNotice(settingsSvc, readiness);
+            // TRN-64 / HKY-21: resolved ONCE, for the restart-offer host below and Home's Restart (no new App.Services lookups).
+            var restartService = Services.GetRequiredService<global::VoiceWink.Services.System.AppRestartService>();
+
             // Create and show main window. LGL-1: legal route is deferred so the
             // license-route + runtime services can't fire before acceptance.
             _mainWindow = new MainWindow(deferLicenseRoute: true, Services.GetRequiredService<LifetimeMetricsService>(),
                 Services.GetRequiredService<ClipboardService>(), Services.GetRequiredService<AIEnhancementService>(),
                 Services.GetRequiredService<Services.Audio.SpeechCutTracker>(),
                 Services.GetRequiredService<Func<Services.Audio.MicrophoneCheckRecorder>>(),
-                Services.GetRequiredService<Services.Licensing.LicenseService>());
+                Services.GetRequiredService<Services.Licensing.LicenseService>(),
+                Services.GetRequiredService<EnhancementViewModel>(),
+                readiness, restartService, _unexpectedExit!);
             MainWindow = _mainWindow;
             MainWindowInstance = _mainWindow;
             // Wire OnboardingCompleted so the wizard's last step triggers gated
@@ -1339,6 +1372,7 @@ public partial class App : Application, Services.IAppLifetime
                     var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_mainWindow);
                     Helpers.NativeInterop.ShowWindow(hwnd, Helpers.NativeInterop.SW_HIDE);
                     Log.Debug("Main window close intercepted — hidden to tray");
+                    OnUserHidToTray();
                     return;
                 }
 
@@ -1358,11 +1392,14 @@ public partial class App : Application, Services.IAppLifetime
             // the onboarded post-legal path proceeds, so a legal decline preserves it.
             var startupSettings = Services.GetRequiredService<SettingsService>();
             var showAfterUpdate = Helpers.UpdateRestartVisibility.ReadShowAfterUpdate(startupSettings);
+            var hiddenAfterUpdate = Helpers.UpdateRestartVisibility.ReadStartHiddenAfterUpdate(startupSettings);
             var startMinimized = Helpers.UpdateRestartVisibility.StartMinimizedIntent(
-                startupSettings.GetBool(AppDefaults.StartMinimized, true), showAfterUpdate);
+                startupSettings.GetBool(AppDefaults.StartMinimized, true), showAfterUpdate, hiddenAfterUpdate);
             _startMinimizedIntentThisLaunch = startMinimized;
             if (showAfterUpdate)
                 Log.Information("Update-restart one-shot present — starting visible for confirmation");
+            else if (hiddenAfterUpdate)
+                Log.Information("Automatic-update one-shot present — starting in the tray");
 
             // Minimize to system tray (tray icon) — no window-visibility side effect.
             SetupMinimizeToTray();
@@ -1383,11 +1420,6 @@ public partial class App : Application, Services.IAppLifetime
 
             var viewModel = Services.GetRequiredService<MainViewModel>();
             InitializeMiniRecorder(viewModel);
-            // TRN-64: the restart-offer host below needs the restart service; resolved ONCE here, beside
-            // the ViewModel it hosts for, rather than per offer (AGENTS.md: no new App.Services
-            // service-locator usages — Codex diff r1).
-            var restartService = Services.GetRequiredService<global::VoiceWink.Services.System.AppRestartService>();
-
             // Image options picker dialog — shown when an image generation prompt has AskImageSize.
             // Reuses the same rich dialog as the redo/regenerate flow: an editable input box
             // pre-filled with the transcribed text, plus provider / model / aspect / size / quality.
@@ -2184,23 +2216,23 @@ public partial class App : Application, Services.IAppLifetime
     /// <summary>
     /// LNC-11: the once-per-session automatic navigation the recording gate requests on the first
     /// blocked press after the free trial ended — the same destination the refusal pill's click
-    /// opens, so both go through <see cref="OpenLicensePageInMainWindow"/>.
+    /// opens, so both go through <see cref="OpenPageInMainWindow"/>.
     /// </summary>
     private void OnOpenLicensePageRequested()
         // The refusal pill is deliberately NOT dismissed on this path (the click path dismisses it):
         // the window jumps under the user's hands, and the pill is what says why.
-        => OpenLicensePageInMainWindow("trial ended — first blocked press this session");
+        => OpenPageInMainWindow("license", "trial ended — first blocked press this session");
 
     /// <summary>
     /// Bring the main window to the front (restoring it from the tray or a minimized state — the
     /// user pressed the hotkey in ANOTHER app, so the window is usually behind or hidden) and land
-    /// on the License page, whose Buy-primary panel carries the transaction. Marshalled to the
+    /// on the page <paramref name="tag"/> names (License, or PILL-11's Models / AI Enhancement). Marshalled to the
     /// main window's UI thread; a refused navigation (onboarding, or an unknown tag — impossible
     /// here) is logged, never thrown. <paramref name="afterNavigation"/> runs ONLY when the
     /// navigation landed — the click path hands in the pill's dismissal, which must not happen
     /// for a navigation the window refused.
     /// </summary>
-    private void OpenLicensePageInMainWindow(string reason, Action? afterNavigation = null)
+    private void OpenPageInMainWindow(string tag, string reason, Action? afterNavigation = null)
     {
         var window = _mainWindow;
         if (window == null || _isQuitting) return;
@@ -2212,18 +2244,18 @@ public partial class App : Application, Services.IAppLifetime
             try
             {
                 RestoreMainWindow();
-                var landed = window.NavigateToPage("license");
-                Log.Information("License page opened from the pill/gate ({Reason}): navigated={Landed}", reason, landed);
+                var landed = window.NavigateToPage(tag);
+                Log.Information("Page {Page} opened from the pill/gate ({Reason}): navigated={Landed}", tag, reason, landed);
                 if (landed)
                     afterNavigation?.Invoke();
             }
             catch (Exception ex)
             {
-                Log.Warning(ex, "Opening the License page ({Reason}) failed", reason);
+                Log.Warning(ex, "Opening page {Page} ({Reason}) failed", tag, reason);
             }
         });
         if (!queued)
-            Log.Warning("Opening the License page ({Reason}) could not be queued — dispatcher shutting down", reason);
+            Log.Warning("Opening page {Page} ({Reason}) could not be queued — dispatcher shutting down", tag, reason);
     }
 
     private void OnMiniRecorderDownloadProgressUpdated(double progress, string modelName)
@@ -2245,10 +2277,21 @@ public partial class App : Application, Services.IAppLifetime
         {
             var controller = _pillController;
             if (controller == null) return;
-            switch (controller.MessageActionFor(handle))
+            var action = controller.MessageActionFor(handle);
+            switch (action)
             {
                 case PillMessageAction.OpenLicensePage:
-                    OpenLicensePageInMainWindow("pill clicked", afterNavigation: () => controller.Dismiss(handle));
+                    OpenPageInMainWindow("license", "pill clicked", afterNavigation: () => controller.Dismiss(handle));
+                    break;
+                case PillMessageAction.OpenModelsPage:
+                case PillMessageAction.OpenEnhancementPage:
+                    // PILL-11: these pills can be timed (Warning), where Dismiss does nothing, so the handle-scoped clear.
+                    OpenPageInMainWindow(action == PillMessageAction.OpenModelsPage ? "models" : "enhancement", "pill clicked", afterNavigation: () => controller.ClearByHandle(handle));
+                    break;
+                case PillMessageAction.OpenMicrophonePrivacySettings:
+                    // AUD-59: the pill is cleared only once Windows' privacy page opened.
+                    if (Helpers.ShellLink.TryOpen(Helpers.MicrophoneCheckText.PrivacySettingsUri))
+                        controller.ClearByHandle(handle);
                     break;
                 case PillMessageAction.CopyEnhancedText:
                     // LAI-32: Dismiss is a no-op on a timed pill, so the offer is cleared before the copy publishes its own line.
@@ -2613,15 +2656,15 @@ public partial class App : Application, Services.IAppLifetime
     /// <summary>
     /// REL-4: after an update, show the "What's new" dialog once. Called from
     /// <see cref="StartGatedRuntimeServices"/> so it runs behind the LGL-1 legal/onboarding gate.
-    /// Seeds the last-seen marker on a fresh install (no dialog) and suppresses the auto-show when
-    /// starting minimized (the Settings → About "What's new" row remains available). Fire-and-forget
-    /// and fully guarded so it can never crash startup.
+    /// Seeds the last-seen marker on a fresh install (no dialog); a minimized start defers the
+    /// dialog to the user's next opening of the window (UPD-18). Fully guarded so it can never
+    /// crash startup. Returns true once nothing is left to show.
     /// </summary>
-    private async Task MaybeShowWhatsNewAsync()
+    private async Task<bool> MaybeShowWhatsNewAsync(bool openedByUser = false)
     {
         try
         {
-            if (_isQuitting) return;
+            if (_isQuitting) return false;
 
             var settings = Services.GetRequiredService<global::VoiceWink.Services.System.SettingsService>();
             var current = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.0.0";
@@ -2631,17 +2674,18 @@ public partial class App : Application, Services.IAppLifetime
             if (string.IsNullOrWhiteSpace(lastSeen))
             {
                 settings.SetString(AppDefaults.LastSeenChangelogVersion, current);
-                return;
+                return true;
             }
 
-            if (!global::VoiceWink.Services.Support.ChangelogVersion.IsNewer(current, lastSeen)) return;
+            if (!global::VoiceWink.Services.Support.ChangelogVersion.IsNewer(current, lastSeen)) return true;
 
-            // Don't pop a modal over a hidden / tray start — the user sees it on the next
-            // visible launch (deliberate deferral: the marker below is NOT advanced) or from
-            // the About page. Guards on the launch's EFFECTIVE intent (UPD-3c), not the raw
-            // StartMinimized setting — a post-update visible restart passes and gets the
-            // dialog as its confirmation.
-            if (_startMinimizedIntentThisLaunch) return;
+            // Don't pop a modal over a hidden / tray start (UPD-3c's effective intent, which an
+            // automatic update's restart sets — UPD-18): show it when the user opens the window.
+            if (_startMinimizedIntentThisLaunch && !openedByUser)
+            {
+                ArmDeferredWhatsNew();
+                return false;
+            }
 
             var parser = Services.GetRequiredService<global::VoiceWink.Services.Support.ChangelogParser>();
             // treatUnreleasedAs: an un-rolled [Unreleased] block in the bundled changelog IS
@@ -2653,16 +2697,18 @@ public partial class App : Application, Services.IAppLifetime
                 // Nothing to render (unbundled changelog / no matching entries) — still advance the
                 // marker so we don't re-evaluate every launch.
                 settings.SetString(AppDefaults.LastSeenChangelogVersion, current);
-                return;
+                return true;
             }
 
             await WaitForXamlRootAsync();
-            if (_isQuitting) return;
-            if (_mainWindow?.Content is not FrameworkElement root || root.XamlRoot is null) return;
+            if (_isQuitting) return false;
+            if (_mainWindow?.Content is not FrameworkElement root || root.XamlRoot is null) return false;
+            // UPD-18: the window may have been hidden again, or setup opened, while the root settled.
+            if (openedByUser && (!_mainWindow.IsOnScreen() || _mainWindow.IsOnboarding)) return false;
 
-            // UI-5: a picker already up defers the dialog to the next launch — the marker is not advanced.
+            // UI-5: a picker already up defers the dialog (the next opening, or the next launch) — the marker is not advanced.
             using var slot = Helpers.DialogLease.MainWindow.TryAcquire("Post-update What's new");
-            if (slot is null) return;
+            if (slot is null) return false;
 
             var dialog = new Views.Dialogs.WhatsNewDialog(entries, $"VoiceWink was updated to v{current}.")
             {
@@ -2670,12 +2716,46 @@ public partial class App : Application, Services.IAppLifetime
             };
             // Advance the marker regardless of how the dialog is dismissed — the user has seen it.
             settings.SetString(AppDefaults.LastSeenChangelogVersion, current);
-            await dialog.ShowAsync();
+            try
+            {
+                await dialog.ShowAsync();
+            }
+            catch
+            {
+                // UPD-18: a dialog that never showed was not seen, so the next opening retries it.
+                settings.SetString(AppDefaults.LastSeenChangelogVersion, lastSeen);
+                throw;
+            }
+            return true;
         }
         catch (Exception ex)
         {
             Log.Warning(ex, "What's-new dialog failed (non-fatal)");
+            return false;
         }
+    }
+
+    /// <summary>UPD-18: watch the main window's activations once, so the held-back What's new shows when the user opens it.</summary>
+    private void ArmDeferredWhatsNew()
+    {
+        if (_mainWindow is null) return;
+        if (_deferredWhatsNew is null)
+        {
+            var window = _mainWindow;
+            _deferredWhatsNew = new Helpers.DeferredWhatsNew(
+                window.IsOnScreen, () => window.IsOnboarding, () => _isQuitting,
+                () => MaybeShowWhatsNewAsync(openedByUser: true));
+            window.Activated += (_, e) =>
+            {
+                if (e.WindowActivationState == WindowActivationState.Deactivated || _deferredWhatsNew?.IsArmed != true) return;
+                // Next dispatcher turn: the restore that raised this event has finished showing the window.
+                window.DispatcherQueue.TryEnqueue(() => _ = _deferredWhatsNew.OnActivatedAsync());
+            };
+        }
+        _deferredWhatsNew.Arm();
+        // One check after the launch's hide: a tray that failed to start leaves the window open with no new activation.
+        _mainWindow.DispatcherQueue.TryEnqueue(() => _ = _deferredWhatsNew.OnActivatedAsync());
+        Log.Information("What's new deferred until the main window is opened");
     }
 
     /// <summary>LAI-30: What's new first, so it has released the dialog slot; then the retired-model switch offer, which decides for itself.</summary>
@@ -3138,6 +3218,7 @@ public partial class App : Application, Services.IAppLifetime
 
                     Helpers.NativeInterop.ShowWindow(hwnd, Helpers.NativeInterop.SW_HIDE);
                     Log.Debug("Main window minimized to tray");
+                    OnUserHidToTray();
                 }
             }
             catch (Exception ex)
@@ -4890,6 +4971,10 @@ public partial class App : Application, Services.IAppLifetime
             Helpers.NativeInterop.ShowWindow(hwnd, Helpers.NativeInterop.SW_SHOW);
 
         ForceWindowToForeground(hwnd);
+
+        // UPD-18: the tray menu's right-click already activated the hidden window, so this show may raise no Activated.
+        if (_deferredWhatsNew is { IsArmed: true } deferred)
+            _mainWindow.DispatcherQueue.TryEnqueue(() => _ = deferred.OnActivatedAsync());
     }
 
     /// <summary>
@@ -5118,6 +5203,26 @@ public partial class App : Application, Services.IAppLifetime
         _quitWaitInProgress = false;
     }
 
+    // UI-54: a user-driven hide (close, or minimize with Minimize to Tray on); the start-minimized hide is not one.
+    // shortcut: the tooltip refreshes only at setup and on each hide, so a hotkey changed in Settings shows there after the next hide; add a settings-change hook if that matters.
+    private void OnUserHidToTray()
+    {
+        var icon = _trayIcon;
+        if (icon is null || _trayHideNotice is null) return;
+        try
+        {
+            icon.ToolTipText = _trayHideNotice.ToolTip();
+            // UI-54: the first hide says where the app went and how to dictate.
+            if (_trayHideNotice.TryShowFirstHide(message => icon.ShowNotification(Helpers.TrayHideNotice.Title, message)))
+                Log.Information("Tray hide notice shown");
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Tray hide notice failed");
+        }
+    }
+
+    /// <summary>
     /// System tray icon setup.
     /// Uses H.NotifyIcon.WinUI with PopupActivation mode (not SecondWindow — known buggy).
     /// </summary>
@@ -5126,7 +5231,7 @@ public partial class App : Application, Services.IAppLifetime
         try
         {
             _trayIcon = new H.NotifyIcon.TaskbarIcon();
-            _trayIcon.ToolTipText = "VoiceWink";
+            _trayIcon.ToolTipText = _trayHideNotice?.ToolTip() ?? Helpers.TrayHideNotice.Title;
 
             // Load tray icon from Assets
             var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "trayicon.ico");
@@ -5240,6 +5345,8 @@ public partial class App : Application, Services.IAppLifetime
 
             // UI-26: a refused add keeps the icon, so a retry or H.NotifyIcon's TaskbarCreated handler adds it later.
             var icon = _trayIcon;
+            // UI-53: the tooltip follows Home's status and the first speech model's arrival shows one notification.
+            if (_mainWindow is { } window) _trayHideNotice?.Follow(() => _trayIcon, window.DispatcherQueue);
             // UI-26: false, because the library's default sets Efficiency Mode and IDLE priority, which the app opts out of.
             _ = TrayIconRegistration.RegisterAsync(
                 () => icon.ForceCreate(enablesEfficiencyMode: false), Task.Delay, _trayIconRetryCancel.Token);
@@ -5491,6 +5598,8 @@ public partial class App : Application, Services.IAppLifetime
             disposable.Dispose();
         }
 
+        // REL-67: before the mutex goes, or a successor taking it would read this clean exit as a crash.
+        _unexpectedExit?.ClearRunning();
         try { _singleInstanceMutex?.ReleaseMutex(); } catch { /* not owned */ }
         _singleInstanceMutex?.Dispose();
 
