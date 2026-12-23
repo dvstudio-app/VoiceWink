@@ -243,12 +243,12 @@ public sealed class ParakeetTranscriptionService : INoSpeechAwareTranscriber, ID
 
     /// <summary>TRN-72: the ordinary entry, reporting the share of the audio decoded after each chunk.</summary>
     public async Task<string> TranscribeAsync(string audioFilePath, string? language, Models.TranscriptionHints? hints,
-        bool diarize, IProgress<double> progress, CancellationToken ct)
+        bool diarize, string? modelName, IProgress<double> progress, CancellationToken ct) // TRN-118: one Parakeet model, so the name cannot differ
         => (await TranscribeRestartingEngineOnceAsync(audioFilePath, noSpeechSuspected: false, ct, progress).ConfigureAwait(false)).Text;
 
     /// <summary>TRN-96b: the ordinary entry, with the count of chunks it lost (<see cref="IDecodeLossReportingTranscriber"/>).</summary>
-    public Task<TranscriptionDecode> TranscribeReportingLossAsync(string audioFilePath, CancellationToken ct)
-        => TranscribeRestartingEngineOnceAsync(audioFilePath, noSpeechSuspected: false, ct);
+    public Task<TranscriptionDecode> TranscribeReportingLossAsync(string audioFilePath, CancellationToken ct, IProgress<double>? progress = null)
+        => TranscribeRestartingEngineOnceAsync(audioFilePath, noSpeechSuspected: false, ct, progress);
 
     /// <summary>AUD-36: the gate-blocked entry (<see cref="INoSpeechAwareTranscriber"/>) — the same
     /// decode, with emptiness read as the audio's answer: the TRN-50 CPU re-decode is withheld

@@ -36,7 +36,8 @@ namespace VoiceWink.Helpers;
 /// </summary>
 internal sealed record WhisperDecodeSettings
 {
-    /// <summary>Do not use the previous window's transcription as the decoder's prompt.</summary>
+    /// <summary><c>WithNoContext()</c>: clears earlier text at the start of a decode only. TRN-122: while no prompt is set,
+    /// <c>BuildProcessor</c> also sends <c>WithMaxLastTextTokens(0)</c>, so no window's text prompts the next.</summary>
     public bool NoContext { get; init; } = true;
 
     /// <summary>

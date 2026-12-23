@@ -157,7 +157,8 @@ public sealed class VoiceActivityDetectionService : IDisposable, IAsyncDisposabl
     /// propagates (pipeline cancel semantics); any other failure returns
     /// <see cref="NoSpeechVerdict.Unavailable"/> so the caller falls back to the RMS gate.
     /// </summary>
-    public async Task<NoSpeechVerdict> EvaluateAsync(string wavPath, CancellationToken ct = default)
+    /// <param name="logPrefix">Put before the lines the exposure tally counts, for audio that is not a dictation's (ENH-50b).</param>
+    public async Task<NoSpeechVerdict> EvaluateAsync(string wavPath, CancellationToken ct = default, string logPrefix = "")
     {
         if (!_featureEnabled)
         {
@@ -175,21 +176,14 @@ public sealed class VoiceActivityDetectionService : IDisposable, IAsyncDisposabl
             // need proof the disabled branch RAN. "No VAD gate: lines" is equally satisfied
             // by nobody having dictated. The string must NOT contain "VAD gate:" — the
             // tally counts those as gated recordings (scripts/rel15-tally.ps1).
-            Logger.Information("VAD disabled by build - RMS fallback for this recording");
+            Logger.Information(logPrefix + "VAD disabled by build - RMS fallback for this recording");
             return NoSpeechVerdict.Unavailable;
         }
 
         await _lock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_disposed) return NoSpeechVerdict.Unavailable;
-
-            if (DetectSpeechOverride == null)
-            {
-                if (_unavailable) return NoSpeechVerdict.Unavailable;
-                if (_processor == null && !await Task.Run(TryInitialize, ct).ConfigureAwait(false))
-                    return NoSpeechVerdict.Unavailable;
-            }
+            if (!await EnsureReadyAsync(ct).ConfigureAwait(false)) return NoSpeechVerdict.Unavailable;
 
             // AUD-24: condition the gate's INPUT COPY — Silero measurably collapses on quiet raw
             // audio (five real recordings at zero segments across the whole threshold range), and
@@ -213,9 +207,7 @@ public sealed class VoiceActivityDetectionService : IDisposable, IAsyncDisposabl
                 // wrapper's WAV parse + native evaluation (REL-15 field observability:
                 // the single-threaded gate's cost must be visible in logs).
                 var detectTimer = global::System.Diagnostics.Stopwatch.StartNew();
-                segments = DetectSpeechOverride != null
-                    ? await DetectSpeechOverride(stream, ct).ConfigureAwait(false)
-                    : await _processor!.DetectSpeechAsync(stream, ct).ConfigureAwait(false);
+                segments = await DetectAsync(stream, ct).ConfigureAwait(false);
                 detectTimer.Stop();
                 detectMs = detectTimer.ElapsedMilliseconds;
             }
@@ -244,9 +236,7 @@ public sealed class VoiceActivityDetectionService : IDisposable, IAsyncDisposabl
                 var opinionTimer = global::System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    var opinion = SecondOpinionOverride != null
-                        ? SecondOpinionOverride(conditioned, ct)
-                        : RunSherpaSecondOpinion(conditioned, ct);
+                    var opinion = SecondOpinion(conditioned, ct);
                     opinionTimer.Stop();
                     if (opinion.Outcome == VadSegmentationOutcome.Ok)
                     {
@@ -290,7 +280,7 @@ public sealed class VoiceActivityDetectionService : IDisposable, IAsyncDisposabl
             // secondOpinion sits BEFORE the gain token: the UAT plan's prose pins that this line
             // "ends with `input gain N dB`", and the segment count stays the GGML count on a
             // rescued verdict — the token beside it carries the attribution.
-            Logger.Information("VAD gate: {Outcome} ({SegmentCount} speech segments, {DurationMs} ms, secondOpinion {SecondOpinion}, input gain {GainDb} dB)",
+            Logger.Information(logPrefix + "VAD gate: {Outcome} ({SegmentCount} speech segments, {DurationMs} ms, secondOpinion {SecondOpinion}, input gain {GainDb} dB)",
                 isNoSpeech ? "no speech" : "speech detected", segments.Count, detectMs, secondOpinion, (int)global::System.Math.Round(inputGainDb));
             return isNoSpeech ? NoSpeechVerdict.NoSpeech : NoSpeechVerdict.SpeechDetected;
         }
@@ -309,6 +299,55 @@ public sealed class VoiceActivityDetectionService : IDisposable, IAsyncDisposabl
             _lock.Release();
         }
     }
+
+    /// <summary>TRN-123: true only when both detectors ran on these WAV bytes and neither found any speech; every failure is false.</summary>
+    internal async Task<bool> HearsNothingAsync(byte[] wavBytes, CancellationToken ct)
+    {
+        if (!_featureEnabled) return false;
+
+        await _lock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!await EnsureReadyAsync(ct).ConfigureAwait(false)) return false;
+
+            var conditioned = VadInputConditioning.ConditionCopy(
+                wavBytes, VadInputConditioning.DecideGainDb(WavLevelAnalyzer.Measure(wavBytes)));
+            var stream = new MemoryStream(conditioned, writable: false);
+            await using (stream.ConfigureAwait(false))
+            {
+                if ((await DetectAsync(stream, ct).ConfigureAwait(false)).Count > 0) return false;
+            }
+
+            ct.ThrowIfCancellationRequested();
+            var opinion = SecondOpinion(conditioned, ct);
+            return opinion is { Outcome: VadSegmentationOutcome.Ok, Segments.Count: 0 };
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logger.Write(Helpers.SessionErrorBudget.LevelFor("vad-silent-end:" + ex.GetType().Name), ex,
+                "Silent-end check failed ({ExType})", ex.GetType().Name);
+            return false;
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <summary>Caller holds <see cref="_lock"/>. False when detection cannot run.</summary>
+    private async Task<bool> EnsureReadyAsync(CancellationToken ct)
+    {
+        if (_disposed) return false;
+        if (DetectSpeechOverride != null) return true;
+        return !_unavailable && (_processor != null || await Task.Run(TryInitialize, ct).ConfigureAwait(false));
+    }
+
+    /// <summary>Caller holds <see cref="_lock"/> and has checked <see cref="EnsureReadyAsync"/>.</summary>
+    private Task<IReadOnlyList<VadSegmentData>> DetectAsync(Stream wav, CancellationToken ct)
+        => DetectSpeechOverride != null ? DetectSpeechOverride(wav, ct) : _processor!.DetectSpeechAsync(wav, ct);
+
+    private SherpaSecondOpinion SecondOpinion(byte[] conditionedWav, CancellationToken ct)
+        => SecondOpinionOverride != null ? SecondOpinionOverride(conditionedWav, ct) : RunSherpaSecondOpinion(conditionedWav, ct);
 
     /// <summary>
     /// AUD-28: the production second opinion — parse the conditioned bytes, run

@@ -35,6 +35,9 @@ public sealed class AIEnhancementService
     /// </summary>
     internal static readonly TimeSpan LocalServerEnhancementTimeout = TimeSpan.FromSeconds(110);
 
+    /// <summary>TRN-115: a file transcript's own limit, on every provider: no paste waits for it, and a long rewrite cannot be written in 60 s. Below the clients' 5 minutes.</summary>
+    internal static readonly TimeSpan FileTranscriptTimeout = TimeSpan.FromMinutes(4);
+
     /// <summary>
     /// LAI-8: the pill reason when a user-run server refuses the connection — the model-list
     /// message (<see cref="LocalServerUnreachableMessage"/>) does not fit the 26-unit reason budget
@@ -59,6 +62,12 @@ public sealed class AIEnhancementService
     /// <summary>Whether the container supplied the detector; a missing registration would switch the
     /// language rule off silently.</summary>
     internal bool HasLanguageDetector => _languageDetector is not null;
+
+    /// <summary>ENH-56: the refusals only the AI Enhancement page can fix; <see cref="Helpers.PillPageLink"/> links their pills to it.</summary>
+    internal const string NoModelMessage = "No AI model selected";
+    internal const string ModelUnusableMessage = "Model unusable";
+    internal const string ModelResetMessage = "Model unusable; reset";
+    internal const string NoKeyMessage = "No API key";
 
     /// <summary>LAI-15: the most recent memory-state line's background write, so tests can await it.</summary>
     internal Task? LastMemoryStateLog { get; private set; }
@@ -269,10 +278,37 @@ public sealed class AIEnhancementService
     /// </summary>
     private void ThrowIfOffline(AIProviderConfig config)
     {
+        ThrowIfLocalOnly(config.Provider);
         if (Uri.TryCreate(config.GetBaseUrl(), UriKind.Absolute, out var uri) && uri.IsLoopback)
             return;
         if (!_networkAvailable())
             throw new HttpRequestException("No network connection");
+    }
+
+    /// <summary>PRV-7: whether the Local only switch refuses this provider now.</summary>
+    internal bool IsBlockedByLocalOnly(AIProvider provider)
+        => Helpers.LocalOnlyMode.IsOn(_settings) && Helpers.LocalOnlyMode.BlocksProvider(provider,
+            provider == AIProvider.LocalServer
+                ? LocalServerEndpoints.EffectiveBaseUrl(
+                    LocalServerEndpoints.ParseApi(_settings.GetString(AppDefaults.LocalServerApiSetting, LocalServerEndpoints.OllamaToken)),
+                    _settings.GetString($"{AppDefaults.AiBaseUrlPrefix}{provider.ToString().ToLowerInvariant()}", ""))
+                : null);
+
+    /// <summary>PRV-7: the same question for the prompt a dictation would run, a model Ollama runs in its cloud included (UI-55).</summary>
+    internal bool IsBlockedByLocalOnly(Helpers.PromptRoute route)
+    {
+        var provider = route.ProviderOverride ?? (route.IsImage ? SelectedImageProvider : SelectedProvider);
+        if (IsBlockedByLocalOnly(provider)) return true;
+        // shortcut: judges the name only, a cloud model renamed in Ollama needs the server's own answer (LocalServerClient).
+        return provider == AIProvider.LocalServer && !route.IsImage && Helpers.LocalOnlyMode.IsOn(_settings)
+            && Helpers.LocalOnlyMode.IsForwardedName(
+                string.IsNullOrWhiteSpace(route.ModelOverride) ? TextModelFor(provider) : route.ModelOverride);
+    }
+
+    private void ThrowIfLocalOnly(AIProvider provider)
+    {
+        if (IsBlockedByLocalOnly(provider))
+            throw new Helpers.LocalOnlyException();
     }
 
     public bool IsEnabled
@@ -883,6 +919,7 @@ public sealed class AIEnhancementService
     }
 
     private Task? _imageCapabilityHydration;
+    private bool _imageHydrationRefusedByLocalOnly;
 
     /// <summary>
     /// Ensure an OpenRouter capability snapshot exists before a generation reads it.
@@ -917,6 +954,9 @@ public sealed class AIEnhancementService
         {
             // A completed attempt is not retried within the session: a provider outage must not
             // add a fetch to every generation. The next successful model refresh still populates.
+            // PRV-7: a refusal by Local only is not an outage, so it is tried again.
+            if (_imageHydrationRefusedByLocalOnly && _imageCapabilityHydration is { IsCompleted: true })
+                _imageCapabilityHydration = null;
             _imageCapabilityHydration ??= HydrateImageCapabilitiesAsync(ct);
             return _imageCapabilityHydration;
         }
@@ -936,6 +976,7 @@ public sealed class AIEnhancementService
             Logger.Warning("Image capability hydration failed: {ErrorType}: {ErrorMessage}",
                 ex.GetType().Name, ex.Message);
         }
+        _imageHydrationRefusedByLocalOnly = IsBlockedByLocalOnly(AIProvider.OpenRouter);
     }
 
     /// <summary>
@@ -1154,6 +1195,28 @@ public sealed class AIEnhancementService
 
     public async Task<string> EnhanceAsync(string transcribedText, CustomPrompt? prompt = null, IReadOnlyList<string>? vocabularyTerms = null, CancellationToken ct = default)
     {
+        // PRV-7: first, so a missing model or key never hides the refusal.
+        ThrowIfLocalOnly(ParseProviderOverride(prompt?.ProviderOverride) ?? SelectedProvider);
+        var model = ResolveModel(prompt);
+        ThrowIfModelUnusable(prompt, model);
+
+        prompt ??= PredefinedPrompts.Default;
+        var provider = ParseProviderOverride(prompt.ProviderOverride) ?? SelectedProvider;
+        return await EnhanceCoreAsync(transcribedText, prompt, model, provider, vocabularyTerms, EnhancementUse.Dictation, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>TRN-115: one run on a file transcript, on the provider and model its caller resolved with <see cref="EffectiveTextProvider"/> and <see cref="ResolveModelForPrompt"/>.</summary>
+    internal async Task<string> EnhanceTranscriptAsync(string text, CustomPrompt prompt, string modelId,
+        IReadOnlyList<string>? vocabularyTerms, AIProvider provider, CancellationToken ct)
+    {
+        ThrowIfLocalOnly(provider);
+        ThrowIfModelUnusable(prompt, modelId);
+        return await EnhanceCoreAsync(text, prompt, modelId, provider, vocabularyTerms, EnhancementUse.File, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Refuses a missing model and one that cannot chat, before anything is sent.</summary>
+    private void ThrowIfModelUnusable(CustomPrompt? prompt, string model)
+    {
         // ENH-12: model-configuration failures THROW instead of silently returning the input.
         // The 2026-07-30 incident: a blocklisted model selection was refused here, the self-heal
         // wiped it, and 13 minutes of dictations pasted raw while the caller logged "Transcription
@@ -1163,11 +1226,10 @@ public sealed class AIEnhancementService
         // stores the [Enhancement failed] marker, and the pill states the cause. Messages are
         // composition-safe app copy — ComposeFallbackFailureStatus renders "{reason} — {outcome}"
         // with the outcome never truncated, leaving a 26-unit worst-case reason budget.
-        var model = ResolveModel(prompt);
         if (string.IsNullOrWhiteSpace(model))
         {
             Logger.Warning("AI Enhancement skipped: no model selected for {Provider}", SelectedProvider);
-            throw new InvalidOperationException("No AI model selected");
+            throw new InvalidOperationException(NoModelMessage);
         }
 
         // Guard against stale settings pointing to non-chat models (e.g. classifiers, TTS)
@@ -1188,24 +1250,25 @@ public sealed class AIEnhancementService
             // Source-neutral copy on the non-global branch: it covers BOTH a prompt ModelOverride
             // and a provider-only override resolving that provider's persisted model — naming
             // "this prompt" would be wrong for the latter (Codex plan review R2).
-            throw new InvalidOperationException(fromGlobalSelection ? "Model unusable; reset" : "Model unusable");
+            throw new InvalidOperationException(fromGlobalSelection ? ModelResetMessage : ModelUnusableMessage);
         }
-
-        prompt ??= PredefinedPrompts.Default;
-        var provider = ParseProviderOverride(prompt.ProviderOverride) ?? SelectedProvider;
-        return await EnhanceCoreAsync(transcribedText, prompt, model, provider, vocabularyTerms, redo: false, ct).ConfigureAwait(false);
     }
 
     /// <summary>ENH-36 the one enhancement call behind the dictation and redo paths; failures are logged by the caller, which also sees the failures around this call (ENH-42).</summary>
     private async Task<string> EnhanceCoreAsync(string transcribedText, CustomPrompt prompt, string model,
-        AIProvider provider, IReadOnlyList<string>? vocabularyTerms, bool redo, CancellationToken ct)
+        AIProvider provider, IReadOnlyList<string>? vocabularyTerms, EnhancementUse use, CancellationToken ct)
     {
+        ThrowIfLocalOnly(provider);
         // Both wire messages come from the single composition site (PromptComposition over
         // AIPrompts). Pinned by captured-request parity rows in AIEnhancementServiceTests.
         var (systemPrompt, userPrompt) = Helpers.PromptComposition.Compose(
             prompt, transcribedText, vocabularyTerms);
         var title = global::VoiceWink.Helpers.LogValueSanitizer.SingleLine(prompt.Title);
-        if (redo)
+        if (use == EnhancementUse.Try)
+            Logger.Information("AI Enhancement (try): provider={Provider}, model={Model} userTerm={Prompt}", provider, model, title);
+        else if (use == EnhancementUse.File)
+            Logger.Information("AI Enhancement (file): provider={Provider}, model={Model} userTerm={Prompt}", provider, model, title);
+        else if (use == EnhancementUse.Redo)
             Logger.Information("AI Enhancement (redo): provider={Provider}, model={Model} userTerm={Prompt}", provider, model, title);
         else
             Logger.Information("AI Enhancement: provider={Provider}, model={Model} userTerm={Prompt}", provider, model, title);
@@ -1216,24 +1279,34 @@ public sealed class AIEnhancementService
         // unused. No-op for the five providers that publish no ceiling, and for a slice already held.
         await EnsureTokenCeilingsAsync(provider, ct).ConfigureAwait(false);
 
-        var traceLabel = redo ? "enhancement (redo)" : "enhancement";
+        var (traceLabel, traceOp, traceOutputOp) = use switch
+        {
+            EnhancementUse.Try => ("enhancement (try)", Helpers.PromptTraceOp.EnhancementTry, Helpers.PromptTraceOp.EnhancementTryOutput),
+            EnhancementUse.Redo => ("enhancement (redo)", Helpers.PromptTraceOp.TextEnhancement, Helpers.PromptTraceOp.EnhancementOutput),
+            EnhancementUse.File => ("enhancement (file)", Helpers.PromptTraceOp.TextEnhancement, Helpers.PromptTraceOp.EnhancementOutput),
+            _ => ("enhancement", Helpers.PromptTraceOp.TextEnhancement, Helpers.PromptTraceOp.EnhancementOutput),
+        };
         try
         {
             var config = BuildConfig(model, provider, prompt.ReasoningOverride);
+            // ENH-56: refused here because a provider's own answer to an empty key can be prose that names no key problem.
+            if (string.IsNullOrEmpty(config.ApiKey) && RequiresApiKey(provider))
+                throw new InvalidOperationException(NoKeyMessage);
             config.LocalRequest = new Helpers.LocalRequestHints(Helpers.LocalPromptClassifier.Classify(prompt), transcribedText);
+            config.RefuseIfTooLong = use == EnhancementUse.File;
             // Trace moved after BuildConfig (ENH-8) so the entry can carry the RESOLVED
             // reasoning directive; a BuildConfig throw (rare) now skips the entry.
-            Helpers.PromptTraceLog.WriteSections(Helpers.PromptTraceOp.TextEnhancement,
+            Helpers.PromptTraceLog.WriteSections(traceOp,
                 new Helpers.TraceMeta(Provider: provider.ToString(), Model: model),
                 $"{traceLabel} · {provider} · {model} · {prompt.Title}",
                 ("SYSTEM", systemPrompt),
                 ("USER", userPrompt),
                 ("REASONING", config.Reasoning.Describe()));
             ThrowIfOffline(config);
-            var enhanced = await CallProviderWithDeadlineAsync(config, systemPrompt, userPrompt, ct).ConfigureAwait(false);
+            var enhanced = await CallProviderWithDeadlineAsync(config, systemPrompt, userPrompt, use, ct).ConfigureAwait(false);
             // RAW provider output, before AIEnhancementOutputFilter — the trace records
             // provider-boundary truth on both directions of the wire.
-            Helpers.PromptTraceLog.WriteOutput(Helpers.PromptTraceOp.EnhancementOutput,
+            Helpers.PromptTraceLog.WriteOutput(traceOutputOp,
                 new Helpers.TraceMeta(Provider: provider.ToString(), Model: model),
                 $"{traceLabel} output · {provider} · {model} · {prompt.Title}",
                 enhanced);
@@ -1249,17 +1322,24 @@ public sealed class AIEnhancementService
             if (string.IsNullOrWhiteSpace(filtered))
             {
                 // ENH-57: an empty reply is a failed rewrite, so the fallback pill shows and Enter is held (PST-26).
-                Logger.Warning("AI enhancement not used: the {Provider} reply was empty after filtering; the transcription was used unchanged", provider);
+                if (use is EnhancementUse.Try or EnhancementUse.File)
+                    Logger.Warning("Enhancement {Use:l} refused: the {Provider} reply was empty after filtering", OutsideDictation(use), provider);
+                else
+                    Logger.Warning("AI enhancement not used: the {Provider} reply was empty after filtering; the transcription was used unchanged", provider);
                 throw new InvalidOperationException(Helpers.LocalOutputGuard.RefusedReason);
             }
-            ThrowIfOutputRefused(provider, prompt, transcribedText, filtered);
+            ThrowIfOutputRefused(provider, prompt, transcribedText, filtered, use);
             return filtered;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Caller-requested cancel (stop-button skip / pipeline supersede) — a
             // deliberate user action, not a defect, so never an Error (ENH-3).
-            if (redo)
+            if (use == EnhancementUse.Try)
+                Logger.Information("AI Enhancement (try) cancelled");
+            else if (use == EnhancementUse.File)
+                Logger.Information("AI Enhancement (file) cancelled");
+            else if (use == EnhancementUse.Redo)
                 Logger.Information("AI Enhancement (redo) cancelled");
             else
                 Logger.Information("AI Enhancement cancelled");
@@ -1335,6 +1415,7 @@ public sealed class AIEnhancementService
             ApiKey = apiKey,
             BaseUrl = baseUrl,
             Reasoning = reasoning,
+            LocalOnly = () => Helpers.LocalOnlyMode.IsOn(_settings),
             LocalApi = provider == AIProvider.LocalServer
                 ? LocalServerEndpoints.ParseApi(_settings.GetString(AppDefaults.LocalServerApiSetting, LocalServerEndpoints.OllamaToken))
                 : LocalServerApi.Ollama,
@@ -1359,10 +1440,12 @@ public sealed class AIEnhancementService
     /// catch-Exception branches (Error log → Sentry) free of stray OCEs.
     /// TimeoutException is already in the provider-shaped Warning set everywhere.
     /// </summary>
-    private async Task<string> CallProviderWithDeadlineAsync(AIProviderConfig config, string systemPrompt, string userText, CancellationToken ct)
+    private async Task<string> CallProviderWithDeadlineAsync(AIProviderConfig config, string systemPrompt, string userText,
+        EnhancementUse use, CancellationToken ct)
     {
         using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadlineCts.CancelAfter(config.Provider == AIProvider.LocalServer ? _localServerEnhancementTimeout : _enhancementTimeout);
+        deadlineCts.CancelAfter(use == EnhancementUse.File ? FileTranscriptTimeout
+            : config.Provider == AIProvider.LocalServer ? _localServerEnhancementTimeout : _enhancementTimeout);
         // LAI-15: a local provider streams its reply under these clocks, inside the deadline above.
         var local = config.Provider is AIProvider.LocalServer or AIProvider.OnThisPc;
         if (local)
@@ -1377,6 +1460,9 @@ public sealed class AIEnhancementService
         var elapsed = global::System.Diagnostics.Stopwatch.StartNew();
         try
         {
+            // These two write a timing line of their own (EnhancementTry): the shared one is read as a dictation's.
+            if (use is EnhancementUse.Try or EnhancementUse.File)
+                return await CallProviderAsync(config, systemPrompt, userText, deadlineCts.Token).ConfigureAwait(false);
             return await Helpers.OperationTiming.TimeEnhancementAsync(
                 config.Provider.ToString(), config.ModelName, userText.Length,
                 () => CallProviderAsync(config, systemPrompt, userText, deadlineCts.Token), ct, config.ReplyProgress).ConfigureAwait(false);
@@ -1565,7 +1651,7 @@ public sealed class AIEnhancementService
     }
 
     /// <summary>The provider a text prompt runs on: its own override first, else the global one.</summary>
-    private AIProvider EffectiveTextProvider(CustomPrompt prompt)
+    internal AIProvider EffectiveTextProvider(CustomPrompt prompt)
         => ParseProviderOverride(prompt.ProviderOverride) ?? SelectedProvider;
 
     /// <summary>The provider dictations are cleaned by now: the active prompt's override first,
@@ -1661,7 +1747,7 @@ public sealed class AIEnhancementService
 
     /// <summary>ENH-47: the refusal when the image slot is empty; image generation has its own key now.</summary>
     internal static string NoImageKeyMessage(AIProvider provider)
-        => $"No API key for {AIProviderDisplay.Label(provider)} image generation";
+        => $"{NoKeyMessage} for {AIProviderDisplay.Label(provider)} image generation";
 
     /// <summary>Returns true if the provider supports image generation.</summary>
     internal bool IsImageCapableProvider(AIProvider provider) => _providers.SupportsImageGeneration(provider);
@@ -1680,6 +1766,7 @@ public sealed class AIEnhancementService
         CancellationToken ct = default)
     {
         var imageProvider = ParseProviderOverride(prompt?.ProviderOverride) ?? SelectedImageProvider;
+        ThrowIfLocalOnly(imageProvider);
         var descriptor = _providers.Get(imageProvider);
         if (!descriptor.SupportsImageGeneration)
             throw new InvalidOperationException(
@@ -2221,6 +2308,9 @@ public sealed class AIEnhancementService
             failure, raw.Length);
     }
 
+    /// <summary>LNG-1: the remembered "My languages" list the App Mode and prompt language pickers offer; empty when there is none.</summary>
+    internal string MyLanguages => _settings.GetString(AppDefaults.MyLanguages, "");
+
     public CustomPrompt? GetActivePrompt()
     {
         return GetPrompts().FirstOrDefault(p => p.IsActive);
@@ -2524,14 +2614,21 @@ public sealed class AIEnhancementService
     /// <c>[Enhancement failed]</c> marker, and the amber pill names the reason. Logs the class and
     /// word counts only — never the reply, which can echo the dictation.
     /// </summary>
-    private void ThrowIfOutputRefused(AIProvider provider, CustomPrompt prompt, string input, string output)
+    private void ThrowIfOutputRefused(AIProvider provider, CustomPrompt prompt, string input, string output, EnhancementUse use)
     {
         var promptClass = Helpers.LocalPromptClassifier.Classify(prompt);
         Func<string, string?>? topLanguage = _languageDetector is { } detector ? detector.TopLanguage : null;
         var targetLanguage = Helpers.LocalPromptClassifier.TargetLanguage(prompt);
-        var verdict = Helpers.LocalOutputGuard.Check(promptClass, input, output, topLanguage, targetLanguage);
+        var verdict = Helpers.LocalOutputGuard.Check(promptClass, input, output, topLanguage, targetLanguage,
+            mayShorten: use == EnhancementUse.File);
         if (verdict == Helpers.LocalOutputVerdict.Pass)
             return;
+        if (use is EnhancementUse.Try or EnhancementUse.File)
+        {
+            Logger.Warning("Enhancement {Use:l} refused: the {Provider} reply to a {PromptClass} prompt was {Verdict}",
+                OutsideDictation(use), provider, promptClass, verdict);
+            throw new InvalidOperationException(Helpers.LocalOutputGuard.RefusedReason);
+        }
         if (verdict == Helpers.LocalOutputVerdict.Replaced)
         {
             var (newWords, replyWords) = Helpers.LocalOutputGuard.CountNewWords(input, output);
@@ -2587,8 +2684,19 @@ public sealed class AIEnhancementService
 
         prompt ??= PredefinedPrompts.Default;
         return await EnhanceCoreAsync(transcribedText, prompt, modelId, providerOverride ?? SelectedProvider,
-            vocabularyTerms, redo: true, ct).ConfigureAwait(false);
+            vocabularyTerms, EnhancementUse.Redo, ct).ConfigureAwait(false);
     }
+
+    /// <summary>ENH-51: one run for the Try form. Writes no setting; its log and trace lines never read as a dictation's.</summary>
+    internal Task<string> EnhanceForTryAsync(string text, CustomPrompt prompt, string modelId,
+        IReadOnlyList<string>? vocabularyTerms, AIProvider provider, CancellationToken ct)
+        => EnhanceCoreAsync(text, prompt, modelId, provider, vocabularyTerms, EnhancementUse.Try, ct);
+
+    /// <summary>What an enhancement call is for: how it is logged and traced, and for a file transcript its time limit and the two rules on length.</summary>
+    private enum EnhancementUse { Dictation, Redo, Try, File }
+
+    /// <summary>The log's word for a use whose refused reply pastes nothing.</summary>
+    private static string OutsideDictation(EnhancementUse use) => use == EnhancementUse.File ? "of a file transcript" : "try";
 
     /// <summary>Error once per exception type per run, Warning after: one Sentry event per unexpected cause, not one per dictation, for MainViewModel's two enhancement catches (ENH-16).</summary>
     internal static LogEventLevel UnexpectedFailureLevel(Exception ex) =>
@@ -2634,6 +2742,7 @@ public sealed class AIEnhancementService
         CancellationToken ct)
     {
         var imageProvider = providerOverride ?? SelectedImageProvider;
+        ThrowIfLocalOnly(imageProvider);
         var descriptor = _providers.Get(imageProvider);
         if (!descriptor.SupportsImageGeneration)
             throw new InvalidOperationException(

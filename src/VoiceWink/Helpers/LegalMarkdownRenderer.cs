@@ -30,9 +30,9 @@ public static class LegalMarkdownRenderer
 
     private static UIElement RenderBlock(MarkdownBlock block) => block switch
     {
-        HeadingBlock(1, var text) => Heading(text, 22),
-        HeadingBlock(2, var text) => Heading(text, 16),
-        HeadingBlock(3, var text) => Heading(text, 13),
+        HeadingBlock(1, var text) => Heading(text, 22).AsHeading(1),
+        HeadingBlock(2, var text) => Heading(text, 16).AsHeading(2),
+        HeadingBlock(3, var text) => Heading(text, 13).AsHeading(3),
         ParagraphBlock(var text) => Paragraph(text),
         BulletBlock(var text) => Bullet(text),
         HyperlinkBlock(var text, var url) => HyperlinkLine(text, url),

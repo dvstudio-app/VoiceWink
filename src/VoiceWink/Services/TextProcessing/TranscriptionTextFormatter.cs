@@ -7,7 +7,7 @@ using VoiceWink.Services.System;
 namespace VoiceWink.Services.TextProcessing;
 
 /// <summary>
-/// Paragraph chunking for long transcriptions.
+/// Spoken line breaks when that switch is on, and paragraph chunking for long transcriptions.
 /// Pipeline step 3: FillerWordManager → TranscriptionTextFormatter.
 /// </summary>
 public sealed class TranscriptionTextFormatter
@@ -33,10 +33,27 @@ public sealed class TranscriptionTextFormatter
         if (string.IsNullOrWhiteSpace(text))
             return string.Empty;
 
-        var enabled = _settings.GetBool(AppDefaults.IsTextFormattingEnabled, true);
-        if (!enabled)
-            return text;
+        var chunk = _settings.GetBool(AppDefaults.IsTextFormattingEnabled, true);
+        if (!_settings.GetBoolDefaulted(AppDefaults.SpokenLineBreaksEnabled))
+            return chunk ? ChunkParagraphs(text) : text;
 
+        try
+        {
+            text = SpokenLineBreaks.Apply(text);
+        }
+        catch (RegexMatchTimeoutException ex)
+        {
+            Logger.Warning(ex, "Spoken line breaks timed out, keeping the words ({Length} chars)", text.Length);
+        }
+
+        // Line by line: chunking re-joins sentences on whitespace and would swallow a spoken break (TRN-113).
+        return chunk
+            ? string.Join(SpokenLineBreaks.LineBreak, text.Split(SpokenLineBreaks.LineBreak).Select(ChunkParagraphs))
+            : text;
+    }
+
+    private static string ChunkParagraphs(string text)
+    {
         // Split into sentences
         var sentences = SplitSentences(text);
         if (sentences.Count <= MaxSentencesPerParagraph)

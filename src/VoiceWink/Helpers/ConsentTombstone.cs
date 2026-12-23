@@ -27,6 +27,9 @@ internal static class ConsentTombstone
 
     private static readonly object Gate = new();
 
+    /// <summary>Test seam (UPD-6): the wait before each retry of a read, replace or delete that another program briefly refused.</summary>
+    internal static Action<int> _retryBackoff = TransientFileRetry.DefaultBackoff;
+
     internal static string PathFor(string settingsFilePath) => settingsFilePath + ".optout";
 
     /// <summary>Every key-shaped line in the file, allowlisted or not, so a rewrite keeps a newer build's keys.</summary>
@@ -36,7 +39,7 @@ internal static class ConsentTombstone
         string[] lines;
         try
         {
-            lines = TransientFileRetry.Run(() => File.ReadAllLines(PathFor(settingsFilePath)), TransientFileRetry.DefaultBackoff);
+            lines = TransientFileRetry.Run(() => File.ReadAllLines(PathFor(settingsFilePath)), _retryBackoff);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -96,8 +99,7 @@ internal static class ConsentTombstone
         {
             try
             {
-                File.Delete(path);
-                return true;
+                return TransientFileRetry.Run(() => { File.Delete(path); return true; }, _retryBackoff);
             }
             catch (DirectoryNotFoundException)
             {
@@ -117,8 +119,7 @@ internal static class ConsentTombstone
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             File.WriteAllLines(tmp, keys.OrderBy(k => k, StringComparer.Ordinal));
-            File.Move(tmp, path, overwrite: true);
-            return true;
+            return TransientFileRetry.Run(() => { File.Move(tmp, path, overwrite: true); return true; }, _retryBackoff);
         }
         catch (Exception e)
         {

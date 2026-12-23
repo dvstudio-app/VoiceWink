@@ -48,12 +48,17 @@ public sealed partial class MainWindow : Window
     private Button? _moreHeader;
     private FontIcon? _moreChevron;
     private bool _moreExpanded;
+    private Button? _quitButton;
+    private TextBlock? _quitShortcutHint;
 
     // LNC-14 (a): the one-time Microsoft Store rating line's session state. The WINDOW's, built once in
     // the constructor from the settings it already reads, and handed to every Home page the factory
     // builds — pages are rebuilt on every navigation, so a page could not remember that the line was
     // shown in this session.
     private readonly StoreRatingPrompt _storeRatingPrompt;
+    private readonly AiRewritingHint _aiRewritingHint;
+    // APM-5: Home's one-time offer of the ready-made App Mode rules.
+    private readonly Services.AppMode.AppRulesOffer _appRulesOffer;
 
     // Home's time-saved pill (2026-10-14) reads the lifetime totals and its copy button writes the
     // clipboard; both injected so the page adds no service-locator call.
@@ -69,6 +74,8 @@ public sealed partial class MainWindow : Window
     // HKY-21: Home's Restart for a dead hotkey.
     private readonly Services.System.AppRestartService _restart;
     private readonly Helpers.UnexpectedExitMarker _unexpectedExit;
+    // DCT-13: Home and History save a corrected word as a replacement; injected so the pages add no service lookup.
+    private readonly ViewModels.DictionaryViewModel _dictionary;
 
     // TRN-100: Transcribe File reads the active prompt's language override; injected so the page adds no service lookup.
     private readonly Services.AIEnhancement.AIEnhancementService _enhancement;
@@ -78,6 +85,8 @@ public sealed partial class MainWindow : Window
 
     // LIC-43: Transcribe File passes the dictation licence gate; injected so the page adds no service lookup.
     private readonly Services.Licensing.LicenseService _license;
+    private readonly Services.Data.TranscriptionHistoryWriter _historyWriter;
+    private readonly Services.AIEnhancement.FileTranscriptEnhancer _transcriptEnhancer;
 
     // Home shows the recording hotkey (2026-10-14 redesign); the window reads it when it builds the
     // page, so a change made in Settings shows on the next visit.
@@ -111,8 +120,13 @@ public sealed partial class MainWindow : Window
         Services.Audio.SpeechCutTracker speechCuts, Func<Services.Audio.MicrophoneCheckRecorder> microphoneCheck,
         Services.Licensing.LicenseService license, ViewModels.EnhancementViewModel enhancementView,
         Services.DictationReadinessService readiness, Services.System.AppRestartService restart,
-        Helpers.UnexpectedExitMarker unexpectedExit)
+        Helpers.UnexpectedExitMarker unexpectedExit, ViewModels.DictionaryViewModel dictionary,
+        Services.AppMode.AppModeManager appModes, Services.Data.TranscriptionHistoryWriter historyWriter,
+        Services.AIEnhancement.FileTranscriptEnhancer transcriptEnhancer)
     {
+        _transcriptEnhancer = transcriptEnhancer;
+        _historyWriter = historyWriter;
+        _dictionary = dictionary;
         _readiness = readiness;
         _restart = restart;
         _unexpectedExit = unexpectedExit;
@@ -138,6 +152,10 @@ public sealed partial class MainWindow : Window
         _settings = settings;
         // Before BuildUI: building the UI navigates to Home, whose factory arm hands this over.
         _storeRatingPrompt = new StoreRatingPrompt(settings, IsOnScreen);
+        _aiRewritingHint = new AiRewritingHint(settings, () => enhancementView.WouldRunOnThisPc(
+            LocalModelsSection.RecommendedPick(enhancementView.OnThisPc, LocalHardwareProfile.Read())));
+        _appRulesOffer = new Services.AppMode.AppRulesOffer(settings, appModes, enhancementView.CanRunText,
+            Services.AppMode.AppRulesOffer.IsInstalled);
         if (settings.GetBool(AppDefaults.HasCompletedOnboarding))
         {
             BuildUI();
@@ -386,11 +404,16 @@ public sealed partial class MainWindow : Window
     /// </summary>
     public event Action? OnboardingCompleted;
 
+    /// <summary>The sidebar's Quit or Ctrl+Q; App runs the tray Quit's path (UI-64).</summary>
+    public event Action? QuitRequested;
+
     public void ShowOnboarding()
     {
         _currentTag = null;
         _currentPage = null;
         _navItems.Clear();
+        _quitButton = null;
+        _quitShortcutHint = null;
         _isOnboarding = true;
 
         var page = new OnboardingPage();
@@ -596,7 +619,7 @@ public sealed partial class MainWindow : Window
         };
 
         // Sidebar nav stack
-        var navStack = new StackPanel { Spacing = 2, Margin = new Thickness(8, 0, 8, 0) };
+        var navStack = new StackPanel { Spacing = 2, Margin = new Thickness(8, 0, 8, 8) };
 
         foreach (var entry in SidebarLayout.Main)
         {
@@ -619,15 +642,37 @@ public sealed partial class MainWindow : Window
         navStack.Children.Add(_moreItems);
         SetMoreExpanded(_moreExpanded);
 
-        // Sidebar panel
+        // Sidebar panel: brand, the pages (scrolling on a short window), and Quit pinned at the bottom (UI-64).
+        var navScroller = new ScrollViewer
+        {
+            Content = navStack,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        var quitRow = new Border
+        {
+            BorderBrush = AppTheme.Brush(AppTheme.CardBorderColor),
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(8, 8, 8, 12),
+            Child = CreateQuitButton()
+        };
+        var sidebarGrid = new Grid
+        {
+            RowDefinitions =
+            {
+                new RowDefinition { Height = GridLength.Auto },
+                new RowDefinition { Height = new GridLength(1, GridUnitType.Star) },
+                new RowDefinition { Height = GridLength.Auto }
+            },
+            Children = { brand, navScroller, quitRow }
+        };
+        Grid.SetRow(navScroller, 1);
+        Grid.SetRow(quitRow, 2);
         var sidebar = new Border
         {
             Width = 210,
             Background = AppTheme.Brush(AppTheme.SidebarBg),
-            Child = new StackPanel
-            {
-                Children = { brand, navStack }
-            }
+            Child = sidebarGrid
         };
 
         // Separator
@@ -651,7 +696,9 @@ public sealed partial class MainWindow : Window
         _rootGrid.Children.Add(sidebar);
         _rootGrid.Children.Add(separator);
 
-        Content = WrapWithTitleBar(_rootGrid);
+        var outer = WrapWithTitleBar(_rootGrid);
+        outer.PreviewKeyDown += OnQuitShortcutKeyDown;
+        Content = outer;
         ApplyTheme();
 
         // Select Home by default
@@ -688,6 +735,66 @@ public sealed partial class MainWindow : Window
             button.Resources[key] = AppTheme.TransparentBrush;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, accessibleName);
         return button;
+    }
+
+    private bool QuitShortcutAvailable() =>
+        SidebarLayout.QuitShortcutAvailable(HotkeyBindingSnapshot.FromSettings(_settings.GetString, HotkeyPrompts.Read(_enhancement)));
+
+    // The hint and the Narrator shortcut follow the stored hotkeys, refreshed on every navigation (UI-64).
+    private void RefreshQuitShortcutHint()
+    {
+        if (_quitButton == null || _quitShortcutHint == null) return;
+        var available = QuitShortcutAvailable();
+        _quitShortcutHint.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAcceleratorKey(_quitButton, available ? SidebarLayout.QuitShortcutText : string.Empty);
+    }
+
+    private Button CreateQuitButton()
+    {
+        var foreground = AppTheme.Brush(AppTheme.SubtleText);
+        var label = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Children =
+            {
+                new FontIcon { Glyph = SidebarLayout.QuitGlyph, FontSize = 15, Foreground = foreground, VerticalAlignment = VerticalAlignment.Center },
+                new TextBlock { Text = SidebarLayout.QuitLabel, FontSize = 13, Foreground = foreground, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis }
+            }
+        };
+        var hint = new TextBlock { Text = SidebarLayout.QuitShortcutText, FontSize = 12, Foreground = foreground, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+        Grid.SetColumn(hint, 1);
+        var inner = new Grid
+        {
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto }
+            },
+            Children = { label, hint }
+        };
+        var button = CreateSidebarButton(inner, SidebarLayout.QuitLabel);
+        button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        button.Click += (_, _) => QuitRequested?.Invoke();
+        _quitButton = button;
+        _quitShortcutHint = hint;
+        RefreshQuitShortcutHint();
+        return button;
+    }
+
+    // Not a KeyboardAccelerator: an accelerator fires on key repeat, which the quit path reads as the second "skip" click (UI-64).
+    private void OnQuitShortcutKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Q || e.KeyStatus.WasKeyDown) return;
+        static bool Down(Windows.System.VirtualKey key) =>
+            Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        if (!Down(Windows.System.VirtualKey.Control) || Down(Windows.System.VirtualKey.Shift) || Down(Windows.System.VirtualKey.Menu)
+            || Down(Windows.System.VirtualKey.LeftWindows) || Down(Windows.System.VirtualKey.RightWindows)) return;
+        if (Content is not FrameworkElement root || root.XamlRoot == null) return;
+        foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot))
+            if (popup.Child is ContentDialog) return;
+        if (!QuitShortcutAvailable()) return;
+        e.Handled = true;
+        QuitRequested?.Invoke();
     }
 
     private Button CreateMoreHeader()
@@ -919,6 +1026,26 @@ public sealed partial class MainWindow : Window
         NavigateTo("settings", prebuilt: new SettingsPage(scrollToShortcuts: true));
     }
 
+    /// <summary>UI-55: the page that holds a chip's picker, opened at it.</summary>
+    internal void NavigateToPicker(NextDictationPicker picker)
+    {
+        if (_isOnboarding) return;
+        switch (picker)
+        {
+            case NextDictationPicker.SpeechModel: NavigateTo("models"); break;
+            case NextDictationPicker.Language: NavigateTo("models", prebuilt: new ModelsPage(_enhancementView, openLanguages: true)); break;
+            case NextDictationPicker.Microphone: NavigateTo("settings", prebuilt: new SettingsPage(openMicrophones: true)); break;
+            case NextDictationPicker.Ai: NavigateTo("enhancement"); break;
+        }
+    }
+
+    /// <summary>AUD-64: the microphone test for a pill click; not during setup, which has its own.</summary>
+    public async Task OpenMicrophoneCheckAsync(Action onOpened)
+    {
+        if (_isOnboarding || Content?.XamlRoot is not { } root) return;
+        await Dialogs.MicrophoneCheckDialog.OpenAsync(root, _microphoneCheck, onOpened);
+    }
+
     private void NavigateTo(string tag, Page? prebuilt = null)
     {
         // UPD-3b: visiting Updates no longer clears the dot — it is state-driven (visible
@@ -932,6 +1059,7 @@ public sealed partial class MainWindow : Window
         // More while on License and is then sent to License again must still see it.
         if (SidebarLayout.IsInMoreGroup(tag) && !_moreExpanded)
             SetMoreExpanded(true);
+        RefreshQuitShortcutHint();
 
         if (tag == _currentTag && prebuilt == null) return;
         _currentTag = tag;
@@ -988,19 +1116,21 @@ public sealed partial class MainWindow : Window
         var page = prebuilt ?? tag switch
         {
             "home" => (Page?)new HomePage(_storeRatingPrompt, _lifetimeMetrics, _clipboard, RecordingHotkeyForHome(),
-                _speechCuts, _microphoneCheck, _readiness, _restart, _unexpectedExit),
+                _speechCuts, _microphoneCheck, _readiness, _restart, _unexpectedExit,
+                () => NextDictationRow.Read(_settings, _enhancement, _readiness.Microphones), _dictionary, _aiRewritingHint,
+                _appRulesOffer),
             "models" => new ModelsPage(_enhancementView),
-            "history" => new HistoryPage(),
+            "history" => new HistoryPage(_dictionary),
             "enhancement" => new EnhancementPage(),
             "dictionary" => new DictionaryPage(),
             "appmode" => new AppModePage(),
-            "transcribe" => new AudioTranscribePage(_enhancement.GetActivePrompt, _license, () => NavigateToPage("license")),
+            "transcribe" => new AudioTranscribePage(_enhancement.GetActivePrompt, _license, () => NavigateToPage("license"), _historyWriter, _transcriptEnhancer),
             "metrics" => new MetricsPage(),
-            "logviewer" => new LogViewerPage(),
+            "logviewer" => new LogViewerPage(_clipboard.SetClipboardAsync),
             "license" => new LicensePage(TakeStartupForcedLicenseRefresh),
             "updates" => new UpdatesPage(),
             "settings" => new SettingsPage(),
-            "about" => new AboutPage(),
+            "about" => new AboutPage(_clipboard.SetClipboardAsync),
             "legal" => new Pages.LegalPage(),
             _ => null
         };

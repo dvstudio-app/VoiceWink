@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Serilog;
+using VoiceWink.Controls;
 using VoiceWink.Helpers;
 using VoiceWink.Services.Support;
 
@@ -38,6 +39,8 @@ public sealed class ReportProblemDialog : ContentDialog
     private readonly CheckBox _includeRecordings;
     private readonly TextBlock _rawPromptsAdvisory;
     private readonly TextBlock _status;
+    private readonly TextBlock _linkStatus;
+    private readonly Func<string, Task<bool>> _copy;
     private readonly bool _rawTracesExist;
     private readonly IReadOnlyList<RecordingCandidate> _recordingsSnapshot;
 
@@ -63,15 +66,19 @@ public sealed class ReportProblemDialog : ContentDialog
     // REL-41: set when the dialog closes, so a hand-off that answers after Cancel touches nothing.
     private bool _closed;
 
+    /// <param name="copy">Puts text on the clipboard; false when it could not (REL-69).</param>
     /// <param name="subject">REL-67: pre-fills the Subject box (Home's unexpected-exit notice).</param>
-    public ReportProblemDialog(string? subject = null)
+    public ReportProblemDialog(Func<string, Task<bool>> copy, string? subject = null)
     {
+        _copy = copy;
+
         Title = "Report a problem";
         PrimaryButtonText = "Open email";
         CloseButtonText = "Cancel";
         DefaultButton = ContentDialogButton.Primary;
 
-        _subject = new TextBox { PlaceholderText = "Subject", Text = subject ?? "" };
+        // REL-69: only the description is cut to fit a mail link, so a long subject would use up the link's length.
+        _subject = new TextBox { PlaceholderText = "Subject", Text = subject ?? "", MaxLength = 100 };
         _description = new TextBox
         {
             PlaceholderText = "Describe what happened…",
@@ -145,6 +152,22 @@ public sealed class ReportProblemDialog : ContentDialog
             Visibility = Visibility.Collapsed,
         };
 
+        // REL-69: own line, because _status can hold the declined state's instructions.
+        _linkStatus = new TextBlock
+        {
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(
+            _linkStatus, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        var links = new FlowPanel { HorizontalSpacing = 16, VerticalSpacing = 2 };
+        links.Children.Add(AppTheme.CreateActionLink("Gmail", () => OpenWebDraft(SupportBundle.BuildGmailDraft),
+            accessibleName: "Open a Gmail draft"));
+        links.Children.Add(AppTheme.CreateActionLink("Outlook.com", () => OpenWebDraft(SupportBundle.BuildOutlookDraft),
+            accessibleName: "Open an Outlook.com draft"));
+        links.Children.Add(AppTheme.CreateActionLink("Copy report text", CopyReportText));
+
         var form = new StackPanel
         {
             Spacing = 8,
@@ -180,6 +203,17 @@ public sealed class ReportProblemDialog : ContentDialog
                 _includeRecordings,
                 Advisory(ReportOptionAvailability.RecordingsAdvisory(_recordingsSnapshot.Count)),
                 _status,
+                new TextBlock
+                {
+                    Text = "No email app? Use a link below. The mail site gets your text when the page opens; "
+                           + "logs and recordings are not attached.",
+                    Foreground = AppTheme.Brush(AppTheme.TextSecondary),
+                    FontSize = 12,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 8, 0, 0),
+                },
+                links,
+                _linkStatus,
             },
         };
 
@@ -208,6 +242,44 @@ public sealed class ReportProblemDialog : ContentDialog
             ReportOptionAvailability.RawPromptsSelectable(_rawTracesExist, logsIncluded);
         _rawPromptsAdvisory.Text =
             ReportOptionAvailability.RawPromptsAdvisory(_rawTracesExist, logsIncluded);
+    }
+
+    private string ReportSubject =>
+        string.IsNullOrWhiteSpace(_subject.Text) ? "VoiceWink problem report" : _subject.Text.Trim();
+
+    private string Compose(Func<string, string, string, string?, string> build) =>
+        build(VoiceWinkUrls.SupportEmail, ReportSubject, _description.Text ?? string.Empty,
+            AboutInfo.MailFooter(AboutInfo.CurrentVersion));
+
+    private async void OpenWebDraft(Func<string, string, string, string?, string> build)
+    {
+        ShowLinkStatus(null, failed: false); // before the launch, so a late success cannot hide a newer line; a refusal is always shown
+        if (!await ShellLink.TryOpenAsync(Compose(build)))
+            ShowLinkStatus(FeedbackLinks.ShareBrowserFailure, failed: true);
+    }
+
+    private async void CopyReportText()
+    {
+        var copied = false;
+        try
+        {
+            copied = await _copy(Compose(SupportBundle.BuildReportText));
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning("Copying the report text failed ({Error})", ex.GetType().Name);
+        }
+        ShowLinkStatus(copied ? FeedbackLinks.ShareCopied : "Couldn't copy the text.", failed: !copied);
+    }
+
+    private void ShowLinkStatus(string? text, bool failed)
+    {
+        _linkStatus.Text = text ?? string.Empty;
+        _linkStatus.Foreground = AppTheme.Brush(failed ? AppTheme.WarningText : AppTheme.TextSecondary);
+        _linkStatus.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
+        if (text is null || _closed) return;
+        AppDialog.AnnounceLiveRegion(_linkStatus);
+        _linkStatus.StartBringIntoView(); // the last line of a form that can scroll
     }
 
     private static TextBlock Advisory(string text, bool indent = false, bool visible = true) => new()
@@ -292,7 +364,7 @@ public sealed class ReportProblemDialog : ContentDialog
                 // Read the UI controls on the UI thread, then do ALL the heavy work (bundle build +
                 // the blocking MAPI compose dialog) on a background thread via ReportSendFlow so the
                 // WinUI dialog never freezes while "Open email" is processing.
-                subject = string.IsNullOrWhiteSpace(_subject.Text) ? "VoiceWink problem report" : _subject.Text.Trim();
+                subject = ReportSubject;
                 body = _description.Text ?? string.Empty;
                 // The version footer ENDS the mail on every transport (owner ask, 2026-09-14 — the
                 // same footer the suggestion email carries): a report sent without logs has no

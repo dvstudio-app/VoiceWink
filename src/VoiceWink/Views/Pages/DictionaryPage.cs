@@ -27,6 +27,8 @@ public sealed class DictionaryPage : Page
     private StackPanel? _vocabList;
     private StackPanel? _replacementList;
     private StatusMessage? _statusMessage;
+    private readonly UndoOffer _undo = new(); // HIS-26
+    private TextBlock? _vocabReachLine; // DCT-12: what uses the vocabulary words right now
     // DCT-2: edit-in-place state for the Word Replacements card. The two input boxes double as
     // the editor: Edit on a row loads it here, the Add button reads Save and a Cancel appears
     // until the edit is saved or cancelled. Page state, not view-model state — a page instance is
@@ -120,6 +122,7 @@ public sealed class DictionaryPage : Page
         // the lists can be curated while off. Prompt trigger words are prompt-stack
         // data, not Dictionary data, and keep riding live-dictation hints.
         var settings = App.Services.GetRequiredService<SettingsService>();
+        var reach = _viewModel.CurrentVocabularyReach();
         var enableToggle = AppTheme.CreateToggleSetting(
             "Enable Dictionary",
             // SET-2 (owner, 2026-08-03): the trailing "Prompt trigger words stay active." was
@@ -129,7 +132,11 @@ public sealed class DictionaryPage : Page
             // rows ("Dictionary is off — only trigger words will be sent.").
             "Use your vocabulary and word replacements to improve transcriptions.",
             settings.GetBool(AppDefaults.DictionaryEnabled, true),
-            isOn => settings.SetBool(AppDefaults.DictionaryEnabled, isOn));
+            isOn =>
+            {
+                settings.SetBool(AppDefaults.DictionaryEnabled, isOn);
+                ShowVocabularyReach(reach, isOn);
+            });
 
         // ── Export / Import — moves the Dictionary to another PC. The same backup file as
         // Settings → Settings backup; here only its Dictionary part is written or applied.
@@ -147,6 +154,7 @@ public sealed class DictionaryPage : Page
 
         // ── Custom Vocabulary card ────────────────────────────────────
         var vocabCard = BuildVocabularyCard();
+        ShowVocabularyReach(reach, settings.GetBool(AppDefaults.DictionaryEnabled, true));
 
         // ── Word Replacements card ────────────────────────────────────
         var replacementsCard = BuildReplacementsCard();
@@ -163,12 +171,23 @@ public sealed class DictionaryPage : Page
         _statusMessage = new StatusMessage(statusBlock);
 
         // ── Page layout ───────────────────────────────────────────────
+        // DCT-12: replacements work with every model, so they lead unless the speech model takes the words.
+        var (first, second) = reach is { Speech: true } ? (vocabCard, replacementsCard) : (replacementsCard, vocabCard);
         var pageContent = new StackPanel
         {
-            Children = { header, enableToggle, transferButtons, vocabCard, replacementsCard, statusBlock }
+            Children = { header, enableToggle, transferButtons, first, second, statusBlock }
         };
 
         AppTheme.SetPageScrollContent(this, pageContent);
+        UndoLine.AttachTo(this, _undo);
+    }
+
+    /// <summary>DCT-12: hidden while the Dictionary is off (the switch above says so) or the reach is unknown.</summary>
+    private void ShowVocabularyReach(VocabularyReach? reach, bool dictionaryOn)
+    {
+        if (_vocabReachLine == null) return;
+        _vocabReachLine.Text = reach?.Line ?? "";
+        _vocabReachLine.Visibility = dictionaryOn && reach != null ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async Task ExportDictionaryAsync()
@@ -237,26 +256,26 @@ public sealed class DictionaryPage : Page
             FontWeight = FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
             Margin = new Thickness(0, 0, 0, 4)
-        };
+        }.AsHeading(2);
 
         // Info text
         var infoText = new TextBlock
         {
-            // DCT-1: says where the words actually go — the previous copy promised "improve recognition
-            // accuracy" for every engine and said trigger words reached local Whisper and Groq, both
-            // false since TRN-11 (those transports send no hints; see HintTransportKind). Trimmed on
-            // owner UAT 2026-09-13 (too long, and the defaults sentence was patronising): the Models-page toggle and the trigger-word
-            // detail live where those settings are, and the shipped defaults are NOT announced here
-            // (owner: the user can see the rows and knows what delete does) — DefaultDictionary's
-            // own doc comment carries the seeding rule.
-            Text = "Recognition hints for Deepgram, ElevenLabs and GPT Transcribe, and preferred spellings for AI enhancement. Built-in Whisper, Groq and Parakeet take no hints — use Word Replacements for those.",
+            // DCT-12: the status line below says what uses the words; keep this line short and leave the shipped defaults unannounced (owner UAT 2026-09-13).
+            Text = "Names and terms to spell correctly.",
             FontSize = 13,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 16)
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        _vocabReachLine = new TextBlock
+        {
+            FontSize = 13,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextWrapping = TextWrapping.Wrap
         };
 
-        // Input row: TextBox + compact Add button
+        // Input row: word + optional "heard as" + compact Add button
         var newWordBox = new TextBox
         {
             PlaceholderText = "Add a new word...",
@@ -264,7 +283,15 @@ public sealed class DictionaryPage : Page
             FontSize = 13,
             VerticalContentAlignment = VerticalAlignment.Center
         };
-        // Enter and Add share one path, which reads the box at submit time (DCT-10, DCT-2's shape).
+        var heardAsBox = new TextBox
+        {
+            PlaceholderText = "Heard as (optional)",
+            Height = 34,
+            FontSize = 13,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        // Enter and Add share one path, which reads the boxes at submit time (DCT-10, DCT-2's shape).
         // Guarded: an unhandled exception escaping an async void UI handler crashes the app (F38).
         // One submit at a time, as SubmitReplacementAsync: a double Enter would refuse the word it just saved.
         var submitPending = false;
@@ -276,11 +303,28 @@ public sealed class DictionaryPage : Page
             {
                 var word = newWordBox.Text;
                 if (string.IsNullOrWhiteSpace(word)) return;
-                var added = await _viewModel.AddVocabularyWordAsync(word);
+                var heardAs = heardAsBox.Text;
+                bool added;
+                if (string.IsNullOrWhiteSpace(heardAs))
+                {
+                    added = await _viewModel.AddVocabularyWordAsync(word);
+                }
+                else
+                {
+                    var saved = await _viewModel.AddWordHeardAsAsync(word, heardAs); // DCT-12
+                    if (_isUnloaded) return;
+                    if (saved.LoopsWith.Count > 0)
+                    {
+                        ShowLoopRefusal(saved.LoopsWith);
+                        return;
+                    }
+                    added = saved.Saved;
+                }
                 if (_isUnloaded) return;
                 if (added)
                 {
-                    newWordBox.Text = "";
+                    ClearIfUnchanged(heardAsBox, heardAs);
+                    ClearIfUnchanged(newWordBox, word);
                     _statusMessage?.Clear();
                 }
                 else
@@ -300,12 +344,14 @@ public sealed class DictionaryPage : Page
             }
         }
 
-        newWordBox.KeyDown += async (_, e) =>
+        async void HandleWordEnterKey(object sender, KeyRoutedEventArgs e)
         {
             if (e.Key != Windows.System.VirtualKey.Enter) return;
             e.Handled = true; // as HandleEnterKey below: no bubbling, no sound cue
             await SubmitWordAsync();
-        };
+        }
+        newWordBox.KeyDown += HandleWordEnterKey;
+        heardAsBox.KeyDown += HandleWordEnterKey;
 
         var addWordBtn = CreateCompactAccentButton("Add");
         addWordBtn.Click += async (_, _) => await SubmitWordAsync();
@@ -314,13 +360,16 @@ public sealed class DictionaryPage : Page
         // grows with its text and pushes the button off the card (owner UAT 2026-09-13, on the
         // replacement row below; this row gets the same shape). The box takes the card's width and
         // scrolls its own text; the button keeps its place.
-        var inputRow = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 0, 0, 16) };
+        var inputRow = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 12, 0, 16) };
+        inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         inputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         newWordBox.HorizontalAlignment = HorizontalAlignment.Stretch;
         Grid.SetColumn(newWordBox, 0);
-        Grid.SetColumn(addWordBtn, 1);
+        Grid.SetColumn(heardAsBox, 1);
+        Grid.SetColumn(addWordBtn, 2);
         inputRow.Children.Add(newWordBox);
+        inputRow.Children.Add(heardAsBox);
         inputRow.Children.Add(addWordBtn);
 
         // Vocabulary word list (pills / tags)
@@ -328,7 +377,7 @@ public sealed class DictionaryPage : Page
 
         var cardContent = new StackPanel
         {
-            Children = { sectionHeader, infoText, inputRow, _vocabList }
+            Children = { sectionHeader, infoText, _vocabReachLine, inputRow, _vocabList }
         };
 
         return AppTheme.CreateCard(cardContent);
@@ -347,7 +396,7 @@ public sealed class DictionaryPage : Page
             FontWeight = FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
             Margin = new Thickness(0, 0, 0, 4)
-        };
+        }.AsHeading(2);
 
         // Info text
         var infoText = new TextBlock
@@ -500,7 +549,8 @@ public sealed class DictionaryPage : Page
             }
 
             // Add from the boxes' CURRENT text — never from view-model state (lens A).
-            var added = await _viewModel.AddReplacementAsync(_replacementOriginalBox.Text, _replacementTargetBox.Text);
+            var (original, target) = (_replacementOriginalBox.Text, _replacementTargetBox.Text);
+            var added = await _viewModel.AddReplacementAsync(original, target);
             if (_isUnloaded) return;
             // Clear only if no pencil was clicked while the add was in flight — the boxes would
             // then hold the row just loaded for editing, not the text just added (Gemini diff r1).
@@ -509,8 +559,8 @@ public sealed class DictionaryPage : Page
                 _statusMessage?.Clear(); // DCT-11
                 if (_editingReplacement == null)
                 {
-                    _replacementOriginalBox.Text = "";
-                    _replacementTargetBox.Text = "";
+                    ClearIfUnchanged(_replacementOriginalBox, original);
+                    ClearIfUnchanged(_replacementTargetBox, target);
                 }
             }
             else if (added.LoopsWith.Count > 0)
@@ -533,11 +583,17 @@ public sealed class DictionaryPage : Page
         }
     }
 
+    /// <summary>DCT-12: the boxes stay editable while a save runs, so typing for the next entry survives it.</summary>
+    private static void ClearIfUnchanged(TextBox box, string submitted)
+    {
+        if (box.Text == submitted) box.Text = "";
+    }
+
     /// <summary>DCT-5: a refused rule keeps the boxes filled; the message names the rules it loops through.</summary>
     private void ShowLoopRefusal(IReadOnlyList<Models.Entities.WordReplacement> loopsWith)
         => _statusMessage?.Show($"Not saved: loops with {DescribeRules(loopsWith)}.", durationMs: 8000);
 
-    private static string DescribeRules(IEnumerable<Models.Entities.WordReplacement> rules)
+    internal static string DescribeRules(IEnumerable<Models.Entities.WordReplacement> rules)
         => string.Join(", ", rules.Select(r => $"\"{r.OriginalText} → {r.ReplacementText}\""));
 
     /// <summary>Load a row into the input boxes and switch the row to Save / Cancel. Starting
@@ -582,9 +638,9 @@ public sealed class DictionaryPage : Page
         {
             _vocabList.Children.Add(new TextBlock
             {
-                Text = "No vocabulary words added yet. Add words above to improve transcription accuracy.",
+                Text = "No vocabulary words yet.",
                 FontSize = 13,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 FontStyle = Windows.UI.Text.FontStyle.Italic,
                 Margin = new Thickness(0, 4, 0, 4)
             });
@@ -601,6 +657,7 @@ public sealed class DictionaryPage : Page
                 {
                     await _viewModel.DeleteVocabularyWordCommand.ExecuteAsync(word);
                     _statusMessage?.Clear(); // DCT-11
+                    _undo.Offer(() => _viewModel.RestoreVocabularyWordAsync(word));
                 }
                 catch (Exception ex)
                 {
@@ -636,7 +693,7 @@ public sealed class DictionaryPage : Page
             {
                 Text = "No word replacements configured yet. Add replacements above to auto-correct transcriptions.",
                 FontSize = 13,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 FontStyle = Windows.UI.Text.FontStyle.Italic,
                 Margin = new Thickness(0, 4, 0, 4)
             });
@@ -725,7 +782,7 @@ public sealed class DictionaryPage : Page
             Text = replacement.OriginalText,
             FontSize = 13,
             FontWeight = FontWeights.Medium,
-            Foreground = AppTheme.Brush(replacement.IsEnabled ? AppTheme.TextPrimary : AppTheme.DimText),
+            Foreground = AppTheme.Brush(replacement.IsEnabled ? AppTheme.TextPrimary : AppTheme.SubtleText),
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
@@ -751,7 +808,7 @@ public sealed class DictionaryPage : Page
             Text = replacement.ReplacementText,
             FontSize = 13,
             FontWeight = FontWeights.Medium,
-            Foreground = AppTheme.Brush(replacement.IsEnabled ? AppTheme.AccentBlueText : AppTheme.DimText),
+            Foreground = AppTheme.Brush(replacement.IsEnabled ? AppTheme.AccentBlueText : AppTheme.SubtleText),
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
@@ -806,8 +863,8 @@ public sealed class DictionaryPage : Page
             // rebuilds the list (nothing in the collection changes), so before this line only the
             // failure branch re-brushed them and a rule toggled off kept its enabled colours until
             // the page was rebuilt (self-review on PR 926, 2026-09-13).
-            originalText.Foreground = AppTheme.Brush(replacement.IsEnabled ? AppTheme.TextPrimary : AppTheme.DimText);
-            replacementText.Foreground = AppTheme.Brush(replacement.IsEnabled ? AppTheme.AccentBlueText : AppTheme.DimText);
+            originalText.Foreground = AppTheme.Brush(replacement.IsEnabled ? AppTheme.TextPrimary : AppTheme.SubtleText);
+            replacementText.Foreground = AppTheme.Brush(replacement.IsEnabled ? AppTheme.AccentBlueText : AppTheme.SubtleText);
         };
 
         // Delete button (subtle X)
@@ -854,6 +911,7 @@ public sealed class DictionaryPage : Page
             {
                 await _viewModel.DeleteReplacementCommand.ExecuteAsync(replacement);
                 _statusMessage?.Clear(); // DCT-11
+                _undo.Offer(() => _viewModel.RestoreReplacementAsync(replacement));
                 // DCT-2: deleting the row under edit cancels the edit — there is nothing left to
                 // save into — and keeps the typing in case the delete was the wrong click.
                 if (_editingReplacement?.Id == replacement.Id)

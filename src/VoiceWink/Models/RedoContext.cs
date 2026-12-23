@@ -37,5 +37,7 @@ public sealed record RedoContext(
     bool IsNewGeneration = false,         // IMG-1 text-first entry: no lineage — dialog says "Generate Image"/"Generate", not "Regenerate"/"Run"
     IReadOnlyList<ReferenceImageSelection>? References = null, // ENH-6/6f: reference images riding this generation, selection order (dialog is authoritative — its confirm overwrites this; ALWAYS an immutable snapshot, null ≡ empty)
     string? PreviousImageThinking = null, // image thinking level used in previous generation (for pre-selection)
-    string? PreviousImageFormat = null    // IMG-35: image output format used in previous generation (for pre-selection)
+    string? PreviousImageFormat = null,   // IMG-35: image output format used in previous generation (for pre-selection)
+    bool RawTextIsUnprocessed = false,    // DCT-13: a History redo carries the stored transcript, from before the text pipeline
+    string? SourceTake = null             // REL-68: the unconfirmed take's recording path; pasting this redo resolves that take
 );

@@ -28,6 +28,7 @@ internal sealed class RedoRetryController
     private readonly TranscriptionHistoryWriter _historyWriter;
     private readonly Services.AIEnhancement.ImageGenerationJobService _imageJob;
     private readonly CustomVocabularyService _customVocabulary;
+    private readonly UnresolvedTakeKeeper _takes;
 
     // REL-20: the open AI picker's ticket (one picker at a time — the host's dialog gate).
     private long _pickerGeneration;
@@ -45,7 +46,8 @@ internal sealed class RedoRetryController
         AIEnhancementService enhancement,
         TranscriptionHistoryWriter historyWriter,
         Services.AIEnhancement.ImageGenerationJobService imageJob,
-        CustomVocabularyService customVocabulary)
+        CustomVocabularyService customVocabulary,
+        UnresolvedTakeKeeper takes)
     {
         _host = host;
         _redoCoordinator = redoCoordinator;
@@ -59,6 +61,7 @@ internal sealed class RedoRetryController
         _historyWriter = historyWriter;
         _imageJob = imageJob;
         _customVocabulary = customVocabulary;
+        _takes = takes;
     }
 
     /// <summary>
@@ -293,6 +296,7 @@ internal sealed class RedoRetryController
         }
 
         TranscriptionRetrySelection? selection;
+        PasteTargetSnapshot? target = null;
         var waitToken = _pickerWait.Begin(onLastRecording: !fromFailure);
         try
         {
@@ -323,11 +327,23 @@ internal sealed class RedoRetryController
             }
             else
             {
+                // PST-27: read once, so the name, the default and the paste all describe one capture.
+                target = _host.PasteTarget;
+                var destination = target is null ? null : Helpers.RetryDestination.For(
+                    target, ctx.TargetWindow, ctx.TargetPid, await _host.ReadPasteTargetNameAsync(target));
+                if (waitToken.IsCancellationRequested)
+                {
+                    Logger.Information("Retry picker cancelled while its destination was read — retry superseded");
+                    _host.ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
+                    return;
+                }
+
                 selection = await handler.Invoke(new TranscriptionRetryPickerRequest(
                     Models: runnable,
                     PreselectedModelName: Helpers.RunnableTranscriptionModels.Preselect(runnable, attemptModel),
                     RequestedModelDisplayName: Helpers.ModelDisplayName.Resolve(attemptModel),
-                    PreselectedLanguage: attemptLanguage), waitToken);
+                    PreselectedLanguage: attemptLanguage,
+                    Destination: destination), waitToken);
 
                 if (selection == null)
                 {
@@ -427,7 +443,18 @@ internal sealed class RedoRetryController
         }
 
         if (selection != null)
-            ctx = ctx with { UserModelPick = selection.ModelName, UserLanguagePick = selection.Language };
+            ctx = ctx with
+            {
+                UserModelPick = selection.ModelName, UserLanguagePick = selection.Language, KeepText = selection.KeepText
+            };
+
+        // PST-27: paste only into the window the form named; a recording started and ended meanwhile captures another.
+        if (selection != null
+            && (selection.KeepText || !Helpers.MiniRecorderTargetLabel.IsSameCapture(target, _host.PasteTarget)))
+        {
+            _host.CapturePickerPasteTarget(IntPtr.Zero);
+            _host.ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
+        }
 
         // REL-20: a re-run of delivered text never sends Enter, like an AI redo (no second chat message).
         if (!fromFailure)
@@ -569,10 +596,76 @@ internal sealed class RedoRetryController
         }
     }
 
+    /// <summary>REL-68: Home's Retry on the unresolved take, whichever slot holds it.</summary>
+    public Task RetryTakeAsync() => _redoCoordinator.LastRetryContext != null
+        ? RetryTranscriptionAsync()
+        : RetryTranscriptionAsync(RetrySource.LastRecording, targetAlreadyCaptured: false);
+
+    /// <summary>REL-68: the recording that held the take came to nothing, so the take is offered again.</summary>
+    public void RestoreHeldTake(bool withText = true)
+    {
+        if (_takes.TakeBack() is { } take) _host.RestoreTake(take, withText);
+    }
+
+    /// <summary>REL-68: the end of a pipeline run decides what happens to the take kept from before it.</summary>
+    public void SettleTake(TakeOutcome run)
+    {
+        var latestText = _redoCoordinator.RetryStatusText;
+        switch (_takes.Settle(run))
+        {
+            case TakeSettlement.Restore:
+                RestoreHeldTake(withText: run.Text == null);
+                break;
+            case TakeSettlement.RestoreAfterNoSpeech:
+                Logger.Information("No speech in the new recording; the earlier one stays");
+                RestoreHeldTake();
+                if (latestText != null) _host.EmitMiniRecorderError(latestText, MiniRecorderTone.Warning);
+                break;
+            case TakeSettlement.HeldDeleted:
+                Logger.Information("The earlier unresolved recording was replaced");
+                _host.NotifyHeldRecordingDeleted();
+                break;
+            case TakeSettlement.Ask when _takes.Question is { } question:
+                _ = AskWhichRecordingAsync(question);
+                break;
+        }
+    }
+
+    // A dialog that cannot open or is closed keeps the longer recording.
+    private async Task AskWhichRecordingAsync(KeepQuestion question)
+    {
+        KeepChoice? choice = null;
+        if (_host.ShowKeepRecordingRequested is { } show && _host.TryEnterPickerDialogGate())
+        {
+            var waitToken = _pickerWait.Begin();
+            try
+            {
+                choice = await show(question, waitToken);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "Keep-recording dialog failed");
+            }
+            finally
+            {
+                _pickerWait.End(waitToken);
+                _host.ExitPickerDialogGate();
+            }
+        }
+        var stillAsked = ReferenceEquals(_takes.Question, question); // a newer recording settles the question itself
+        var earlier = _takes.Answer(question, choice);
+        Logger.Information("Two failed recordings: chose {Choice}, the earlier one {Outcome}",
+            choice?.ToString() ?? "none", !stillAsked ? "was already settled by a newer recording" : earlier != null ? "stays" : "goes");
+        if (earlier != null) _host.RestoreTake(earlier, withText: true);
+        else if (stillAsked && choice == null) _host.NotifyHeldRecordingDeleted();
+    }
+
     /// <summary>REL-20: the pill's × on a success affordance — the kept recording goes, and an
     /// open AI picker can no longer act on it.</summary>
     public void DiscardLastRecording()
     {
+        // REL-68: whichever pill was closed, an unconfirmed take goes only on Done, Delete recording or a delivery.
+        if (_takes.Open is { Unconfirmed: true }) return;
         // Only the chooser's AI picker belongs to the dismissed recording; a History picker stays valid.
         if (_pickerFromChooser) _redoCoordinator.InvalidatePending();
         _lastRecording.Discard("dismissed");
@@ -828,6 +921,12 @@ internal sealed class RedoRetryController
             return;
         }
 
+        if (RefusesImageForLocalOnly(ctx))
+        {
+            ReleaseChooserCapture();
+            return;
+        }
+
         // IMG-BG: one image job at a time (owner decision 2026-07-16). Refuse the IMAGE-
         // flavored picker while a job runs — text redo is never job-gated. Check-then-recheck:
         // DispatchImageRedo re-reserves at dispatch, so a job starting while the dialog
@@ -925,6 +1024,15 @@ internal sealed class RedoRetryController
         }
     }
 
+    /// <summary>PRV-7: every image provider is a cloud one, so an image is refused before its dialog, not after the choices are made.</summary>
+    private bool RefusesImageForLocalOnly(RedoContext ctx)
+    {
+        if (!ctx.WasImageGeneration || !Helpers.LocalOnlyMode.IsOn(_settings)) return false;
+        Logger.Information("Image redo/new-image blocked: Local only is on");
+        _host.EmitLocalOnlyRefusalPill(Helpers.LocalOnlyMode.Reason);
+        return true;
+    }
+
     /// <summary>
     /// Re-run enhancement with a different model. Called from the model picker dialog.
     /// Accepts an optional captured context to avoid a timer race with the coordinator.
@@ -966,6 +1074,12 @@ internal sealed class RedoRetryController
             return;
         }
 
+        if (RefusesImageForLocalOnly(ctx))
+        {
+            _host.ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
+            return;
+        }
+
         // IMG-BG: the image arm DISPATCHES to the background job instead of running inline —
         // a multi-minute regenerate must not hold RecordingState.Enhancing. A refusal inside
         // the dispatch (lost the reservation race) keeps the armed redo intact, mirroring the
@@ -999,6 +1113,7 @@ internal sealed class RedoRetryController
         // replacing it with "Redo cancelled" — the post-paste bookkeeping is what got
         // cancelled, and the delivery warning is exactly what the user must still see.
         var redoTextPasteLanded = true;
+        var redoPasted = false;
         string? redoClipboardFallback = null;
         // Tone rides WITH the fallback message (Codex final check): computed once at the
         // paste/copy site from the actual result, never re-derived downstream.
@@ -1037,13 +1152,15 @@ internal sealed class RedoRetryController
             if (string.IsNullOrWhiteSpace(enhanced))
                 enhanced = ctx.RawText;
 
+            _host.LastDictation = Helpers.DictationText.Create(ctx.RawText, enhanced)
+                with { IsUnprocessed = ctx.RawTextIsUnprocessed, Language = ctx.TranscriptionLanguage };
             _host.LastTranscription = enhanced;
 
             if (redoTargetWindow != IntPtr.Zero)
             {
                 // Paste at cursor (normal redo flow with valid target window)
                 var appendSpace = _settings.GetBool(AppDefaults.AppendTrailingSpace, true);
-                var textToPaste = appendSpace ? enhanced + " " : enhanced;
+                var textToPaste = Helpers.TrailingSpace.Append(enhanced, appendSpace);
 
                 _host.IsMiniRecorderVisible = false;
                 await Task.Delay(100);
@@ -1064,6 +1181,7 @@ internal sealed class RedoRetryController
                 var redoPaste = await _host.PasteWithOptionalEnterAsync(
                     textToPaste, willSendEnter: false, redoTargetWindow, focusedElement,
                     fallbackFocusedElement: _redoFocusRetention.ElementFor(redoTargetWindow));
+                redoPasted = redoPaste.Succeeded;
                 if (!redoPaste.Succeeded)
                 {
                     // PILL-3: don't early-return a short pill. Capture message + tone and
@@ -1090,9 +1208,8 @@ internal sealed class RedoRetryController
                 }
             }
 
+            // UI-61: no lifetime metrics here; the dictation was counted when it was first delivered.
             var completedAtUtc = DateTime.UtcNow;
-            await _host.RecordLifetimeMetricsAsync(enhanced, completedAtUtc, ct);
-
             _host.LastTranscriptionHistoryId = await _historyWriter.TryWriteAsync(
                 new Models.Entities.TranscriptionRecord
                 {
@@ -1122,6 +1239,7 @@ internal sealed class RedoRetryController
             var (redoStatus, redoToneResolved) =
                 MainViewModel.ResolvePostPasteRedoPresentation(redoTextPasteLanded, redoClipboardFallback, redoTextTone, redoTextSuccessStatus);
             _host.StatusText = redoStatus;
+            if (redoPasted) _takes.Confirm(ctx.SourceTake); // REL-68: before Home re-reads on Idle and before the arm
             _host.RecordingState = RecordingState.Idle;
 
             _host.ArmRedo(new RedoContext(
@@ -1140,7 +1258,9 @@ internal sealed class RedoRetryController
                 PreviousImageQuality: ctx.Prompt?.ImageQuality,
                 References: ctx.References,
                 PreviousImageThinking: ctx.Prompt?.ImageThinking,
-                PreviousImageFormat: ctx.Prompt?.ImageFormat
+                PreviousImageFormat: ctx.Prompt?.ImageFormat,
+                RawTextIsUnprocessed: ctx.RawTextIsUnprocessed,
+                SourceTake: ctx.SourceTake
             ), redoToneResolved);
             PairChooserRedo(pairWithHeldWav);
             Logger.Information("Redo enhancement completed with model {Model}", modelId);

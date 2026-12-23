@@ -119,7 +119,8 @@ internal static class PasteInsertionVerification
     /// would read as proof. Here a change counts only when the payload's normalized
     /// head actually appears (and did not already), so an unrelated mutation
     /// degrades to <see cref="PasteInsertionVerdict.Unknown"/> — which callers on
-    /// this path map to uncertain, never success.
+    /// that path map to uncertain, never success.
+    /// <para>PST-25: it also decides, after every delivered paste, whether the old clipboard may be restored.</para>
     /// </summary>
     public static PasteInsertionVerdict DecidePayloadSpecific(
         PasteTextReadback? before, PasteTextReadback? after, string pastedText)
@@ -140,9 +141,8 @@ internal static class PasteInsertionVerification
         // with our text — dictating "yes" would be proven by "yes — approved"
         // arriving from an unrelated writer or a replaced clipboard. Removing one
         // complete payload occurrence must reproduce the baseline exactly.
-        // Deliberately strict: this runs only where a failure was already proven or
-        // a safety block was relaxed, and its negative result is an honest
-        // "uncertain" warning — never a lost paste.
+        // Deliberately strict: a negative is an honest "uncertain" warning on a relaxed
+        // block, or a clipboard left alone (PST-25) — never a lost paste.
         // BOTH reads must be uncapped (Codex diff review round 7): a truncated AFTER
         // read can hide the suffix of wrong content that merely begins with our
         // payload, leaving a window that looks exactly like "baseline + payload" and

@@ -32,7 +32,14 @@ public sealed class PromptDetectionService
     /// shorter overlapping trigger of this or another prompt must not resurrect it as
     /// apparent content).
     /// </summary>
-    public DetectionResult Analyze(string text, IReadOnlyList<CustomPrompt> prompts)
+    public DetectionResult Analyze(string text, IReadOnlyList<CustomPrompt> prompts) =>
+        // Two whole passes, so a yielding phrase never blocks a trigger that fired before it shipped (ENH-50).
+        Analyze(text, prompts, yielding: false)
+        ?? Analyze(text, prompts, yielding: true)
+        ?? new DetectionResult { ShouldOverridePrompt = false, ProcessedText = text };
+
+    /// <summary>One pass over the triggers that yield, or over those that do not; null = none matched.</summary>
+    private static DetectionResult? Analyze(string text, IReadOnlyList<CustomPrompt> prompts, bool yielding)
     {
         // GLOBAL trigger-only pre-scan (Codex diff review High): if ANY prompt's
         // trigger consumes the ENTIRE transcript, it is a trigger-only utterance —
@@ -47,7 +54,7 @@ public sealed class PromptDetectionService
             foreach (var trigger in prompt.TriggerWords)
             {
                 var t = trigger?.Trim();
-                if (string.IsNullOrEmpty(t)) continue;
+                if (string.IsNullOrEmpty(t) || Helpers.BuiltInEnhancement.Yields(prompt, t) != yielding) continue;
                 var stripped = TryStripTriggerWord(text, t, stripLeadingConnector: prompt.IsImageGeneration);
                 if (stripped != null && string.IsNullOrWhiteSpace(stripped))
                 {
@@ -68,7 +75,7 @@ public sealed class PromptDetectionService
             // the tiebreak.
             var sorted = prompt.TriggerWords
                 .Select(w => w.Trim())
-                .Where(w => w.Length > 0)
+                .Where(w => w.Length > 0 && Helpers.BuiltInEnhancement.Yields(prompt, w) == yielding)
                 .Select(w => (Trigger: w, Tokens: VoiceWink.Helpers.TriggerEchoGate.TokenizeSpans(w)))
                 .Where(t => t.Tokens.Count > 0)
                 .OrderByDescending(t => t.Tokens.Count)
@@ -112,11 +119,7 @@ public sealed class PromptDetectionService
             }
         }
 
-        return new DetectionResult
-        {
-            ShouldOverridePrompt = false,
-            ProcessedText = text
-        };
+        return null;
     }
 
     // Connector words a LEADING image trigger naturally attracts ("generate an image

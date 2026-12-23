@@ -55,6 +55,12 @@ internal static class AudioStallPolicy
     /// <summary>Audio this recent clears a shown stall warning.</summary>
     internal static readonly TimeSpan RecoveredWithin = TimeSpan.FromSeconds(1);
 
+    /// <summary>The <see cref="AudioStallVerdict.WarnStall"/> text on the pill and on Home.</summary>
+    internal const string StallMessage = "No audio — check microphone";
+
+    /// <summary>The <see cref="AudioStallVerdict.WarnRecorderDead"/> text on the pill and on Home.</summary>
+    internal const string RecorderDeadMessage = "Microphone stopped — recording may be incomplete";
+
     /// <param name="isRecordingState">The VM is in <c>RecordingState.Recording</c>.</param>
     /// <param name="expectedSessionId">The session the VM believes it is recording, or 0 when it
     /// has not attached one yet (warm pre-attach) or has deliberately let go of it (any

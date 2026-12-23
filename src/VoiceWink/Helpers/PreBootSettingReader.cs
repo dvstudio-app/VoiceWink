@@ -31,6 +31,9 @@ public enum PreBootSetting
 /// </summary>
 internal static class PreBootSettingReader
 {
+    /// <summary>Test seam (UPD-6): the wait before each retry of a read that another program briefly refused.</summary>
+    internal static Action<int> _retryBackoff = TransientFileRetry.DefaultBackoff;
+
     public static PreBootSetting Read(string settingsFilePath, string key)
     {
         // REL-19: a recorded consent opt-out wins over the file, an absent file or key included.
@@ -42,7 +45,8 @@ internal static class PreBootSettingReader
         string json;
         try
         {
-            json = File.ReadAllText(settingsFilePath);
+            // UPD-6: unretried, one short lock at launch gave each caller its unreadable answer for the session.
+            json = TransientFileRetry.Run(() => File.ReadAllText(settingsFilePath), _retryBackoff);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {

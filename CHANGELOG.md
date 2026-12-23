@@ -17,6 +17,82 @@ https://github.com/dvstudio-app/VoiceWink/releases.
 
 ## [Unreleased]
 
+## [1.140.444] - 2026-12-23
+
+- Local only switch in Settings: blocks cloud speech, cloud AI and image generation.
+- AI Enhancement now says what can still run AI while its switch is off.
+- Help is now in the tray menu and on the About page.
+- Models, AI Enhancement and setup now link to the API key setup guide.
+- A dictation too long for Groq or OpenAI is kept for Retry instead of being uploaded, and the timer turns amber past the limit.
+- New in the tray menu: say how to change your last dictation, and copy the new version.
+- Translation enhancements now take any language you type.
+- Home shows the speech model, language, microphone and AI prompt in use. Click one to change it.
+- After you cancel a speech model download, setup and Home let you restart it or use a model you already have.
+- App Mode: pick a running app instead of typing its file name.
+- App Mode shows which rule wins when two cover the same app, and where a rule last applied.
+- Home offers App Mode's ready-made rules for the apps you have installed, in one click.
+- Local Whisper models no longer lose speech after a long silence.
+- Connects on company networks where the proxy asks for your Windows login.
+- The last failed dictation's recording is kept until a later dictation succeeds, so you can still retry it.
+- Screen readers announce when VoiceWink is transcribing, enhancing or done, and read its messages.
+- Screen readers can jump between titles and read star ratings as numbers.
+- When VoiceWink can't confirm a paste, the recorder pill has a Done button.
+- Home and the tray menu show whether your last dictation was heard, rewritten and pasted.
+- Automatic updates wait while a failed dictation can still be retried.
+- Cloud transcription uploads about half the data, so longer dictations fit Groq's and OpenAI's size limit.
+- Detailed 8K images from Gemini no longer fail as too large.
+- New "My languages" option on Models: choose up to three, and auto-detect with Whisper or Deepgram picks only from them.
+- Start or end a dictation with "format as an email", "format as a chat message" or "format as a coding prompt" to use that enhancement once.
+- "Run AI again" now lets you choose the enhancement.
+- Try an enhancement on a sample sentence, from its card on AI Enhancement.
+- With Groq, a long silence at the end of a recording is no longer uploaded.
+- The crash notice on Home now appears only after VoiceWink itself crashed or froze.
+- Transcribe Audio File: save the transcript as a text file or to History, and choose whether it's copied automatically.
+- Settings are now saved even when another program briefly locks their file.
+- Transcribe Audio File: run one of your enhancements on the transcript, then copy or save the result.
+- The privacy policy now matches how failed recordings and the clipboard are handled; you will be asked to accept it once.
+
+## [1.139.443] - 2026-12-22
+
+- Check your hotkey during setup: press it once and a green tick appears.
+- Quit VoiceWink from the bottom of the sidebar, or press Ctrl+Q in the main window.
+- Express setup now starts the speech model download right after you pick your language.
+- Whisper models transcribe faster on the processor.
+- VoiceWink uses less processor power while it waits for you to dictate.
+- "Buy a license" is now the main button on the License page during the free trial.
+- When the browser doesn't open from Buy or another license link, VoiceWink shows the address with a Copy link button.
+- Running AI or transcription again on a recording no longer adds to time saved or the other totals on Metrics.
+- The keyboard and Narrator now reach the filters and redo buttons in History, the model refresh in AI Enhancement and the Record button on Home.
+- Narrator now reads the name of each switch, drop-down and slider in Settings.
+- The Dictionary page shows whether your speech model or AI enhancement uses your vocabulary words, and puts Word Replacements first when your speech model doesn't.
+- Add a vocabulary word and a replacement for how it is misheard in one step.
+- The recorder pill shows how long your free trial has left, once in the last 48 hours and once in the last 24.
+- The tray menu shows the time left in your free trial, with a Buy VoiceWink item.
+- Saying "new line" or "new paragraph" can now add a line break without AI enhancement. Turn it on in Settings.
+- After the free trial ends, opening VoiceWink from the tray or the Start menu shows the License page.
+- Retry shows which app the text goes into, and suggests keeping it in VoiceWink when that isn't the original window.
+- Correct a misheard word from Home or History: copy the corrected text, or save a replacement for every new transcript.
+- The recorder pill now tells you when a recording is too short.
+- After the free trial ends, the License page shows what a license includes.
+- If a license key can't be activated, the reason now stays on the License page.
+- The License page now confirms when activating a license unlocks dictation.
+- With AI enhancement off, Home links to an example of what it does once you have made a few dictations.
+- The Models page now tags the recommended speech model "Best for this PC", even after you have chosen one.
+- File transcriptions use the model they started with, and the result names it.
+- If you already have a license, you can enter your key at the start of setup.
+- If VoiceWink closes unexpectedly while it has your sound muted, it asks at the next start whether to unmute.
+- Clicking a "No audio" or "Microphone stopped" message on the recorder pill opens the microphone test.
+- Restore clipboard now puts back what you had copied only when VoiceWink sees your text arrive, and is on for new installs.
+- When AI enhancement has no model or API key, clicking the message on the recorder pill opens the AI Enhancement page.
+- Deleting a History entry, vocabulary word or replacement can be undone for five seconds.
+- Model descriptions, ratings, enhancement previews and other small grey text are easier to read.
+- The recorder pill now shows the elapsed time once transcribing or AI rewriting takes longer than 5 seconds, and the percentage done for dictations over two minutes on a local model.
+- When an AI rewrite takes longer than 5 seconds, "Keep the plain text" on the recorder pill pastes your dictation without it.
+- Report a problem without an email app: open the draft in Gmail or Outlook.com, or copy the text.
+- An update no longer overwrites a built-in enhancement you edited.
+- Editing a built-in enhancement can save to a personal copy, which can take over its hotkey, trigger words and app modes.
+- Reset an edited built-in enhancement to its default.
+
 ## [1.139.442] - 2026-12-19
 
 - Home and the tray icon now say what dictation still needs, such as a speech model, an API key or a microphone, with a link to fix it.

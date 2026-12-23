@@ -48,6 +48,25 @@ internal static class VoiceWinkHttpClients
     /// <summary>LAI-2: the named client for the bundled llama-server (see its registration).</summary>
     internal const string LlamaLocal = "llama-local";
 
+    /// <summary>PRV-7: innermost on every client that carries content; GetRequiredService so a container without settings cannot build one.</summary>
+    private static LocalOnlyHandler LocalOnly(IServiceProvider sp, bool allowThisPc)
+        => new(sp.GetRequiredService<Services.System.SettingsService>(), allowThisPc);
+
+    /// <summary>NET-15: a proxy that asks for the Windows login gets it, on every client that uses the default proxy.</summary>
+    internal static void AnswerProxyWithWindowsLogin(Action<string> log)
+    {
+        try
+        {
+            // Only when unset: HTTP_PROXY can carry its own user name and password.
+            HttpClient.DefaultProxy.Credentials ??= global::System.Net.CredentialCache.DefaultCredentials;
+        }
+        catch (Exception ex)
+        {
+            // Reading the Windows proxy settings can throw, and this runs before the app can show an error.
+            log($"proxy login not set: {ex.GetType().Name}");
+        }
+    }
+
     internal static void Register(IServiceCollection services)
     {
         services.AddTransient<RetryingHandler>();
@@ -60,6 +79,7 @@ internal static class VoiceWinkHttpClients
             })
             .AddHttpMessageHandler<RetryingHandler>()
             .AddHttpMessageHandler<ConnectTimeoutTranslatingHandler>()
+            .AddHttpMessageHandler(sp => LocalOnly(sp, allowThisPc: false))
             .UseSocketsHttpHandler((h, _) => h.ConnectTimeout = ConnectTimeout);
         // 5 min, cut from 10 on 2026-09-16 and set by MEASUREMENT plus the retry arithmetic
         // below — not by headroom guessing, and not by the observed maximum alone.
@@ -97,6 +117,7 @@ internal static class VoiceWinkHttpClients
         services.AddHttpClient("images", c => c.Timeout = TimeSpan.FromMinutes(5))
             .AddHttpMessageHandler<RetryingHandler>()
             .AddHttpMessageHandler<ConnectTimeoutTranslatingHandler>()
+            .AddHttpMessageHandler(sp => LocalOnly(sp, allowThisPc: false))
             .UseSocketsHttpHandler((h, _) => h.ConnectTimeout = ConnectTimeout);
         services.AddHttpClient("transcription", c =>
             {
@@ -104,6 +125,7 @@ internal static class VoiceWinkHttpClients
                 c.MaxResponseContentBufferSize = HttpResponseExtensions.MaxTextResponseBytes;
             })
             .AddHttpMessageHandler<ConnectTimeoutTranslatingHandler>()
+            .AddHttpMessageHandler(sp => LocalOnly(sp, allowThisPc: false))
             .UseSocketsHttpHandler((h, _) => h.ConnectTimeout = ConnectTimeout);
         // TRN-29: the resident parakeet-server on loopback. NEITHER handler, on purpose: no
         // RetryingHandler (a local failure is a PROCESS event, never a network blip), and no
@@ -132,6 +154,7 @@ internal static class VoiceWinkHttpClients
                 c.MaxResponseContentBufferSize = HttpResponseExtensions.MaxTextResponseBytes;
             })
             .AddHttpMessageHandler<ConnectTimeoutTranslatingHandler>()
+            .AddHttpMessageHandler(sp => LocalOnly(sp, allowThisPc: true))
             .UseSocketsHttpHandler((h, _) =>
             {
                 h.ConnectTimeout = ConnectTimeout;

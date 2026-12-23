@@ -23,6 +23,11 @@ public sealed class LifetimeMetricsService
     // and image is recorded whether or not History is on. Same boundary, so tests seam both together.
     private readonly UsageDays _usageDays;
     private readonly SemaphoreSlim _stateLock = new(1, 1);
+    // UI-61: one path is enough, because a recording that starts drops every kept Retry and last recording.
+    // shortcut: the first delivered text counts even if a Retry recovers more, add the difference when totals must match the final text.
+    private string? _lastCountedRecording;
+    // LIC-46: apart from the one above, so a Retry that completes a partial text still adds its one.
+    private string? _lastCompleteRecording;
 
     public event Action? MetricsChanged;
 
@@ -62,30 +67,53 @@ public sealed class LifetimeMetricsService
         }
     }
 
-    public async Task RecordTranscriptionAsync(string metricsText, DateTime timestampUtc, CancellationToken ct = default)
+    /// <summary>LIC-46: dictations with complete text since the first one the totals hold, and their distinct local days (null when only the days are unknown); null when the count is unknown.</summary>
+    public (int Dictations, int? Days)? CompleteUse =>
+        TryReadState(out var state) && state.CompleteDictations is int dictations ? (dictations, state.DictationDays) : null;
+
+    /// <summary>Counts a finished dictation; transcribing the same <paramref name="recordingPath"/> again adds nothing (UI-61), except to <see cref="CompleteUse"/> when it is the first <paramref name="complete"/> text (LIC-46).</summary>
+    public async Task RecordTranscriptionAsync(string metricsText, DateTime timestampUtc, string? recordingPath = null, bool complete = true, CancellationToken ct = default)
     {
         await EnsureInitializedAsync(ct).ConfigureAwait(false);
 
         await _stateLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            var again = IsSameRecording(recordingPath, _lastCountedRecording);
+            var addsComplete = complete && !IsSameRecording(recordingPath, _lastCompleteRecording);
+            if (again && !addsComplete)
+                return;
+
             var snap = Snapshot();
             var state = NormalizeToday(MigrateIfLegacy(ReadStateUnsafe(snap), snap), snap);
             var metricsTimestampUtc = timestampUtc.Kind == DateTimeKind.Utc
                 ? timestampUtc
                 : timestampUtc.ToUniversalTime();
 
-            state = state with
+            // LIC-46: only from the first dictation these totals hold, so the two always cover the same use.
+            if (state.Total == 0)
+                state = state with { CompleteDictations = 0, DictationDays = 0 };
+            if (addsComplete)
             {
-                Total = state.Total + 1,
-                TotalCharacters = state.TotalCharacters + metricsText.Length,
-                TotalWords = state.TotalWords + CountWords(metricsText),
-                Today = _boundary.LocalDateOf(metricsTimestampUtc) == snap.TodayLocal
-                    ? state.Today + 1
-                    : state.Today
-            };
+                state = CountComplete(state, _boundary.LocalDateOf(metricsTimestampUtc));
+                _lastCompleteRecording = recordingPath;
+            }
+            if (!again)
+                state = state with
+                {
+                    Total = state.Total + 1,
+                    TotalCharacters = state.TotalCharacters + metricsText.Length,
+                    TotalWords = state.TotalWords + CountWords(metricsText),
+                    Today = _boundary.LocalDateOf(metricsTimestampUtc) == snap.TodayLocal
+                        ? state.Today + 1
+                        : state.Today
+                };
 
             WriteStateUnsafe(state);
+            if (again)
+                return;
+
+            _lastCountedRecording = recordingPath;
             // Under the same lock, so two completions landing together cannot both count a new day.
             _usageDays.Record(metricsTimestampUtc);
         }
@@ -96,6 +124,18 @@ public sealed class LifetimeMetricsService
 
         MetricsChanged?.Invoke();
     }
+
+    private static bool IsSameRecording(string? path, string? counted) =>
+        path != null && string.Equals(path, counted, StringComparison.OrdinalIgnoreCase);
+
+    private static LifetimeMetricsState CountComplete(LifetimeMetricsState state, DateTime day) => state with
+    {
+        CompleteDictations = state.CompleteDictations + 1,
+        // After an earlier day (clock set back, travel) a day could count twice, so the days stay unknown.
+        DictationDays = day < state.LastDictationDay ? null
+            : day > state.LastDictationDay ? state.DictationDays + 1 : state.DictationDays,
+        LastDictationDay = day
+    };
 
     /// <summary>
     /// A finished image generation. It counts as a day of use (LNC-14) and nothing else: the
@@ -303,5 +343,14 @@ public sealed class LifetimeMetricsService
         /// 2026-10-15, or corrected once by <see cref="ExcludeImagesUnsafeAsync"/>. Absent
         /// (false) in a state written before then.</summary>
         public bool ImagesExcluded { get; init; }
+
+        /// <summary>LIC-46: see <see cref="CompleteUse"/>; null for good on an install that dictated before this count existed.</summary>
+        public int? CompleteDictations { get; init; }
+
+        /// <summary>LIC-46: the distinct local days of <see cref="CompleteDictations"/>; null once a day came before the last one counted.</summary>
+        public int? DictationDays { get; init; }
+
+        /// <summary>LIC-46: the last day counted in <see cref="DictationDays"/>.</summary>
+        public DateTime LastDictationDay { get; init; }
     }
 }

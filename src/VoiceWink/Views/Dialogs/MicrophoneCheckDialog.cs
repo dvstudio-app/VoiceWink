@@ -7,14 +7,15 @@ using VoiceWink.Services.Audio;
 namespace VoiceWink.Views.Dialogs;
 
 /// <summary>
-/// AUD-50/51: the microphone test as a dialog, shared by Settings → Audio and the Home cut-out notice.
+/// AUD-50/51: the microphone test as a dialog, shared by Settings → Audio, the Home cut-out notice and the microphone-problem pills (AUD-64).
 /// </summary>
 public static class MicrophoneCheckDialog
 {
     private static ILogger Logger => Log.ForContext(typeof(MicrophoneCheckDialog));
 
     /// <summary>Shows the test; never throws, and closes the panel on every path.</summary>
-    public static async Task OpenAsync(XamlRoot xamlRoot, Func<MicrophoneCheckRecorder> factory)
+    /// <param name="onOpened">Runs once the dialog is on screen; never when another dialog holds the slot (AUD-64).</param>
+    public static async Task OpenAsync(XamlRoot xamlRoot, Func<MicrophoneCheckRecorder> factory, Action? onOpened = null)
     {
         try
         {
@@ -35,6 +36,7 @@ public static class MicrophoneCheckDialog
                 args.Cancel = true;
                 panel.InvokeAction();
             };
+            if (onOpened != null) dialog.Opened += (_, _) => onOpened();
             // Closing drops a running test before the dialog goes; disposal runs off this thread.
             dialog.Closing += (_, _) => panel.Close();
             try { await DialogLease.MainWindow.ShowAsync(dialog, "Microphone check"); }

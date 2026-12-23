@@ -111,9 +111,8 @@ internal static class ClipboardDibConverter
     /// </summary>
     private static async Task<(byte[] Pixels, int Width, int Height)> DecodeAsync(byte[] imageBytes)
     {
-        using var input = new InMemoryRandomAccessStream();
-        await input.WriteAsync(imageBytes.AsBuffer());
-        input.Seek(0);
+        // IMG-44: read in place; copying a 254 MiB 8K image into a WinRT stream peaked 820 MiB above it.
+        using var input = new MemoryStream(imageBytes, writable: false).AsRandomAccessStream();
 
         var decoder = await BitmapDecoder.CreateAsync(input);
         var width = checked((int)decoder.PixelWidth);

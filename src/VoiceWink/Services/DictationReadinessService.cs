@@ -36,11 +36,13 @@ public sealed class DictationReadinessService : IDisposable
 
     private MicrophoneCheck _microphone = MicrophoneCheck.Unknown;
     private bool _microphoneRead;
+    private IReadOnlyList<AudioDeviceInfo>? _microphones;
     private bool _noticeArmed;
     private int _noticeDue;
     private int _disposed;
     private DictationReadiness _current = DictationReadiness.Ready;
     private string _downloadSet = "";
+    private int _hookReadyLogged;
 
     public DictationReadinessService(SettingsService settings, ApiKeyManager apiKeys,
         TranscriptionServiceRegistry registry, ModelDownloadManager downloads, AudioDeviceManager devices,
@@ -58,7 +60,7 @@ public sealed class DictationReadinessService : IDisposable
 
         BackgroundDownloads.Instance.Changed += OnDownloadsChanged;
         _apiKeys.KeyChanged += OnKeyChanged;
-        _hotkeys.HookEnabled += OnHookChanged;
+        _hotkeys.HookEnabled += OnHookEnabled;
         _hotkeys.HookDied += OnHookChanged;
         // UI-53: a lost hook, a licence change or a settings switch raises nothing, so the tray re-reads on a clock.
         // UI-53b: without device notifications the clock recounts microphones itself.
@@ -73,6 +75,12 @@ public sealed class DictationReadinessService : IDisposable
 
     /// <summary>Raised on any thread when <see cref="Current"/> changes.</summary>
     internal event Action? Changed;
+
+    /// <summary>UI-55: the last device list read, or null when none could be.</summary>
+    internal IReadOnlyList<AudioDeviceInfo>? Microphones => Volatile.Read(ref _microphones);
+
+    /// <summary>Raised on any thread after <see cref="Microphones"/> is read again.</summary>
+    internal event Action? MicrophonesRead;
 
     /// <summary>Raised on any thread once the first speech model has arrived and everything else is ready.</summary>
     internal event Action? ReadyNoticeDue;
@@ -98,7 +106,7 @@ public sealed class DictationReadinessService : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         BackgroundDownloads.Instance.Changed -= OnDownloadsChanged;
         _apiKeys.KeyChanged -= OnKeyChanged;
-        _hotkeys.HookEnabled -= OnHookChanged;
+        _hotkeys.HookEnabled -= OnHookEnabled;
         _hotkeys.HookDied -= OnHookChanged;
         _deviceWatcher?.Dispose();
         _deviceDebounce.Dispose();
@@ -106,6 +114,21 @@ public sealed class DictationReadinessService : IDisposable
     }
 
     private void OnKeyChanged(string provider) => _ = RefreshAsync();
+
+    private void OnHookEnabled()
+    {
+        // LNC-2: the first hook start only; the clock is read here, the line is written off the hook thread.
+        if (Interlocked.Exchange(ref _hookReadyLogged, 1) == 0)
+        {
+            var now = DateTime.UtcNow;
+            _ = Task.Run(() =>
+            {
+                if (HookBudget.ElapsedMs(HookBudget.ProcessStartUtc(), now) is { } ms)
+                    Logger.Information("Hotkey ready {ElapsedMs} ms after process start", ms);
+            });
+        }
+        OnHookChanged();
+    }
 
     private void OnHookChanged() => _ = RefreshAsync();
 
@@ -125,6 +148,7 @@ public sealed class DictationReadinessService : IDisposable
                         Publish(early);
                     _microphone = await ReadMicrophoneAsync(fresh: devicesChanged).ConfigureAwait(false);
                     _microphoneRead = true;
+                    MicrophonesRead?.Invoke();
                 }
                 var result = Read(out var facts, out var anyLocal);
                 if (StepNotice(_settings, ref _noticeArmed, facts.SpeechModel, result.IsReady, anyLocal))
@@ -146,7 +170,7 @@ public sealed class DictationReadinessService : IDisposable
 
     private DictationReadiness Read(out DictationFacts facts, out bool anyLocal)
     {
-        facts = new DictationFacts(ReadLicence(), ReadSpeechModel(out var provider, out anyLocal), provider,
+        facts = new DictationFacts(ReadLicence(), ReadSpeechModel(_settings, _registry, _downloads, out var provider, out anyLocal), provider,
             _microphone, DictationReadiness.ShortcutOf(_hotkeys.IsHookRunning, _hotkeys.IsHookDead), ReadRewrite());
         return DictationReadiness.Decide(facts);
     }
@@ -203,20 +227,21 @@ public sealed class DictationReadinessService : IDisposable
     }
 
     // shortcut: a downloaded local model counts as ready without asking whether its engine runs on this PC; the first press still reports that, upgrade if a user sees Ready for such a model.
-    private SpeechModelCheck ReadSpeechModel(out string? cloudProvider, out bool anyLocal)
+    internal static SpeechModelCheck ReadSpeechModel(SettingsService settings, TranscriptionServiceRegistry registry,
+        ModelDownloadManager downloads, out string? cloudProvider, out bool anyLocal)
     {
         cloudProvider = null;
         anyLocal = false;
         try
         {
-            var installed = InstalledCatalogModels.Known(_downloads.GetDownloadedModels());
+            var installed = InstalledCatalogModels.Known(downloads.GetDownloadedModels());
             anyLocal = installed.Count > 0;
             var selected = CloudModels.Canonicalize(
-                _settings.GetString(AppDefaults.SelectedModelName, AppDefaults.DefaultWhisperModel));
+                settings.GetString(AppDefaults.SelectedModelName, AppDefaults.DefaultWhisperModel));
             if (CloudModels.Models.FirstOrDefault(m => m.Name == selected) is { } cloud)
             {
                 cloudProvider = cloud.Provider.ToString();
-                return _registry.HasKeyFor(cloud.Provider) ? SpeechModelCheck.Ok : SpeechModelCheck.NoKey;
+                return LocalOnlyMode.IsOn(settings) ? SpeechModelCheck.LocalOnly : registry.HasKeyFor(cloud.Provider) ? SpeechModelCheck.Ok : SpeechModelCheck.NoKey;
             }
             if (RunnableTranscriptionModels.Preselect(installed, selected) is not null)
                 return SpeechModelCheck.Ok;
@@ -239,11 +264,13 @@ public sealed class DictationReadinessService : IDisposable
             // After a change, a joined in-flight scan could return the list from before it (AUD-20).
             var devices = await (fresh ? _devices.RefreshDevicesFreshAsync() : _devices.RefreshDevicesAsync())
                 .WaitAsync(MicrophoneBudget).ConfigureAwait(false);
+            Volatile.Write(ref _microphones, _devices.LastEnumerationFailed ? null : devices);
             return DictationReadiness.MicrophoneOf(devices.Count, _devices.LastEnumerationFailed);
         }
         catch (Exception ex)
         {
             Logger.Debug(ex, "Dictation readiness: microphone read failed or timed out");
+            Volatile.Write(ref _microphones, null);
             return MicrophoneCheck.Unknown;
         }
     }
@@ -255,6 +282,8 @@ public sealed class DictationReadinessService : IDisposable
             if (!_enhancement.IsEnabled) return RewriteCheck.Off;
             // The route the active prompt runs, so a provider or model override and an image prompt are judged as dictation runs them.
             var route = PromptThatWillRun.Route(_enhancement, _settings, viewModelIsEnabled: true);
+            if (_enhancement.IsBlockedByLocalOnly(route))
+                return RewriteCheck.LocalOnly;
             return DictationReadiness.RewriteOf(TextModelReadiness.OfRoute(route, _enhancement.SelectedProvider,
                     p => SetupAiFinish.FactsOf(_settings, q => _apiKeys.GetApiKey(q.ToString().ToLowerInvariant()), _enhancement.RequiresApiKey, p),
                     OnThisPcAvailability.IsOffered, _localModels.IsInstalled, out _));

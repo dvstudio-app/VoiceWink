@@ -210,7 +210,7 @@ public sealed class AudioFileProcessor
     ///
     /// <para><b>512 MB does NOT exceed every provider limit, and an earlier version of this comment
     /// claimed it did</b> (both diff reviewers, r2). The app's own table in
-    /// <c>AudioTranscribePage.GetProviderFileSizeLimitMB</c> allows Deepgram 2000 MB and ElevenLabs
+    /// <c>CloudUploadLimit.LimitMB</c> allows Deepgram 2000 MB and ElevenLabs
     /// 3000 MB, and local models have no limit at all. So the honest statement of the residual is:
     /// a converted file between 512 MB (~4.7 hours) and those limits IS transcribable and DOES skip
     /// the gain — a real, narrow instance of the AUD-2 defect class this card exists to close.</para>

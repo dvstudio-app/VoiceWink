@@ -27,10 +27,12 @@ public partial class LicenseViewModel : ObservableObject
 
     // LNC-14: the days-of-use count behind "Leave a review", the clipboard behind Tell a friend's copy
     // buttons and the found-us report. Null only through the one-argument constructor the tests use (no
-    // review link, a copy that reports failure, no found-us question); the DI constructor supplies all three.
+    // review link, a copy that reports failure, no found-us question); the DI constructor supplies them all.
     private readonly UsageDays? _usageDays;
     private readonly ClipboardService? _clipboard;
     private readonly FoundUsReport? _foundUs;
+    // LIC-46: the trial-ended key box's own count; null as above (no line).
+    private readonly LifetimeMetricsService? _metrics;
 
     // Cross-command in-flight flag. Interlocked so concurrent entry from two different
     // commands (e.g., an OnLoaded refresh + a user-clicked Activate) is fully serialized.
@@ -71,7 +73,7 @@ public partial class LicenseViewModel : ObservableObject
 
     private enum TurnedAwayClick { None, Check, Activate, Deactivate, StartTrial, ReturnToTryout }
     /// <summary>
-    /// The user asked for the key form over a live tryout ("Activate now" on the tryout card). A
+    /// The user asked for the key form over a live tryout ("I have a key" on the tryout card). A
     /// panel-plan INPUT (<see cref="LicensePanelPlan.Resolve"/>), owned here rather than by the page
     /// since LIC-19 so this VM's own commands can clear it: a status transition always wins
     /// (<c>OnStatusChanged</c>), and <see cref="ReturnToTryout"/> is the user's way back.
@@ -169,17 +171,18 @@ public partial class LicenseViewModel : ObservableObject
     /// <summary>The tests' constructor: no review link, a copy that reports failure. Internal, so the
     /// container can only ever take the one below — a missing registration then fails loudly at resolve
     /// time instead of quietly losing "Leave a review" and "Copy link".</summary>
-    internal LicenseViewModel(LicenseService license) : this(license, usageDays: null, clipboard: null, foundUs: null)
+    internal LicenseViewModel(LicenseService license) : this(license, usageDays: null, clipboard: null, foundUs: null, metrics: null)
     {
     }
 
     /// <summary>The DI constructor.</summary>
-    public LicenseViewModel(LicenseService license, UsageDays? usageDays, ClipboardService? clipboard, FoundUsReport? foundUs)
+    public LicenseViewModel(LicenseService license, UsageDays? usageDays, ClipboardService? clipboard, FoundUsReport? foundUs, LifetimeMetricsService? metrics)
     {
         _license = license;
         _usageDays = usageDays;
         _clipboard = clipboard;
         _foundUs = foundUs;
+        _metrics = metrics;
         // Read-only state first so the page can render without waiting for network.
         // Status is seeded from the synchronous GetCachedSnapshot so a freshly-resolved
         // VM doesn't briefly flash "Unlicensed" to the user before the async refresh
@@ -263,6 +266,9 @@ public partial class LicenseViewModel : ObservableObject
 
     /// <summary>"Check now" past the Lemon Squeezy sunset, when nothing changed (LIC-40).</summary>
     internal const string ServerRetiredNoChangeMessage = "Checked on this device — no change.";
+
+    /// <summary>An activation after which recording is allowed; it speaks for the licence only, not the microphone or model (LIC-55).</summary>
+    internal const string ActivationSuccessMessage = "Activated just now — dictation is unlocked.";
 
     private async Task DoCheckAsync(bool force, bool announce)
     {
@@ -470,10 +476,8 @@ public partial class LicenseViewModel : ObservableObject
 
         AttemptMessage = null;
         ActivationLimitReached = false;
-        // Cleared rather than confirmed on the way out (see the finally): a panel transition or the
-        // amber banner already tells the user what happened, and two surfaces narrating one event is
-        // how "Activated" ends up rendered beside "Activation failed" (LIC-15).
         Announce("Activating…", LicenseActivityKind.Progress);
+        var unlocked = false;
         try
         {
             var result = await _license.ActivateAsync(key, expectedActivationEpoch: _projectedEpoch);
@@ -501,22 +505,16 @@ public partial class LicenseViewModel : ObservableObject
                 {
                     Logger.Warning(refreshEx, "RefreshLocalState threw after successful activation; UI may show stale key/timestamp until next refresh");
                 }
+                unlocked = !LicenseService.IsRecordingBlocked(Status);
             }
             else
             {
+                // The first attempt stores the label; shown now, not on the tick, which would rebuild the key box mid-typing (LIC-55).
+                InstanceLine = FormatInstanceLine(_license.GetInstanceLabel());
                 ActivationLimitReached = result.ActivationLimitReached;
                 var refusal = ActivationRefusalText(result);
-                // Only adopt the service's "Invalid" signal when we weren't holding a
-                // richer state. A failed activation doesn't modify any stored license
-                // state — CheckAsync would return the original value on next call — so
-                // clobbering FirstRunGrace / OfflineGrace / Activated / DisabledReadOnly
-                // with Invalid desyncs the VM from persistent state and flashes a wrong
-                // chip until the next Refresh reconciles.
-                if (Status == LicenseStatus.Unlicensed)
-                    Status = result.Status;
-                // Published AFTER the status assignment: the assignment clears the attempt message as
-                // a panel-plan input change, and a refusal written before it would be swallowed by
-                // the very transition it explains (Codex plan round, LIC-19). An outcome that may
+                // Status is not touched: a failed activation stores nothing, so the next tick would put
+                // the old status back and clear this refusal with it (LIC-55). An outcome that may
                 // have left a seat behind must outlive this page — and ONLY that outcome. The
                 // activation-limit refusal is a clean "no" (SeatMayBeConsumed is false), so it is an
                 // attempt message like any other; making it durable is how it came to stand on the
@@ -544,7 +542,9 @@ public partial class LicenseViewModel : ObservableObject
         finally
         {
             ExitBusy();
-            ActivityMessage = null;
+            // Only a success is confirmed here: a refusal has its own banner (LIC-15, LIC-55).
+            if (unlocked) Announce(ActivationSuccessMessage, LicenseActivityKind.Success);
+            else ActivityMessage = null;
         }
     }
 
@@ -740,13 +740,18 @@ public partial class LicenseViewModel : ObservableObject
 
     // A status transition always wins over the user's request for the key form: a successful
     // activation, a refresh or the tick landing a new status snaps the page back to the real state.
-    partial void OnStatusChanged(LicenseStatus value) => ActivateFormRequested = false;
+    partial void OnStatusChanged(LicenseStatus value)
+    {
+        ActivateFormRequested = false;
+        // "Dictation is unlocked" must not outlive the status it was said about (LIC-55).
+        if (ActivityMessage == ActivationSuccessMessage) ActivityMessage = null;
+    }
 
     /// <summary>
     /// Leave the key form and return to the tryout card. A COMMAND behind the busy gate, not a page
     /// flag flip (Codex revised-plan round, LIC-19): flipping the flag while an activation from the
-    /// form was still in flight let its late refusal — published after its own status assignment, by
-    /// the rule above — land on the tryout card, which is the exact defect this change removes. An
+    /// form was still in flight let its late refusal land
+    /// on the tryout card, which is the exact defect this change removes. An
     /// overlapping click is turned away with the same notice as every other command.
     /// </summary>
     [RelayCommand]
@@ -855,11 +860,9 @@ public partial class LicenseViewModel : ObservableObject
     /// <summary>
     /// Re-seed <see cref="Status"/> and the local projections from the service's cached state,
     /// without touching the network — the same read the constructor performs. Exists for the
-    /// onboarding License step's trial button (LIC-21 PR A, owner UAT 2026-09-06): a failed
-    /// activation from <c>Unlicensed</c> adopts the service's <c>Invalid</c> signal into this
-    /// TRANSIENT view-model (LIC-1 — nothing was persisted), and the button's click-time guard then
-    /// read that UI-only status as a stored-key machine, re-rendered the step, and needed a second
-    /// click. The guard resolves from this instead, so only a REAL stored key re-renders.
+    /// onboarding License step's trial button (LIC-21 PR A): a key stored moments ago, by this step or
+    /// another page, must be seen at click time, because starting the trial over it would burn the
+    /// trial. The button's guard resolves from this, so only a REAL stored key re-renders the step.
     /// <para>A no-op while busy, for <see cref="ReprojectLocalState"/>'s reason: overwriting
     /// <see cref="Status"/> from the cache under an in-flight command would land moments before the
     /// command writes the real outcome, and the status assignment's plan-input rule would clear an
@@ -873,13 +876,13 @@ public partial class LicenseViewModel : ObservableObject
     }
 
     [RelayCommand]
-    public void Buy() => OpenUrl(VoiceWinkUrls.Buy);
+    public Task BuyAsync() => OpenUrlAsync(VoiceWinkUrls.Buy);
 
     [RelayCommand]
-    public void OpenCustomerPortal() => OpenUrl(VoiceWinkUrls.CustomerPortal);
+    public Task OpenCustomerPortalAsync() => OpenUrlAsync(VoiceWinkUrls.CustomerPortal);
 
     [RelayCommand]
-    public void ForgotKey() => OpenUrl(VoiceWinkUrls.LostKey);
+    public Task ForgotKeyAsync() => OpenUrlAsync(VoiceWinkUrls.LostKey);
 
     // ── LNC-14: rating, review and feedback links ───────────────────
     //
@@ -894,6 +897,9 @@ public partial class LicenseViewModel : ObservableObject
     /// reason for leaving <see cref="IsBusy"/> out too); the panel picks it up at its next rebuild.
     /// </summary>
     public int DaysOfUse => _usageDays?.Count ?? 0;
+
+    /// <summary>LIC-46: the user's own count for the trial-ended key box, or null for no line; read live like <see cref="DaysOfUse"/>, and no rebuild trigger for the same reason.</summary>
+    public string? TrialUsageLine => TrialEndedLines.UsageLine(_metrics?.CompleteUse);
 
     private const string SupportMailFailure = "Couldn't open your email app. Write to " + VoiceWinkUrls.SupportEmail + ".";
 
@@ -919,11 +925,11 @@ public partial class LicenseViewModel : ObservableObject
     }
 
     [RelayCommand]
-    public void OpenWhyNotBuyingMail() =>
-        OpenOrReport(FeedbackLinks.BuildWhyNotBuyingMailto(AboutInfo.CurrentVersion), SupportMailFailure);
+    public Task OpenWhyNotBuyingMailAsync() =>
+        OpenOrReportAsync(FeedbackLinks.BuildWhyNotBuyingMailto(AboutInfo.CurrentVersion), SupportMailFailure);
 
     [RelayCommand]
-    public void OpenGitHub() => OpenOrReport(VoiceWinkUrls.GitHubRepository, "Couldn't open your browser.");
+    public Task OpenGitHubAsync() => OpenOrReportAsync(VoiceWinkUrls.GitHubRepository, "Couldn't open your browser.");
 
     [RelayCommand]
     public async Task OpenReviewAsync()
@@ -935,9 +941,9 @@ public partial class LicenseViewModel : ObservableObject
     /// <summary>Tell a friend's copy buttons; false when nothing was copied.</summary>
     public async Task<bool> CopyTextAsync(string text) => _clipboard is not null && await _clipboard.SetClipboardAsync(text);
 
-    private void OpenOrReport(string target, string failure)
+    private async Task OpenOrReportAsync(string target, string failure)
     {
-        if (!ShellLink.TryOpen(target))
+        if (!await ShellLink.TryOpenAsync(target))
             Announce(failure, LicenseActivityKind.Failure);
     }
 
@@ -1028,9 +1034,16 @@ public partial class LicenseViewModel : ObservableObject
     private static string? FormatInstanceLine(string? label) =>
         string.IsNullOrWhiteSpace(label) ? null : $"This device: {label}";
 
-    // Fail-soft and silent, as before: Buy, View my order and the lost-key link carry their destination
-    // in a tooltip. The launch itself is ShellLink's, shared with the LNC-14 links.
-    private static void OpenUrl(string url) => ShellLink.TryOpen(url);
+    /// <summary>LIC-54: Windows refused to open this address; the page shows it.</summary>
+    internal event Action<string>? LinkBlocked;
+
+    /// <summary>The launch, replaced in tests because the real one starts a browser.</summary>
+    internal Func<string, Task<bool>> OpenLink { get; init; } = ShellLink.TryOpenAsync;
+
+    private async Task OpenUrlAsync(string url)
+    {
+        if (!await OpenLink(url)) LinkBlocked?.Invoke(url);
+    }
 }
 
 /// <summary>

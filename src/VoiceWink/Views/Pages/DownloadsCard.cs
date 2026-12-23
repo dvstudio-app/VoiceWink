@@ -10,10 +10,10 @@ namespace VoiceWink.Views.Pages;
 
 /// <summary>
 /// The model downloads in progress, one row each: name and size, a progress bar, "45% · 1.2 of
-/// 2.7 GB", and Cancel — or, for a stopped download its owner still wants, Download (owner,
-/// 2026-10-17: a multi-gigabyte download must be visible and cancellable, in setup too). Reads
+/// 2.7 GB", and Cancel — or, for a stopped download its owner still wants, Download and, with another
+/// model installed, "Use …" (ONB-21). Owner, 2026-10-17: a multi-gigabyte download must be visible and cancellable, in setup too. Reads
 /// <see cref="BackgroundDownloads"/>, so a download shows the same wherever it was started; shown on
-/// Home and in custom setup's speech step, collapsed while there is nothing to show.
+/// Home, in custom setup's speech step and under Express setup's steps, collapsed while there is nothing to show.
 /// <para>Only plain controls the app already renders (Border, Grid, StackPanel, TextBlock,
 /// ProgressBar). Listens while loaded; one refresh is queued at a time, since a download reports as
 /// often as it reads.</para>
@@ -45,7 +45,7 @@ internal sealed class DownloadsCard
                 FontSize = 15,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-            });
+            }.AsHeading(2));
         }
         content.Children.Add(_rows);
 
@@ -87,24 +87,25 @@ internal sealed class DownloadsCard
         _refreshQueued = false;
         var rows = BackgroundDownloads.Instance.Snapshot()
             .Where(r => (_showStopped || !r.Stopped) && (_include is null || _include(r.Key)))
+            .Select(r => (Row: r, Alternative: r.Alternative?.Invoke()))
             .ToList();
 
         // Rows are rebuilt only when the set changes, so a button under the pointer stays put while
         // its download moves.
-        var layout = string.Join("|", rows.Select(r => $"{r.Key}:{r.Stopped}"));
+        var layout = string.Join("|", rows.Select(r => $"{r.Row.Key}:{r.Row.Stopped}:{r.Alternative?.DisplayName}"));
         if (layout != _layout)
         {
             _layout = layout;
             _rows.Children.Clear();
             _views.Clear();
-            foreach (var row in rows)
+            foreach (var (row, alternative) in rows)
             {
-                var view = new RowView();
+                var view = new RowView(alternative);
                 _views[row.Key] = view;
                 _rows.Children.Add(view.Root);
             }
         }
-        foreach (var row in rows)
+        foreach (var (row, _) in rows)
             _views[row.Key].Show(row);
         Element.Visibility = rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -137,12 +138,20 @@ internal sealed class DownloadsCard
         private readonly AppTheme.ActionToggleButton _button = AppTheme.CreateActionToggleButton("Download", "Cancel", compact: true);
         private DownloadRow? _row;
 
-        internal RowView()
+        internal RowView(DownloadAlternative? alternative)
         {
             var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             text.Children.Add(_title);
             text.Children.Add(_bar);
             text.Children.Add(_detail);
+            if (alternative is not null)
+            {
+                var use = AppTheme.CreateCompactButton($"Use {alternative.DisplayName}",
+                    onClick: (_, _) => BackgroundDownloads.Instance.UseInstead(alternative));
+                use.HorizontalAlignment = HorizontalAlignment.Left;
+                use.Margin = new Thickness(0, 8, 0, 0);
+                text.Children.Add(use);
+            }
 
             _button.Element.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(_button.Element, 1);

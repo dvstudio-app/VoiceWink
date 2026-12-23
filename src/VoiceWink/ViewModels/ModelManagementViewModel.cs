@@ -166,10 +166,22 @@ public partial class ModelManagementViewModel : ObservableObject
 
     /// <summary>
     /// Returns the human-readable display name for a language ISO code,
-    /// falling back to the raw code if not found.
+    /// falling back to the raw code if not found. A list (LNG-1) gives each name: "English, Dutch".
     /// </summary>
     public static string GetLanguageDisplayName(string isoCode)
-        => LanguageDisplayNames.TryGetValue(isoCode, out var name) ? name : isoCode;
+        => LanguageSet.IsSet(isoCode)
+            ? string.Join(", ", LanguageSet.Normalize(isoCode).Split(',').Select(c => LanguageDisplayNames[c]))
+            : LanguageDisplayNames.TryGetValue(isoCode, out var name) ? name : isoCode;
+
+    /// <summary>LNG-1: the remembered "My languages" list, kept while another language is chosen; empty when there is none.</summary>
+    internal string MyLanguages => _settings.GetString(AppDefaults.MyLanguages, "");
+
+    /// <summary>LNG-1: applies the "My languages" pickers' value and remembers it when it is a list.</summary>
+    internal void SetMyLanguages(string value)
+    {
+        _settings.SetString(AppDefaults.MyLanguages, LanguageSet.IsSet(value) ? value : "");
+        SelectedLanguage = value;
+    }
 
     /// <summary>
     /// UI-11: the GPU acceleration preference, for the Models page row that sits above the local
@@ -291,7 +303,7 @@ public partial class ModelManagementViewModel : ObservableObject
     }
 
     /// <summary>The Downloads card's line under a cancelled download of the selected speech model.</summary>
-    internal const string StoppedDownloadNote = "Download cancelled. Dictation needs this model.";
+    internal const string StoppedDownloadNote = "Download cancelled. Dictation needs a speech model.";
 
     /// <summary>
     /// After a Cancel on the Downloads card or the Models page (<c>BackgroundDownloads.CancelledByUser</c>):
@@ -320,8 +332,22 @@ public partial class ModelManagementViewModel : ObservableObject
             // recording path never updates the row's IsDownloaded (self-review, 2026-10-17).
             stillWanted: () => ModelDiskReconciliation.IsSameModel(name, SelectedModelName)
                                && FindRow(name) is not { IsDownloading: true }
-                               && !IsOnDisk(name));
+                               && !IsOnDisk(name),
+            alternative: () => InstalledAlternativeTo(name, SelectedLanguage) is { } installed
+                ? new Services.Transcription.DownloadAlternative(installed.DisplayName, () => _ = SelectModelAsync(installed))
+                : null);
     }
+
+    /// <summary>
+    /// The installed model to offer after <paramref name="name"/>'s download was cancelled, or null (ONB-21).
+    /// The app's own defaults come first: catalog order leads with the heaviest model, which may not suit this PC.
+    /// </summary>
+    internal ModelItemViewModel? InstalledAlternativeTo(string name, string language)
+        => PredefinedModels.Models
+            .Where(m => !ModelDiskReconciliation.IsSameModel(m.Name, name) && !ModelLanguageSupport.CannotRecognise(m, language))
+            .OrderBy(m => m.Name == DefaultLocalModel.ParakeetName ? 0 : m.Name == AppDefaults.DefaultWhisperModel ? 1 : 2)
+            .Select(m => FindRow(m.Name))
+            .FirstOrDefault(row => row is { IsDownloaded: true, UnavailableReason: "" } && IsOnDisk(row.Name));
 
     private ModelItemViewModel? FindRow(string name)
         => Models.FirstOrDefault(m => ModelDiskReconciliation.IsSameModel(m.Name, name));

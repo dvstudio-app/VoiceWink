@@ -22,10 +22,10 @@ namespace VoiceWink.Services.Transcription;
 ///
 /// <para><b>Why it wraps the OPERATION, not the request.</b> The obvious fix — adding
 /// <c>RetryingHandler</c> to the transcription pipeline — is unsafe: every client sends a
-/// <c>StreamContent</c> over a live <c>FileStream</c>, which a handler cannot replay, and a
+/// <c>StreamContent</c> over a live stream, which a handler cannot replay, and a
 /// partially-read stream uploads truncated audio that does not fail loudly (it transcribes to
 /// garbage). Re-invoking the whole operation sidesteps this entirely, because each client opens
-/// its own <c>FileStream</c> INSIDE <c>TranscribeAsync</c> — a second invocation gets a fresh
+/// its own audio (<c>CloudUploadAudio</c>) INSIDE <c>TranscribeAsync</c> — a second invocation gets a fresh
 /// stream, content and request by construction, with zero changes to any client (Codex plan
 /// review: four client refactors were unnecessary).</para>
 ///

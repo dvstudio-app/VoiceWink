@@ -20,7 +20,44 @@ internal static class HttpResponseExtensions
     /// </summary>
     public static Task<HttpResponseMessage> SendWithImageTimeoutTranslationAsync(
         this HttpClient http, HttpRequestMessage request, ILogger logger, string requestDescription, CancellationToken ct)
-        => RunWithImageTimeoutTranslationAsync(() => http.SendAsync(request, ct), http, logger, requestDescription, ct);
+        => RunWithImageTimeoutTranslationAsync(() => SendAndReceiveAsync(http, request, ct), http, logger, requestDescription, ct);
+
+    /// <summary>IMG-44: receives the whole reply into one <see cref="ImageReplyBody"/>; HttpClient's own buffer plus the reader's copy held an 8K reply about five times over.</summary>
+    private static async Task<HttpResponseMessage> SendAndReceiveAsync(
+        HttpClient http, HttpRequestMessage request, CancellationToken ct)
+    {
+        // HttpClient.Timeout stops at the headers here, so one deadline covers the headers and the body.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (http.Timeout != Timeout.InfiniteTimeSpan)
+            deadline.CancelAfter(http.Timeout);
+
+        var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+        try
+        {
+            using var received = response.Content;
+            try
+            {
+                response.Content = await ImageReplyBody.ReceiveAsync(received,
+                    response.IsSuccessStatusCode ? http.MaxResponseContentBufferSize : MaxTextResponseBytes,
+                    deadline.Token).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (!response.IsSuccessStatusCode
+                && ex.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded)
+            {
+                // The provider's status is the error to report, not the size of its error page.
+                response.Content = new StringContent($"[error page over {MaxTextResponseBytes} bytes, not read]");
+            }
+            return response;
+        }
+        catch (Exception ex)
+        {
+            response.Dispose();
+            // As HttpClient does: a read that broke because the deadline or the caller stopped it is a cancellation.
+            if (ex is HttpRequestException && deadline.IsCancellationRequested)
+                throw new TaskCanceledException(ex.Message, ex, deadline.Token);
+            throw;
+        }
+    }
 
     /// <summary>
     /// GET counterpart of <see cref="SendWithImageTimeoutTranslationAsync"/> for the
@@ -57,7 +94,7 @@ internal static class HttpResponseExtensions
             throw new InvalidOperationException(
                 $"Image response too large (over {limitMb} MB)", ex);
         }
-        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
             var timeoutSeconds = http.Timeout.TotalSeconds;
             // Warning: a provider timeout is environmental and fully handled (translated
@@ -154,8 +191,8 @@ internal static class HttpResponseExtensions
     /// </summary>
     internal const long MaxImageResponseBytes = 50 * 1024 * 1024;
 
-    /// <summary>IMG-35: Gemini-direct's image-response limit — an 8K transparent PNG reply measured ~110 MB.</summary>
-    internal const long MaxGeminiImageResponseBytes = 160 * 1024 * 1024;
+    /// <summary>IMG-44: Gemini-direct's image-response limit — the largest possible 8K PNG (random RGBA pixels) makes a 346 MiB reply.</summary>
+    internal const long MaxGeminiImageResponseBytes = 384 * 1024 * 1024;
 
     /// <summary>
     /// Read response content as string with size limit enforcement.
@@ -165,34 +202,16 @@ internal static class HttpResponseExtensions
         this HttpContent content, CancellationToken ct = default)
         => ReadWithLimitAsync(content, MaxTextResponseBytes, ct);
 
-    /// <summary>How much of an image reply's body the logs keep; the guard truncates it to 200 characters.</summary>
-    private const int ImageReplyExcerptBytes = 256;
-
     /// <summary>
-    /// Parses an image-generation reply (4K images can be 20–50 MB of base64) straight from its
-    /// bytes under the image limit, never as a string — see <see cref="ImageReplyJson"/>.
+    /// Parses an image-generation reply (an 8K image can be hundreds of MB of base64) straight from
+    /// its bytes, never as a string — see <see cref="ImageReplyJson"/>. The image clients' replies
+    /// arrive as an <see cref="ImageReplyBody"/>, already received under the client's own limit.
     /// </summary>
-    internal static async Task<ImageReplyJson> ReadImageJsonAsync(
-        this HttpContent content, CancellationToken ct = default, long maxBytes = MaxImageResponseBytes)
+    internal static async Task<ImageReplyJson> ReadImageJsonAsync(this HttpContent content, CancellationToken ct = default)
     {
-        var length = content.Headers.ContentLength;
-        if (length > maxBytes)
-            throw new InvalidOperationException(
-                $"Response size {length} exceeds limit of {maxBytes} bytes.");
-
-        using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var limited = new LimitedStream(stream, maxBytes);
-        var buffer = new MemoryStream((int)(length ?? 0));
-        await limited.CopyToAsync(buffer, ct).ConfigureAwait(false);
-
-        // The document keeps the buffer's array; nothing copies the body again.
-        var body = new ReadOnlyMemory<byte>(buffer.GetBuffer(), 0, (int)buffer.Length);
-        // The StreamReader this replaced dropped a UTF-8 byte-order mark; the parser does not.
-        if (body.Span.StartsWith("﻿"u8))
-            body = body[3..];
-        var excerpt = global::System.Text.Encoding.UTF8.GetString(
-            body.Span[..Math.Min(body.Length, ImageReplyExcerptBytes)]);
-        return new ImageReplyJson(global::System.Text.Json.JsonDocument.Parse(body), excerpt);
+        var body = content as ImageReplyBody
+            ?? await ImageReplyBody.ReceiveAsync(content, MaxImageResponseBytes, ct).ConfigureAwait(false);
+        return ImageReplyJson.Parse(body.Bytes);
     }
 
     private static async Task<string> ReadWithLimitAsync(HttpContent content, long maxBytes, CancellationToken ct)

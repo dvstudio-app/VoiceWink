@@ -39,6 +39,9 @@ internal static class VoiceWinkUrls
     /// <summary>Marketing landing page.</summary>
     public const string Marketing = "https://voicewink.app/?src=app";
 
+    /// <summary>The landing page's FAQ section, behind Help (UI-56); the site must keep the <c>#faq</c> anchor, and the link shares the <c>app</c> tag.</summary>
+    public const string Help = "https://voicewink.app/?src=app#faq";
+
     /// <summary>The landing page as the License page's "Tell a friend" shares it (LNC-14) — tagged
     /// <c>app-share</c> so a visit from a shared link is told from a click inside the app.</summary>
     public const string Share = "https://voicewink.app/?src=app-share";

@@ -89,6 +89,9 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
     // visible on a persistent error; collapsed in every other state.
     private readonly Border _dismissButton;
     private readonly FontIcon _dismissIcon;
+    private readonly PillTextButton _keepPlainTextButton; // PILL-12
+    private readonly PillTextButton _doneButton; // REL-68
+    private readonly TextBlock _spokenLine = PillAnnouncer.CreateSpokenLine(); // A11Y-5: never Raw like the mirrors beside it, or it goes silent
     private readonly Border _rootContainer;
     private readonly DispatcherTimer _pulseTimer;
     private readonly DispatcherTimer _elapsedTimer;
@@ -197,6 +200,10 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
     public event Action<PillHandle>? ActionRequested;
     /// <summary>Stop button tapped (pipeline/download/image-job pills).</summary>
     public event Action<PillHandle>? StopRequested;
+    /// <summary>"Keep the plain text" tapped during a long rewrite (PILL-12).</summary>
+    public event Action<PillHandle>? KeepPlainTextRequested;
+    /// <summary>"Done" tapped on an unconfirmed paste (REL-68).</summary>
+    public event Action<PillHandle>? DoneRequested;
     /// <summary>Pill right-clicked — request to hide it while its owner keeps running (2026-07-30).</summary>
     public event Action<PillHandle>? HideRequested;
     /// <summary>The body of a message pill was clicked (LNC-11): a left press on the background,
@@ -528,6 +535,9 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         ToolTipService.SetToolTip(_dismissButton, "Dismiss");
         AutomationProperties.SetName(_dismissButton, "Dismiss");
 
+        _keepPlainTextButton = new PillTextButton("Keep the plain text", () => _renderedHandle, h => KeepPlainTextRequested?.Invoke(h));
+        _doneButton = new PillTextButton("Done", () => _renderedHandle, h => DoneRequested?.Invoke(h));
+
         // Inner layout: [dot] [timer] [→ target] [visualizer] [stop] [redo].
         // StatusText is a full-span overlay (display-only, hit-test-transparent) so it can
         // center on the pill's midpoint; UpdateStatusPlacement gives it zone-sized margins
@@ -550,7 +560,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
             Width = 0,
             Height = 0,
             IsHitTestVisible = false,
-            Children = { _statusMeasure, _statusHeightProbe }
+            Children = { _statusMeasure, _statusHeightProbe, _spokenLine }
         };
         AutomationProperties.SetAccessibilityView(statusMeasureHost, AccessibilityView.Raw);
         AutomationProperties.SetAccessibilityView(_statusMeasure, AccessibilityView.Raw);
@@ -560,6 +570,8 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         Grid.SetColumn(_timerText, 1);
         Grid.SetColumn(_targetAppText, 2);
         Grid.SetColumn(Visualizer, 3);
+        Grid.SetColumn(_keepPlainTextButton.Element, 3); // right-aligned; the waveform is never on screen with it
+        Grid.SetColumn(_doneButton.Element, 3);
         Grid.SetColumn(statusMeasureHost, 0);
         Grid.SetColumn(StatusText, 0);
         Grid.SetColumnSpan(StatusText, 7);
@@ -573,6 +585,8 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         _innerGrid.Children.Add(Visualizer);
         _innerGrid.Children.Add(statusMeasureHost);
         _innerGrid.Children.Add(StatusText);
+        _innerGrid.Children.Add(_keepPlainTextButton.Element);
+        _innerGrid.Children.Add(_doneButton.Element);
         _innerGrid.Children.Add(_dismissButton);
         _innerGrid.Children.Add(_stopButton);
         _innerGrid.Children.Add(_redoButton);
@@ -804,9 +818,17 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
     {
         if (ShouldSkipUiWork()) return;
 
-        _timerText.Text = MiniRecorderLifecycleState.FormatElapsed(
-            _recordingStartTime,
-            DateTime.UtcNow);
+        if (_lastPresentation?.Content is PillContent.Pipeline { ShowsClock: true } working)
+        {
+            StatusText.Text = working.StatusLineAt(DateTime.UtcNow); // PILL-12
+            return;
+        }
+
+        var now = DateTime.UtcNow;
+        _timerText.Text = MiniRecorderLifecycleState.FormatElapsed(_recordingStartTime, now);
+        _timerText.Foreground = AppTheme.Brush(_viewModel.IsRecordingPastUploadLimit(now - _recordingStartTime) // TRN-114
+            ? AppTheme.AccentFor(MiniRecorderTone.Warning)
+            : AppTheme.TextSecondary);
     }
 
     private void ConfigureWindow()
@@ -934,7 +956,9 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
             if (!props.IsLeftButtonPressed) return;
             if (IsWithin(e.OriginalSource as DependencyObject, _stopButton)
                 || IsWithin(e.OriginalSource as DependencyObject, _redoButton)
-                || IsWithin(e.OriginalSource as DependencyObject, _dismissButton)) return;
+                || IsWithin(e.OriginalSource as DependencyObject, _dismissButton)
+                || IsWithin(e.OriginalSource as DependencyObject, _keepPlainTextButton.Element)
+                || IsWithin(e.OriginalSource as DependencyObject, _doneButton.Element)) return;
             if (!NativeInterop.GetCursorPos(out var cursor)) return;
 
             if (!_rootContainer.CapturePointer(e.Pointer)) return;
@@ -1464,11 +1488,24 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         RunOnUiThread(() =>
         {
             if (ShouldSkipUiWork()) return;
+            // PILL-12: a new percentage rewrites the line only; the full render below re-runs Show() and its log lines.
+            var progressOnly = !_isOffScreen
+                && presentation?.Content is PillContent.Pipeline next
+                && _lastPresentation is { Content: PillContent.Pipeline shown } last
+                && last.Handle == presentation.Handle
+                && next.DiffersOnlyInProgressFrom(shown);
             _renderedHandle = presentation?.Handle ?? PillHandle.None;
             _lastPresentation = presentation; // theme-change replay source (null = hidden)
+            if (progressOnly)
+            {
+                StatusText.Text = ((PillContent.Pipeline)presentation!.Content).StatusLineAt(DateTime.UtcNow);
+                return;
+            }
             // LNC-11: the click cue is decided HERE, for every branch, so a message's tooltip and
             // underline can never outlive the message on the pipeline pill that replaces it.
             ApplyMessageActionCue(presentation?.MessageAction ?? PillMessageAction.None);
+            _keepPlainTextButton.SetVisible(presentation?.Content is PillContent.Pipeline { OffersPlainText: true });
+            _doneButton.SetVisible(presentation?.Content is PillContent.Affordance { DoneTake: not null });
             switch (presentation?.Content)
             {
                 case null:
@@ -1478,7 +1515,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
                     RenderMessage(m.Text, m.Tone, presentation.CanDismiss);
                     break;
                 case PillContent.Pipeline p:
-                    UpdateState(p.State, p.StartedAtUtc, p.Notice, p.EnhancingText);
+                    UpdateState(p.State, p.StartedAtUtc, p.Notice, p.StatusLineAt(DateTime.UtcNow), p.ShowsClock);
                     break;
                 case PillContent.Download d:
                     RenderDownload(d.Fraction, d.ModelName);
@@ -1490,13 +1527,14 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
                     RenderAffordance(a.Kind, a.Text, a.Tone, presentation.CanDismiss);
                     break;
             }
+            PillAnnouncer.Announce(_spokenLine, presentation, _settings?.GetBool(AppDefaults.IsSoundFeedbackEnabled, true) ?? true);
         });
     }
 
     // ERR-PERSIST controller refactor: driven by Render(Pipeline). The controller only ever passes a
     // non-Idle state (Idle → ClearPipeline → a different surface / hidden), so there is no stale-Idle
     // clobber to guard and no per-window semantic timers here.
-    private void UpdateState(RecordingState state, DateTime? recordingStartTimeUtc, string? notice, string enhancingText)
+    private void UpdateState(RecordingState state, DateTime? recordingStartTimeUtc, string? notice, string statusLine, bool showsClock)
     {
         RunOnUiThread(() =>
         {
@@ -1574,7 +1612,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
                     _pulseTimer.Stop();
                     _elapsedTimer.Stop();
                     StatusText.Visibility = Visibility.Visible;
-                    StatusText.Text = "Transcribing...";
+                    StatusText.Text = statusLine;
                     // Text + stop icon match the pill accent in every non-recording state
                     // (owner 2026-07-31 — the recording phase alone stays neutral).
                     StatusText.Foreground = AppTheme.Brush(AppTheme.AccentBlue);
@@ -1593,15 +1631,15 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
                     _pulseTimer.Stop();
                     _elapsedTimer.Stop();
                     StatusText.Visibility = Visibility.Visible;
-                    // Enhancing shows ONE thing for its whole duration (owner, 2026-08-11) — the
-                    // image-options wait names itself instead (UI-5f). A 10 s
+                    // Enhancing names its stage for its whole duration (owner, 2026-08-11), with a clock
+                    // after a long wait (PILL-12) — the image-options wait names itself instead (UI-5f). A 10 s
                     // "Stop button to skip" hint used to replace this text: it spent the state
                     // indicator to point at a button already on screen, and never said the part
                     // that isn't obvious — that stopping HERE skips the enhancement and still
                     // pastes the raw transcript, rather than cancelling the dictation. Two
                     // rewordings (2026-07-08) failed to make it self-explaining; removed instead.
                     // Stop-during-Enhancing keeps skipping — only the hint is gone.
-                    StatusText.Text = enhancingText; // UI-5f: "Waiting for image options..." while that dialog waits
+                    StatusText.Text = statusLine;
                     StatusText.Foreground = AppTheme.Brush(AppTheme.AccentGreen);
                     SetStopAccent(AppTheme.AccentGreen);
                     _targetLabelAllowed = true;
@@ -1650,6 +1688,9 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
                 _dotGlow.Visibility = Visibility.Visible;
                 _pillBorder.BorderBrush = AppTheme.Brush(ColorHelper.FromArgb(80, amber.R, amber.G, amber.B));
             }
+
+            if (showsClock)
+                _elapsedTimer.Start(); // PILL-12: the arms above stopped it
 
             // AUD-26: the waveform and the elapsed timer are decided HERE — for the state and the
             // notice TOGETHER — instead of by each arm above, because the status text is a
@@ -1702,6 +1743,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         var label = Helpers.MiniRecorderTargetLabel.Compose(_viewModel.PasteTargetAppName);
         _targetAppText.Text = label ?? "";
         _targetAppText.Visibility = _targetLabelAllowed && label != null
+            && _keepPlainTextButton.Element.Visibility == Visibility.Collapsed // PILL-12: at large text sizes both would squeeze out the clock
             ? Visibility.Visible
             : Visibility.Collapsed;
     }
@@ -1724,7 +1766,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         // ERR-PERSIST: the corner × occupies the rightmost column on a persistent pill (message
         // error AND Error-toned redo/retry) — count it, or a near-cap message's tail renders
         // under the opaque × circle (both zone-mode branches would otherwise give it 0 clearance).
-        var right = Zone(_stopButton) + Zone(_redoButton) + Zone(_dismissButton);
+        var right = Zone(_stopButton) + Zone(_redoButton) + Zone(_dismissButton) + Zone(_keepPlainTextButton.Element) + Zone(_doneButton.Element);
         var mode = Helpers.MiniRecorderStatusPlacement.Decide(
             _innerGrid.ActualWidth, left, right, _statusMeasure.ActualWidth);
 
@@ -1771,7 +1813,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         ? ColorHelper.FromArgb(240, 22, 22, 26)
         : ColorHelper.FromArgb(240, 255, 255, 255);
 
-    private static SolidColorBrush StopNormalBg() => AppTheme.IsDark
+    internal static SolidColorBrush StopNormalBg() => AppTheme.IsDark
         ? AppTheme.Brush(ColorHelper.FromArgb(40, 255, 255, 255))
         : AppTheme.Brush(ColorHelper.FromArgb(40, 0, 0, 0));
 
@@ -1872,6 +1914,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
             PillMessageAction.OpenModelsPage => "Click to open the Models page",
             PillMessageAction.OpenEnhancementPage => "Click to open the AI Enhancement page",
             PillMessageAction.OpenMicrophonePrivacySettings => "Click to open Windows microphone privacy settings",
+            PillMessageAction.OpenMicrophoneCheck => "Click to open the microphone test",
             PillMessageAction.CopyEnhancedText => Services.AIEnhancement.LocalEngine.FirstUseFollowUpPolicy.CopyCue,
             _ => null,
         };

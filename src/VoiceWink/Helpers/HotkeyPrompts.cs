@@ -24,7 +24,20 @@ internal static class HotkeyPrompts
     {
         try
         {
-            var enhancement = App.Services.GetRequiredService<Services.AIEnhancement.AIEnhancementService>();
+            return Read(App.Services.GetRequiredService<Services.AIEnhancement.AIEnhancementService>());
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug(ex, "Prompt hotkeys unavailable for a conflict scan — treating as none");
+            return [];
+        }
+    }
+
+    /// <summary>The same read for a caller that already holds the service (UI-64: the main window's Ctrl+Q check).</summary>
+    public static IReadOnlyList<PromptHotkey> Read(Services.AIEnhancement.AIEnhancementService enhancement)
+    {
+        try
+        {
             return [.. enhancement.GetPrompts()
                 .Where(p => !string.IsNullOrWhiteSpace(p.Hotkey))
                 .Select(p => new PromptHotkey(p.Id, p.Title, p.Hotkey))];

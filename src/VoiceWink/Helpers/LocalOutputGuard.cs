@@ -117,9 +117,10 @@ internal static class LocalOutputGuard
 
     /// <summary>The class's checks over <paramref name="input"/> → <paramref name="output"/>:
     /// the two length lines first, then the untranslated rule (a shipped translation, <paramref name="targetLanguage"/>),
-    /// the new-word rule (Clean-up) or the language rule (E-mail / Chat); both language rules need <paramref name="topLanguage"/>.</summary>
+    /// the new-word rule (Clean-up) or the language rule (E-mail / Chat); both language rules need <paramref name="topLanguage"/>.
+    /// TRN-115: <paramref name="mayShorten"/> lets an E-mail or Chat reply be far shorter than its source, a file transcript.</summary>
     internal static LocalOutputVerdict Check(LocalPromptClass promptClass, string input, string output,
-        Func<string, string?>? topLanguage = null, string? targetLanguage = null)
+        Func<string, string?>? topLanguage = null, string? targetLanguage = null, bool mayShorten = false)
     {
         // An answer has no length relation to its question (LAI-12): "366" answers a 16-word
         // question, and a request for a list can run to paragraphs.
@@ -139,7 +140,7 @@ internal static class LocalOutputGuard
             };
             if (grew)
                 return LocalOutputVerdict.Grew;
-            if (inWords >= 16 && 8 * outWords < inWords)
+            if (inWords >= 16 && 8 * outWords < inWords && !(mayShorten && promptClass == LocalPromptClass.EmailChat))
                 return LocalOutputVerdict.Shrank;
         }
         if (promptClass is LocalPromptClass.Translate

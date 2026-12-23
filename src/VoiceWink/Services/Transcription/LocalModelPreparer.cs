@@ -96,6 +96,25 @@ public sealed class LocalModelPreparer
         }
         return result;
     }
+
+    /// <summary>TRN-118: decodes a file on the model already prepared for it; if another was loaded since, prepares it once more, then refuses.</summary>
+    public async Task<string> TranscribePreparedAsync(
+        string modelName, string? language, Func<CancellationToken, Task<string>> decode, CancellationToken ct)
+    {
+        try
+        {
+            return await decode(ct).ConfigureAwait(false);
+        }
+        // Unstable: picking a model cancels the self-test this decode waited for. Fail and Inconclusive refuse every model, so a reload cannot help.
+        catch (Exception ex) when (ex is SpeechModelNotReadyException { Reason: SpeechModelNotReadyReason.ModelChanged }
+            or Helpers.GpuSelfTestRefusedException { Kind: Helpers.GpuSelfTestRefusedException.Reason.Unstable })
+        {
+            Serilog.Log.Information("Another speech model was loaded before the file's decode; loading {Model} again (TRN-118)", modelName);
+            if (await PrepareAsync(modelName, language, ct).ConfigureAwait(false) != PrepareOutcome.Loaded)
+                throw;
+        }
+        return await decode(ct).ConfigureAwait(false);
+    }
 }
 
 /// <summary>

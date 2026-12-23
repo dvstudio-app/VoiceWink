@@ -12,6 +12,9 @@ public static class PartialDecodeNotice
     /// <summary>REL-71: the same notice when the paste was declined and the text waits on the clipboard.</summary>
     public const string ClipboardMessage = "Part wasn't transcribed — the text is on the clipboard";
 
+    /// <summary>PST-27: the same notice when the user chose to keep the text.</summary>
+    public const string KeptMessage = "Part wasn't transcribed — the rest is on Home";
+
     /// <summary>Offer Retry whenever the recording is still on disk, a failed copy included (REL-71); a withheld translation keeps its own pill and redo.</summary>
     internal static bool ShouldOfferRetry(int lostChunks, PasteAttemptOutcome outcome, bool wavStillExists)
         => lostChunks > 0 && wavStillExists && outcome is not PasteAttemptOutcome.Withheld;
@@ -19,6 +22,7 @@ public static class PartialDecodeNotice
     /// <summary>The pill for an offered Retry; null keeps the caller's own pill: "check first" for an unconfirmed paste (PST-16), the red error for a failed copy.</summary>
     internal static string? MessageFor(PasteAttemptOutcome outcome, bool pasteLanded, bool enterHeld)
         => outcome is PasteAttemptOutcome.PasteDeliveryUncertain or PasteAttemptOutcome.ClipboardSetFailed ? null
+            : outcome is PasteAttemptOutcome.Kept ? KeptMessage
             : !pasteLanded ? ClipboardMessage
             : enterHeld ? NotSentMessage : Message;
 

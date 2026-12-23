@@ -38,6 +38,31 @@ namespace VoiceWink.Helpers;
 /// </summary>
 internal static class ModelLanguageSupport
 {
+    /// <summary>LNG-1: the picker languages Deepgram can DETECT (its language-detection page, 2026-12-23); it transcribes more when one is pinned.</summary>
+    private static readonly IReadOnlySet<string> DeepgramDetectableCodes =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "bg", "ca", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hi", "hu", "id", "it", "ja", "ko",
+            "lt", "lv", "ms", "nl", "no", "pl", "pt", "ro", "ru", "sk", "sv", "th", "tr", "uk", "vi", "zh",
+        };
+
+    /// <summary>LNG-1: what <paramref name="model"/> does with a list of languages.</summary>
+    internal static LanguageListUse ListUseFor(TranscriptionModelInfo model) => model switch
+    {
+        { Runtime: LocalRuntimeKind.Whisper } => LanguageListUse.Limits,
+        { Runtime: not null } => LanguageListUse.NotSupported,
+        { Provider: Models.Enums.ModelProvider.Deepgram } => LanguageListUse.Limits,
+        { Provider: Models.Enums.ModelProvider.OpenAI } => LanguageListUse.Hint,
+        _ => LanguageListUse.NotSupported,
+    };
+
+    /// <summary>LNG-1: the listed codes <paramref name="model"/> can detect; all of them where nothing is known.</summary>
+    internal static IReadOnlyList<string> DetectableOf(TranscriptionModelInfo model, IReadOnlyList<string> codes)
+    {
+        var known = model.Provider == Models.Enums.ModelProvider.Deepgram ? DeepgramDetectableCodes : SupportedCodesFor(model);
+        return known is null ? codes : codes.Where(known.Contains).ToArray();
+    }
+
     /// <summary>
     /// NVIDIA Parakeet TDT 0.6B v3's 25 languages, transcribed from the model card at
     /// <c>huggingface.co/nvidia/parakeet-tdt-0.6b-v3</c> (read 2026-08-03) — provider authority, not
@@ -131,6 +156,8 @@ internal static class ModelLanguageSupport
         if (model is null || string.IsNullOrWhiteSpace(language)) return false;
         if (string.Equals(language, EffectiveTranscriptionLanguage.Auto, StringComparison.OrdinalIgnoreCase))
             return false;
+        if (LanguageSet.IsSet(language)) // LNG-1: every listed language
+            return LanguageSet.Codes(language) is { Count: > 0 } codes && codes.All(c => CanRecognise(model, c));
 
         var declared = SupportedCodesFor(model);
         if (declared is not null) return declared.Contains(language);
@@ -148,6 +175,8 @@ internal static class ModelLanguageSupport
         if (string.IsNullOrWhiteSpace(language)) return false;
         if (string.Equals(language, EffectiveTranscriptionLanguage.Auto, StringComparison.OrdinalIgnoreCase))
             return false;
+        if (LanguageSet.IsSet(language)) // LNG-1: any listed language
+            return LanguageSet.Codes(language).Any(c => CannotRecognise(model, c));
 
         var supported = SupportedCodesFor(model);
         return supported is not null && !supported.Contains(language);
@@ -201,6 +230,9 @@ internal static class ModelLanguageSupport
         TranscriptionModelInfo? recommendation = null)
     {
         if (model is null) return null;
+        if (LanguageSet.Normalize(requestedLanguage) is var list && LanguageSet.IsSet(list)
+            && !(model.Runtime == LocalRuntimeKind.Whisper && EnglishOnlyModelNaming.IsEnglishOnly(model.Name)))
+            return EffectiveTranscriptionLanguage.For(model, list).Diverges ? ComposeListNote(model, list, recommendation) : null;
 
         var result = EffectiveTranscriptionLanguage.For(model, requestedLanguage);
         if (!result.Diverges) return null;
@@ -283,5 +315,34 @@ internal static class ModelLanguageSupport
 
             _ => null,
         };
+    }
+
+    /// <summary>LNG-1: the Models page's line, which also says when a list works; every other caller shows warnings only.</summary>
+    internal static string? ComposeModelsPageNote(TranscriptionModelInfo? model, string? requestedLanguage)
+        => ComposeLanguageNote(model, requestedLanguage)
+            ?? (model is not null && LanguageSet.Normalize(requestedLanguage) is var list && LanguageSet.IsSet(list)
+                ? ComposeListNote(model, list, recommendation: null) : null);
+
+    private static string ComposeListNote(TranscriptionModelInfo model, string list, TranscriptionModelInfo? recommendation)
+    {
+        var name = model.DisplayName;
+        var codes = LanguageSet.Codes(list);
+        var detectable = DetectableOf(model, codes);
+        var note = ListUseFor(model) switch
+        {
+            LanguageListUse.Hint => $"{name} treats these languages as a hint.",
+            LanguageListUse.Limits when detectable.Count > 1 => $"{name} chooses among these languages.",
+            LanguageListUse.NotSupported when model.Runtime is not null => $"{name} detects the language itself — your list is not used.",
+            _ => $"{name} can't be limited to these languages, so it uses auto-detect.",
+        };
+        if (detectable.Count == codes.Count) return note;
+
+        var missing = ModelManagementViewModel.GetLanguageDisplayName(string.Join(',', codes.Except(detectable)));
+        note += $" It can't detect {missing}.";
+        return recommendation is not null
+            && !ModelDiskReconciliation.IsSameModel(recommendation.Name, model.Name)
+            && CanRecognise(recommendation, list)
+                ? $"{note} Download {recommendation.DisplayName} to use {missing}."
+                : note;
     }
 }

@@ -42,6 +42,9 @@ public sealed class RecordingAudioPreparation
 {
     private static ILogger Logger => Log.ForContext<RecordingAudioPreparation>();
 
+    /// <summary>Put before the lines read as a dictation's when the audio is not one; empty for a dictation (ENH-50b).</summary>
+    internal string LogPrefix { get; init; } = "";
+
     private readonly global::System.Func<string, WavLevels?> _measure;
     private readonly global::System.Func<string, double, global::System.Threading.CancellationToken, global::System.Action<string>?, bool> _applyGain;
     private readonly global::System.Func<bool> _keepRawForDebug;
@@ -208,7 +211,7 @@ public sealed class RecordingAudioPreparation
         {
             Logger.Warning("Audio measurement failed — proceeding with the original recording: {ErrorType}: {ErrorMessage}",
                 ex.GetType().Name, ex.Message);
-            Logger.Information("Audio level: unmeasurable — normalization skipped");
+            Logger.Information(LogPrefix + "Audio level: unmeasurable — normalization skipped");
             return false; // unmeasurable — NOT established, per PreparedRecording's contract
         }
 
@@ -282,15 +285,15 @@ public sealed class RecordingAudioPreparation
             // zeros from ordinary pausing, and a metric that fires on pausing gets believed.
             if (zeroRuns is { } z)
                 Logger.Information(
-                    "Audio level: peak={Peak:F1}dBFS activeRms={ActiveRms:F1}dBFS gain={Gain:F1}dB zeroCut={ZeroCut} zeroEdge={ZeroEdge} ({Outcome})",
+                    LogPrefix + "Audio level: peak={Peak:F1}dBFS activeRms={ActiveRms:F1}dBFS gain={Gain:F1}dB zeroCut={ZeroCut} zeroEdge={ZeroEdge} ({Outcome})",
                     l.PeakDbfs, l.ActiveRmsDbfs, decision.GainDb, z.SpeechCutRuns, z.EdgeRuns, outcome);
             else
                 Logger.Information(
-                    "Audio level: peak={Peak:F1}dBFS activeRms={ActiveRms:F1}dBFS gain={Gain:F1}dB ({Outcome})",
+                    LogPrefix + "Audio level: peak={Peak:F1}dBFS activeRms={ActiveRms:F1}dBFS gain={Gain:F1}dB ({Outcome})",
                     l.PeakDbfs, l.ActiveRmsDbfs, decision.GainDb, outcome);
         }
         else
-            Logger.Information("Audio level: unmeasurable — normalization skipped");
+            Logger.Information(LogPrefix + "Audio level: unmeasurable — normalization skipped");
 
         // AUD-21: a recording of nothing but exact digital zeros. WARNING, not Information: the
         // file sink's floor is Information, so an Information line would be one more row among
@@ -319,13 +322,13 @@ public sealed class RecordingAudioPreparation
             case DigitalSilenceOutcome.Established:
                 _consecutiveZeroSeconds = 0.0; // the rebuild this posts is the fresh start
                 Logger.Warning(
-                    "Capture produced no audio: every sample is digital zero (peak={Peak:F1}dBFS over {Seconds:F2}s, after {PriorSeconds:F2}s of consecutive all-zero recordings). The microphone or its capture stream delivered silence — this is not a quiet recording.",
+                    LogPrefix + "Capture produced no audio: every sample is digital zero (peak={Peak:F1}dBFS over {Seconds:F2}s, after {PriorSeconds:F2}s of consecutive all-zero recordings). The microphone or its capture stream delivered silence — this is not a quiet recording.",
                     levels!.Value.PeakDbfs, levels.Value.DurationSeconds, priorZeroSeconds);
                 return true;
             case DigitalSilenceOutcome.TooShortToJudge:
                 _consecutiveZeroSeconds = priorZeroSeconds + levels!.Value.DurationSeconds;
                 Logger.Information(
-                    "Capture produced only digital zeros for {Ms:F0} ms ({TotalMs:F0} ms across consecutive all-zero recordings) — shorter than the {MinMs:F0} ms needed to judge the stream (a gated microphone delivers exact zeros over a short press); treated as no speech, no rebuild (AUD-34)",
+                    LogPrefix + "Capture produced only digital zeros for {Ms:F0} ms ({TotalMs:F0} ms across consecutive all-zero recordings) — shorter than the {MinMs:F0} ms needed to judge the stream (a gated microphone delivers exact zeros over a short press); treated as no speech, no rebuild (AUD-34)",
                     levels.Value.DurationSeconds * 1000.0, _consecutiveZeroSeconds * 1000.0, DigitalSilenceVerdict.MinEvidenceMs);
                 return false;
             default:

@@ -47,7 +47,9 @@ internal enum PasteAttemptOutcome
     /// foreground. This outcome is that claim made true.</para></summary>
     NoTarget,
     /// <summary>PST-26: a failed translation, deliberately neither pasted nor copied; it stays in History.</summary>
-    Withheld
+    Withheld,
+    /// <summary>PST-27: the user chose "Keep the text here" on the Retry form: neither pasted nor copied.</summary>
+    Kept
 }
 
 /// <summary>
@@ -106,9 +108,11 @@ internal static class PasteResultPresentation
     public const string NoTargetMessage = "Nowhere to paste — paste from clipboard with Ctrl+V";
     // PST-26: nothing was pasted or copied, so this copy never points at the clipboard.
     public const string WithheldMessage = "Translation failed — nothing pasted";
+    // PST-27: Home always holds the last transcription; History can be off.
+    public const string KeptMessage = "Text kept — copy it from Home";
 
     public static MiniRecorderTone ToneFor(PasteResult result) =>
-        result.Succeeded ? MiniRecorderTone.Success
+        result.Succeeded || result.Outcome == PasteAttemptOutcome.Kept ? MiniRecorderTone.Success
         : result.Outcome == PasteAttemptOutcome.ClipboardSetFailed ? MiniRecorderTone.Error
         : MiniRecorderTone.Warning;
 
@@ -135,6 +139,9 @@ internal static class PasteResultPresentation
         // PST-26: a withheld paste left the clipboard alone, so it never gets clipboard-available copy.
         if (result.Outcome == PasteAttemptOutcome.Withheld)
             return (WithheldMessage, tone);
+
+        if (result.Outcome == PasteAttemptOutcome.Kept)
+            return (KeptMessage, tone);
 
         return (result.UserMessage ?? GenericDeclineMessage, tone);
     }

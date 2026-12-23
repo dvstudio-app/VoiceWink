@@ -55,7 +55,8 @@ public sealed class FillerWordManager
     /// English or unknown (<see cref="IsEnglishOrUnknown"/>): the whole list. Any other language:
     /// a list made only of shipped entries (any subset, order or case) minus that language's
     /// <see cref="ShippedWordCollisions"/>; a list with any other entry, nothing — the user's own
-    /// words may be real words in that language.
+    /// words may be real words in that language. A list of languages (LNG-1) takes the strictest
+    /// answer any of them gives, because which one was spoken is not known here.
     /// </remarks>
     internal static string[] EffectiveWords(string? language, string wordList)
     {
@@ -63,17 +64,18 @@ public sealed class FillerWordManager
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(w => w.Length > 0)
             .ToArray();
-        if (IsEnglishOrUnknown(language))
+        string?[] languages = LanguageSet.IsSet(language) ? [.. LanguageSet.Codes(language)] : [language];
+        if (languages.All(IsEnglishOrUnknown))
             return words;
 
         var shipped = AppDefaults.DefaultFillerWords.Split(',', StringSplitOptions.TrimEntries);
         if (!words.All(w => shipped.Contains(w, StringComparer.OrdinalIgnoreCase)))
             return [];
 
-        var baseCode = language!.Trim().Replace('_', '-').Split('-')[0];
+        var baseCodes = languages.Select(l => l!.Trim().Replace('_', '-').Split('-')[0]).ToArray();
         return words
             .Where(w => !ShippedWordCollisions.Any(c =>
-                c.Language.Equals(baseCode, StringComparison.OrdinalIgnoreCase)
+                baseCodes.Contains(c.Language, StringComparer.OrdinalIgnoreCase)
                 && c.Word.Equals(w, StringComparison.OrdinalIgnoreCase)))
             .ToArray();
     }
@@ -157,8 +159,8 @@ public sealed class FillerWordManager
         return sb.ToString();
     }
 
-    /// <summary>Appends <paramref name="segment"/>, upper-casing its first letter when a removed filler opened the sentence.</summary>
-    private static void AppendSegment(StringBuilder sb, ReadOnlySpan<char> segment, ref bool capitalizeNext)
+    /// <summary>Appends <paramref name="segment"/>, upper-casing its first letter when the words removed before it opened the sentence.</summary>
+    internal static void AppendSegment(StringBuilder sb, ReadOnlySpan<char> segment, ref bool capitalizeNext)
     {
         if (capitalizeNext)
         {

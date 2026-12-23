@@ -74,7 +74,8 @@ public sealed class OnboardingPage : Page
 
     // Which steps a run shows lives in OnboardingStepFlow (LNC-15: Express and Advanced). The step
     // indices are this page's switch cases and were NOT renumbered when Theme (2), Clipboard (8),
-    // Startup (9) and Updates (12) left both paths; 8 is now the microphone test (AUD-50).
+    // Startup (9) and Updates (12) left both paths; 8 is now the microphone test (AUD-50)
+    // and 2 the early License step (ONB-20).
     private const int DoneStepIndex = OnboardingStepFlow.DoneStepIndex;
 
     private const int AiEnhancementStepIndex = 6;
@@ -83,11 +84,21 @@ public sealed class OnboardingPage : Page
     // the card Welcome opens on.
     private SetupPath _path = SetupPath.Express;
 
+    // ONB-20: Welcome's "Already have a license?" link moves the License step up to right after the terms.
+    private bool _licenseFirst;
+
     // Express setup's AI enhancement switch on the Done step: off by default while it is the newest
     // and least tested core function (owner, 2026-10-17), and off skips the built-in AI model's
     // download. Kept for the run, so Back and forward again show the same answer; written only by
     // the finish click.
     private bool _expressAiOn;
+
+    // ONB-15: the speech model download Express starts on its Language step.
+    private readonly EarlySpeechDownload _earlySpeech;
+    // Redraws what the current step says about the speech download; set by that step.
+    private Action? _refreshSpeechDownload;
+    // ONB-21: the installed model picked on the Done step after a Cancel; kept across Back, written at Finish.
+    private string? _installedSpeechPick;
 
     // LNC-15: Express setup's built-in AI download, which must outlive this page, and the two
     // singletons its finish writes the speech model and the AI provider through.
@@ -98,6 +109,10 @@ public sealed class OnboardingPage : Page
     // AUD-50: the microphone test's recorder, and the panel on screen while its step shows.
     private readonly Services.Audio.MicrophoneCheckRecorder _microphoneCheck;
     private Controls.MicrophoneCheckPanel? _microphonePanel;
+
+    // ONB-17: the hotkey step's check line; switched here because its step is cached.
+    private Controls.HotkeyCheckLine? _hotkeyCheck;
+    private readonly Services.Input.HotkeyService _hotkeys;
 
     /// <summary>Raised when the user completes the onboarding wizard.</summary>
     public event Action? OnboardingCompleted;
@@ -121,6 +136,13 @@ public sealed class OnboardingPage : Page
         _speechModels = App.Services.GetRequiredService<ModelManagementViewModel>();
         _enhancement = App.Services.GetRequiredService<Services.AIEnhancement.AIEnhancementService>();
         _microphoneCheck = App.Services.GetRequiredService<Services.Audio.MicrophoneCheckRecorder>();
+        _hotkeys = App.Services.GetRequiredService<Services.Input.HotkeyService>();
+        _earlySpeech = new EarlySpeechDownload(
+            start: name => SpeechRow(name) is { } found ? _speechModels.DownloadModelAsync(found) : Task.CompletedTask,
+            // The attempt's own token: BackgroundDownloads.Cancel would record a Cancel the user never pressed.
+            cancel: name => SpeechRow(name)?.DownloadCts?.Cancel(),
+            isDownloading: name => SpeechRow(name) is { IsDownloading: true },
+            wasCancelledByUser: Services.Transcription.BackgroundDownloads.Instance.WasCancelledByUser);
         // Read ONCE, here, with the page's other dependencies: a CPU/build-flag probe, not I/O.
         // Fail-soft — anything that stops us answering means "no", which lands on the Whisper
         // backstop rather than throwing during a flow that has no user to report to yet.
@@ -158,6 +180,28 @@ public sealed class OnboardingPage : Page
         // Leaving setup stops watching; the download itself carries on (the Downloads card on Home).
         Unloaded += (_, _) => WatchSpeechRow(null);
         Unloaded += (_, _) => CloseMicrophonePanel();
+        Unloaded += (_, _) => _hotkeyCheck?.SetActive(false);
+        PreviewKeyDown += (_, e) => e.Handled |= _hotkeyCheck?.Takes(e.Key) == true;
+        foreach (var row in _speechModels.Models)
+            row.PropertyChanged += OnSpeechDownloadStateChanged;
+        Unloaded += (_, _) =>
+        {
+            foreach (var row in _speechModels.Models)
+                row.PropertyChanged -= OnSpeechDownloadStateChanged;
+        };
+    }
+
+    private ModelItemViewModel? SpeechRow(string name)
+        => _speechModels.Models.FirstOrDefault(m => ModelDiskReconciliation.IsSameModel(m.Name, name));
+
+    // ONB-15: queued, so a step never redraws inside the view model's setter.
+    private void OnSpeechDownloadStateChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(ModelItemViewModel.IsDownloading) or nameof(ModelItemViewModel.IsDownloaded)
+            or nameof(ModelItemViewModel.ErrorMessage))
+        {
+            DispatcherQueue.TryEnqueue(() => _refreshSpeechDownload?.Invoke());
+        }
     }
 
     // AUD-50: a test never outlives its step; the panel's own Unloaded also fires on a reparent, so it is not used.
@@ -251,9 +295,21 @@ public sealed class OnboardingPage : Page
 
         ShowStep(0);
 
+        // ONB-15: outside the steps, so progress and Cancel stay on screen while setup goes on.
+        var earlyDownload = new DownloadsCard(title: null,
+            include: key => SpeechRow(key) is not null
+                && (_path == SetupPath.Express
+                    // Still running after a switch to Advanced on Welcome, until Get Started cancels it.
+                    || ModelDiskReconciliation.IsSameModel(key, _earlySpeech.Current)),
+            showStopped: false).Element;
+        earlyDownload.MaxWidth = 500;
+        // Follows the steps' UI-29 hold, so a double-clicked Continue cannot land on Cancel.
+        _contentPanel.RegisterPropertyChangedCallback(IsHitTestVisibleProperty,
+            (_, _) => earlyDownload.IsHitTestVisible = _contentPanel.IsHitTestVisible);
+
         var scrollViewer = new ScrollViewer
         {
-            Content = _contentPanel,
+            Content = new StackPanel { Children = { _contentPanel, earlyDownload } },
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
@@ -272,7 +328,7 @@ public sealed class OnboardingPage : Page
         // and the bundle is healthy, and the steps the chosen path leaves out — is passed over in
         // the direction of travel. Resolved here rather than at each caller so every entry point —
         // a Continue, a Back button's `_step - 1`, a re-show — goes through one rule.
-        var steps = OnboardingStepFlow.Steps(_path, SkipLegalStep);
+        var steps = OnboardingStepFlow.Steps(_path, SkipLegalStep, _licenseFirst);
         var resolved = OnboardingStepFlow.Resolve(step, _step, steps);
         if (resolved != step)
         {
@@ -281,6 +337,8 @@ public sealed class OnboardingPage : Page
         }
 
         CloseMicrophonePanel();
+        _hotkeyCheck?.SetActive(false);
+        _refreshSpeechDownload = null;
         _step = step;
         _contentPanel.Children.Clear();
         HoldPointerClicksForDoubleClick();
@@ -298,25 +356,28 @@ public sealed class OnboardingPage : Page
             });
         }
 
-        // Welcome (0), Legal (1), License (10), and Done (DoneStepIndex) are not
+        // Welcome (0), Legal (1), License (2 or 10), and Done (DoneStepIndex) are not
         // cached.
         //
         // Legal (step 1, LGL-1) is excluded so the checkbox + button-enabled
         // state are never desynced from the persisted hashes — a Back-then-Forward
         // re-evaluates RequiresAcceptance against fresh service state.
         //
-        // License (step 10) is excluded because its presentation depends on live
+        // License (step 10, or 2 on a license-first run) is excluded because its presentation depends on live
         // LicenseService state — after the user activates/starts-trial and clicks
         // Back, the cached Unlicensed panel would hide the now-Activated skip
         // screen. Rebuilding fresh is cheap.
         // The microphone test (AUD-50) is excluded because it owns a live recorder.
-        bool shouldCache = step != 0 && step != DoneStepIndex && step != 1 && step != 10
+        // Language (step 3) is excluded because its download switch follows the path, the connection and the download (ONB-15).
+        bool shouldCache = step != 0 && step != DoneStepIndex && step != 1 && step != 3
+            && step != OnboardingStepFlow.LicenseStepIndex && step != OnboardingStepFlow.EarlyLicenseStepIndex
             && step != OnboardingStepFlow.MicrophoneStepIndex;
 
         // Return cached panel if already built (preserves user selections on Back)
         if (shouldCache && _stepCache.TryGetValue(step, out var cached))
         {
             _contentPanel.Children.Add(cached);
+            if (step == 7) _hotkeyCheck?.SetActive(true);
             return;
         }
 
@@ -332,7 +393,8 @@ public sealed class OnboardingPage : Page
             case AiEnhancementStepIndex: BuildAiEnhancementStep(); break;
             case 7: BuildHotkeyStep(); break;
             case OnboardingStepFlow.MicrophoneStepIndex: BuildMicrophoneStep(); break;
-            case 10: BuildLicenseStep(); break;
+            case OnboardingStepFlow.EarlyLicenseStepIndex:
+            case OnboardingStepFlow.LicenseStepIndex: BuildLicenseStep(); break;
             case 11: BuildCrashReportingStep(); break;
             case OnboardingStepFlow.UpdatesStepIndex: BuildUpdatesStep(); break;
             case DoneStepIndex: BuildDoneStep(); break;
@@ -388,9 +450,21 @@ public sealed class OnboardingPage : Page
         _contentPanel.Children.Add(expressBorder);
         _contentPanel.Children.Add(advancedBorder);
 
+        void Start(bool licenseFirst)
+        {
+            _licenseFirst = licenseFirst;
+            // ONB-15: Advanced chooses its own model, so Express's early download ends here.
+            if (_path == SetupPath.Advanced)
+                _earlySpeech.Want(null);
+            ShowStep(OnboardingStepFlow.LegalStepIndex);
+        }
         var startBtn = AppTheme.CreateAccentButton("Get Started");
-        startBtn.Click += (_, _) => ShowStep(OnboardingStepFlow.LegalStepIndex);
+        startBtn.Click += (_, _) => Start(licenseFirst: false);
         AddButtonRow(startBtn);
+
+        var keyLink = AppTheme.CreateActionLink("Already have a license? Enter your key.", () => Start(licenseFirst: true));
+        keyLink.HorizontalAlignment = HorizontalAlignment.Center;
+        _contentPanel.Children.Add(keyLink);
     }
 
     // ────────────────────────────────────────────────────────────────
@@ -470,7 +544,7 @@ public sealed class OnboardingPage : Page
                 Margin = new Thickness(0, 0, 0, 8),
             });
             var skipBtn = AppTheme.CreateAccentButton("Continue");
-            skipBtn.Click += (_, _) => ShowStep(3);
+            skipBtn.Click += (_, _) => ShowStep(_step + 1);
             AddButtonRow(CreateBackButton(), skipBtn);
             return;
         }
@@ -531,7 +605,7 @@ public sealed class OnboardingPage : Page
                 legal.Accept();
                 if (firstAcceptance)
                     Services.Updates.WebsiteInstallReport.SendAfterFirstAcceptance();
-                ShowStep(3);
+                ShowStep(_step + 1);
             }
             catch (Exception ex)
             {
@@ -668,10 +742,57 @@ public sealed class OnboardingPage : Page
             if (comboRows.CodeAt(languageCombo.SelectedIndex) is { } code)
                 _selectedLanguage = code;
             UpdateLanguageHint();
+            _refreshSpeechDownload?.Invoke();
         };
 
         _contentPanel.Children.Add(languageCombo);
         _contentPanel.Children.Add(languageHint);
+
+        // ONB-15: Express's speech model download starts on Continue, unless the user switches it off.
+        var downloadPanel = new StackPanel { Spacing = 4 };
+        var downloadCard = AppTheme.CreateCard(downloadPanel);
+        _contentPanel.Children.Add(downloadCard);
+        var switchOn = false;
+        void RefreshDownloadSwitch()
+        {
+            downloadPanel.Children.Clear();
+            var row = ExpressSpeechModelToDownload();
+            var model = row is { IsDownloading: false }
+                ? PredefinedModels.Models.FirstOrDefault(m => ModelDiskReconciliation.IsSameModel(m.Name, row.Name))
+                : null;
+            downloadCard.Visibility = model is null ? Visibility.Collapsed : Visibility.Visible;
+            if (row is null || model is null)
+            {
+                switchOn = false;
+                return;
+            }
+
+            var cancelled = Services.Transcription.BackgroundDownloads.Instance.WasCancelledByUser(model.Name);
+            var unrestricted = EarlySpeechDownload.ConnectionIsUnrestricted();
+            switchOn = _earlySpeech.SwitchOn(row.Name, unrestricted);
+            var note = new TextBlock
+            {
+                FontSize = 12,
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
+                TextWrapping = TextWrapping.Wrap,
+            };
+            void ShowNote()
+            {
+                var text = EarlySpeechDownload.OffNote(switchOn, cancelled, unrestricted);
+                note.Text = text ?? "";
+                note.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
+            }
+            ShowNote();
+            downloadPanel.Children.Add(CreateSummaryToggleRow("\uE896",
+                EarlySpeechDownload.SwitchLabel(model.DisplayName, model.FileSizeBytes), switchOn, on =>
+                {
+                    _earlySpeech.SetSwitch(row.Name, switchOn = on);
+                    ShowNote();
+                }));
+            downloadPanel.Children.Add(note);
+        }
+        RefreshDownloadSwitch();
+        _refreshSpeechDownload = RefreshDownloadSwitch;
 
         // Continue button — saves language setting and advances
         var langContinueBtn = AppTheme.CreateAccentButton("Continue");
@@ -695,6 +816,7 @@ public sealed class OnboardingPage : Page
             // wrong panel — it fails loudly (the wrong screen renders) rather than silently, which
             // is why the pre-existing Remove(5) got away with a bare literal.
             _stepCache.Remove(4);
+            StartSpeechDownloadEarly(switchOn);
             ShowStep(4);
         };
         AddButtonRow(CreateBackButton(), langContinueBtn);
@@ -935,7 +1057,7 @@ public sealed class OnboardingPage : Page
             HorizontalAlignment = HorizontalAlignment.Left,
             Padding = new Thickness(0)
         };
-        cardPanel.Children.Add(signupLink);
+        cardPanel.Children.Add(WithKeyGuide(signupLink));
 
         // API key row
         var apiKeyBox = new PasswordBox { PlaceholderText = "Paste your API key", HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -1079,7 +1201,8 @@ public sealed class OnboardingPage : Page
                         return false;
                     }
                     committed = true;
-                    SetKeyStatus("\uE7BA", "Could not validate — key saved", AppTheme.WarningText, true);
+                    SetKeyStatus("\uE7BA", check.Reason == Helpers.ApiKeyCheck.ReasonLocalOnly
+                        ? Helpers.LocalOnlyMode.KeySavedText : "Could not validate — key saved", AppTheme.WarningText, true);
                     return true;
                 }
 
@@ -1398,6 +1521,9 @@ public sealed class OnboardingPage : Page
         // Nothing to preserve — a blank persisted value is genuinely "no choice", not a choice we
         // cannot render.
         if (string.IsNullOrWhiteSpace(persisted)) return ("auto", "Auto-detect");
+
+        if (LanguageSet.IsSet(persisted)) // LNG-1: "My languages" chosen on Models
+            return (LanguageSet.Normalize(persisted), ModelManagementViewModel.GetLanguageDisplayName(persisted));
 
         return (persisted, $"{persisted} (imported)");
     }
@@ -1930,7 +2056,7 @@ public sealed class OnboardingPage : Page
             FontSize = 15,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary)
-        });
+        }.AsHeading(2));
         imageSection.Children.Add(new TextBlock
         {
             Text = "Describe an image by voice. Images are placed on your clipboard.",
@@ -2036,7 +2162,7 @@ public sealed class OnboardingPage : Page
             HorizontalAlignment = HorizontalAlignment.Left,
             Padding = new Thickness(0)
         };
-        keyDetailsPanel.Children.Add(signupLink);
+        keyDetailsPanel.Children.Add(WithKeyGuide(signupLink));
 
         var apiKeyBox = new PasswordBox
         {
@@ -2231,6 +2357,7 @@ public sealed class OnboardingPage : Page
                 // no rollback. `committed` (declared above the try) keeps the catch-all honest.
                 bool isValid = false;
                 bool couldNotValidate = false;
+                bool refusedByLocalOnly = false;
                 List<string>? fetchedModels = null;
                 lockProviderBox();
                 try
@@ -2249,7 +2376,7 @@ public sealed class OnboardingPage : Page
                     // A NON-auth failure (geo-block, outage, timeout) must not read as a bad key —
                     // it previously did, because Error was ignored and RawCount is 0 on failure.
                     // Aligns onboarding with EnhancementViewModel's posture (Codex plan r2).
-                    if (fetched.Error != null) { couldNotValidate = true; }
+                    if (fetched.Error != null) { couldNotValidate = true; refusedByLocalOnly = fetched.Error == Helpers.LocalOnlyMode.Reason; }
                     else
                     // RawCount, not Models.Count: "the provider returned nothing" is what makes a
                     // key invalid. Judging it on the filtered list lets a filtering rule roll back
@@ -2296,7 +2423,8 @@ public sealed class OnboardingPage : Page
                     }
                     else
                     {
-                        SetEnhKeyStatus("\uE7BA", "Could not validate — key saved", AppTheme.WarningText, true);
+                        SetEnhKeyStatus("\uE7BA", refusedByLocalOnly
+                            ? Helpers.LocalOnlyMode.KeySavedText : "Could not validate — key saved", AppTheme.WarningText, true);
                     }
                     return true;
                 }
@@ -2526,6 +2654,11 @@ public sealed class OnboardingPage : Page
                           + "Choose another key.";
         }
 
+        // ONB-17: nothing to check while the pickers hold no key, or a key setup will not take.
+        var hotkeyCheck = _hotkeyCheck = new Controls.HotkeyCheckLine(_hotkeys);
+        void UpdateCheck() => hotkeyCheck.SetHotkey(
+            recordingIncomplete != null || Clashes(_selectedHotkey).Count > 0 ? null : _selectedHotkey);
+
         var recordingEditor = new HotkeyBindingEditor(
             recordingTitle, includeNone: false, _selectedHotkey!,
             description: "Quick tap = hands-free • Hold = push-to-talk", stackPickers: true);
@@ -2542,6 +2675,7 @@ public sealed class OnboardingPage : Page
                 ? HotkeyWarnings.IncompleteBindingNote(recordingTitle, _selectedHotkey)
                 : null;
             UpdateWarning();
+            UpdateCheck();
         };
         recordingEditor.ValueChanged += selected =>
         {
@@ -2572,12 +2706,17 @@ public sealed class OnboardingPage : Page
             _selectedHotkey = selected;
             UpdateWarning();
             UpdateContinue();
+            UpdateCheck();
         };
 
         _contentPanel.Children.Add(recordingEditor.Root);
 
         UpdateWarning();
         _contentPanel.Children.Add(warningWrapper);
+
+        UpdateCheck();
+        _contentPanel.Children.Add(hotkeyCheck.Root);
+        hotkeyCheck.SetActive(true);
 
         // ONB-18: a hold also pressing Enter is chosen here, so a first test in a chat app is not sent unread.
         _holdSendsEnter ??= InitialHoldSendsEnter();
@@ -2646,7 +2785,7 @@ public sealed class OnboardingPage : Page
         _contentPanel.Children.Add(panel);
 
         var back = CreateBackButton();
-        var next = AppTheme.CreateSecondaryButton("Skip", (_, _) => ShowStep(10));
+        var next = AppTheme.CreateSecondaryButton("Skip", (_, _) => ShowStep(OnboardingStepFlow.LicenseStepIndex));
         panel.RecordingChanged += recording =>
         {
             AppTheme.SetButtonEnabled(back, !recording);
@@ -2682,19 +2821,26 @@ public sealed class OnboardingPage : Page
     /// <para><b>The key-free start is offered ONLY to a machine with no key at all</b>
     /// (<see cref="LicenseStatus.Unlicensed"/>) — the resolver's <c>StoredKey</c> arm carries the
     /// rationale: a stored-key status reached via Settings → "Relaunch setup wizard" would burn a
-    /// trial the user never received. Every Continue on this step targets step 11 (Crash Reporting
-    /// consent). A trial that has ENDED still continues — the wizard is not a licence gate; what the
-    /// user may record is decided by <c>IsRecordingBlocked</c>, never this screen (Codex plan round,
+    /// trial the user never received. Every Continue on this step targets the step after it (Crash
+    /// Reporting consent, or Language on a license-first run). A trial that has ENDED still continues —
+    /// the wizard is not a licence gate; what the user may record is decided by <c>IsRecordingBlocked</c>, never this screen (Codex plan round,
     /// 2026-09-03).</para>
+    ///
+    /// <para>ONB-20: right after the terms, a machine that could still start the trial gets the key card alone; Skip brings the usual step back.</para>
     /// </summary>
     private void BuildLicenseStep()
     {
+        var step = _step;
+        var next = step + 1;
+        var early = step == OnboardingStepFlow.EarlyLicenseStepIndex;
+
         // Reuse LicenseViewModel so onboarding gets the same activation / trial / buy
         // commands (including empty-key guards, error messages, busy gate, status
         // preservation on failure) as the License page, without duplicating logic.
         // VM is transient in DI — each entry to this step creates a fresh one with
         // Status seeded from GetCachedStatus.
         var vm = App.Services.GetRequiredService<LicenseViewModel>();
+        vm.LinkBlocked += url => _ = Dialogs.BlockedLinkDialog.ShowAddressAsync(XamlRoot, url, vm.CopyTextAsync);
 
         // Early-return skip screen for already-activated users.
         if (vm.Status == LicenseStatus.Activated)
@@ -2710,7 +2856,7 @@ public sealed class OnboardingPage : Page
                 Margin = new Thickness(0, 0, 0, 8),
             });
             var skipBtn = AppTheme.CreateAccentButton("Continue");
-            skipBtn.Click += (_, _) => ShowStep(11);
+            skipBtn.Click += (_, _) => ShowStep(next);
             AddButtonRow(CreateBackButton(), skipBtn);
             return;
         }
@@ -2718,11 +2864,13 @@ public sealed class OnboardingPage : Page
         // Which slot-1 variant this entry renders — a pure, test-pinned decision (see the class doc
         // for why a stored-key status must never see the key-free start).
         var variant = OnboardingLicenseCard.Resolve(vm.Status, vm.TryoutEnded);
+        var keyOnly = early && variant == OnboardingLicenseCardVariant.Start;
 
         // The header is STATIC for every variant: Start ↔ TryoutActive is the Back case and nothing
         // above the cards may change, and the state a machine is in belongs in slot 1, not in a
-        // subtitle that would repeat the card beneath it (self-review lens B).
-        AddStepHeader("Start using VoiceWink", "Every way in unlocks all features.");
+        // subtitle that would repeat the card beneath it (self-review lens B). The early step (ONB-20) has no
+        // subtitle, for every variant alike.
+        AddStepHeader("Start using VoiceWink", early ? null : "Every way in unlocks all features.");
 
         var trialLength = LicenseViewModel.TryoutLengthDescription;
 
@@ -2737,7 +2885,7 @@ public sealed class OnboardingPage : Page
                     "All features are unlocked. Activate a purchased key before the trial ends to keep recording.");
                 var continueBtn = AppTheme.CreateAccentButton("Continue");
                 continueBtn.HorizontalAlignment = HorizontalAlignment.Left;
-                continueBtn.Click += (_, _) => ShowStep(11);
+                continueBtn.Click += (_, _) => ShowStep(next);
                 content.Children.Add(continueBtn);
                 slot1 = card;
                 break;
@@ -2789,23 +2937,20 @@ public sealed class OnboardingPage : Page
                     // activates to Invalid, and an armed manifest's first activation lands on
                     // GraceExpired — and StartFirstRunGrace would then burn the trial on a machine
                     // that must never receive it. Re-render for the state the machine is actually in
-                    // instead; step 10 is never cached, so ShowStep rebuilds it (self-review lens A).
+                    // instead; this step is never cached, so ShowStep rebuilds it (self-review lens A).
                     //
-                    // Resolve from the SERVICE's cached status, not the transient VM's: a FAILED
-                    // activation from Unlicensed adopts the service's Invalid signal into the VM (LIC-1,
-                    // nothing persisted), and reading that here as a stored key re-rendered the step
-                    // and made the trial start take two clicks (owner UAT 2026-09-06, Phase A). Only
-                    // a real stored key changes what the service answers.
+                    // Resolve from the SERVICE's cached status, not the transient VM's, which can be
+                    // older than a key stored elsewhere since it was built.
                     vm.ReconcileStatusFromCache();
                     if (OnboardingLicenseCard.Resolve(vm.Status, vm.TryoutEnded) != OnboardingLicenseCardVariant.Start)
                     {
-                        ShowStep(10);
+                        ShowStep(step);
                         return;
                     }
                     vm.StartTrialCommand.Execute(null);
                     if (vm.Status == LicenseStatus.FirstRunGrace)
                     {
-                        ShowStep(11);
+                        ShowStep(next);
                         return;
                     }
                     // Surface the VM's specific message when set (a trial that ended between entry
@@ -2844,25 +2989,35 @@ public sealed class OnboardingPage : Page
         var keyStatus = CreateLicenseStatusLine();
         // Exactly one control leads the step. Buy is the accent the moment the free path is gone
         // and value has been felt — the trial ended on this device, or the stored key expired —
-        // which are the same two facts LicensePanelPlan promotes Buy on for the License page
-        // (its used-up-trial key box and its Invalid panel's expired-key branch), so the wizard and
-        // the page never disagree about the loudest control for one state. LIC-21; until then the
-        // trial KEY took the ended-trial slot. Everywhere else Activate leads and Buy is quiet: the
-        // research basis puts the purchase prompt after felt value.
+        // which are two of the three cases LicensePanelPlan promotes Buy on for the License page
+        // (its used-up-trial key box and its Invalid panel's expired-key branch). The third is the
+        // running trial's panel (LIC-53), where the wizard's accent is slot 1's "Continue" instead.
+        // LIC-21; until then the trial KEY took the ended-trial slot. Everywhere else Activate leads
+        // and Buy is quiet: the research basis puts the purchase prompt after felt value.
         var buyLeads = variant == OnboardingLicenseCardVariant.TryoutEnded
             || (vm.Status == LicenseStatus.Invalid && vm.StoredKeyExpired);
         var activateBtn = buyLeads
             ? AppTheme.CreateSecondaryButton("Activate")
             : AppTheme.CreateAccentButton("Activate");
+        var skipKeyBtn = keyOnly
+            ? AppTheme.CreateSecondaryButton("Skip", (_, _) =>
+            {
+                _licenseFirst = false;
+                ShowStep(next);
+            })
+            : null;
         activateBtn.Click += async (_, _) =>
         {
             AppTheme.SetButtonEnabled(activateBtn, false, "Activating...");
+            // Skip leads to the trial offer, which must not start under a key about to land.
+            if (skipKeyBtn is not null) AppTheme.SetButtonEnabled(skipKeyBtn, false);
             try
             {
                 await vm.ActivateCommand.ExecuteAsync(null);
                 if (vm.Status == LicenseStatus.Activated)
                 {
-                    ShowStep(11);
+                    // Back during a slow activation: stay where the user went.
+                    if (_step == step) ShowStep(next);
                     return;
                 }
                 // OutcomeMessage: a possibly-consumed seat ahead of a clean refusal (LIC-19).
@@ -2871,6 +3026,7 @@ public sealed class OnboardingPage : Page
             finally
             {
                 AppTheme.SetButtonEnabled(activateBtn, true, "Activate");
+                if (skipKeyBtn is not null) AppTheme.SetButtonEnabled(skipKeyBtn, true);
             }
         };
         // Buy is a real button (the same control the License page uses); see `buyLeads` above for
@@ -2891,16 +3047,15 @@ public sealed class OnboardingPage : Page
         keyContent.Children.Add(keyBox);
         keyContent.Children.Add(actionRow);
         keyContent.Children.Add(keyStatus);
-        // Tooltips carry the URLs because OpenUrl is fail-soft — a blocked browser launch would
-        // otherwise leave the user with no idea where the link meant to go (the License page's
-        // lost-key link does the same).
+        // The tooltip names the destination before the click, as on the License page.
         keyContent.Children.Add(AppTheme.CreateActionLink("Lost your key? Recover it from your Lemon Squeezy orders.", () => vm.ForgotKeyCommand.Execute(null), VoiceWinkUrls.LostKey));
 
-        // Two slots, fixed order, whatever the variant.
-        _contentPanel.Children.Add(slot1);
+        // Two slots, fixed order, whatever the variant; the key card alone where keyOnly says so (ONB-20).
+        if (!keyOnly) _contentPanel.Children.Add(slot1);
         _contentPanel.Children.Add(keyCard);
 
-        // Back only while slot 1 carries the forward action (Start, TryoutActive). A stored-key
+        // Back only while slot 1 carries the forward action (Start, TryoutActive); the key card alone
+        // (ONB-20) gets Skip beside it. A stored-key
         // machine and an ended trial get Continue as well: the wizard's remaining steps are harmless
         // to finish, and what the user may or may not record is decided by IsRecordingBlocked, never
         // by this screen (Codex plan round, 2026-09-03: a wizard that will not advance is a licence
@@ -2914,8 +3069,12 @@ public sealed class OnboardingPage : Page
             var continueBtn = buyLeads
                 ? AppTheme.CreateSecondaryButton("Continue")
                 : AppTheme.CreateAccentButton("Continue");
-            continueBtn.Click += (_, _) => ShowStep(11);
+            continueBtn.Click += (_, _) => ShowStep(next);
             AddButtonRow(CreateBackButton(), continueBtn);
+        }
+        else if (skipKeyBtn is not null)
+        {
+            AddButtonRow(CreateBackButton(), skipKeyBtn);
         }
         else
         {
@@ -2937,7 +3096,7 @@ public sealed class OnboardingPage : Page
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = AppTheme.Brush(titleColor ?? AppTheme.TextPrimary),
             TextWrapping = TextWrapping.Wrap,
-        });
+        }.AsHeading(2));
         content.Children.Add(new TextBlock
         {
             Text = body,
@@ -2993,10 +3152,7 @@ public sealed class OnboardingPage : Page
             "Your prompts, dictated text and AI results, for 7 days. " +
             "Never sent automatically or with crash reports; you can attach it to a problem report.",
             keepPromptLog,
-            isOn => keepPromptLog = isOn,
-            out var promptLogSwitch));
-        // The factory's switch carries no label of its own; Narrator reads this (Codex plan r1).
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(promptLogSwitch, promptLogTitle);
+            isOn => keepPromptLog = isOn));
 
         var details = new StackPanel { Visibility = Visibility.Collapsed };
         var detailsLink = DisclosureLink("What's included", 12, text =>
@@ -3249,7 +3405,7 @@ public sealed class OnboardingPage : Page
 
         // LNC-15: Express fills in what the Advanced path asks. The card shows that decision; the
         // finish click carries it out, so going Back to change the language has written nothing.
-        ExpressSetupPlan? express = _path == SetupPath.Express ? DecideExpress() : null;
+        ExpressSetupPlan? express = _path == SetupPath.Express ? WithInstalledPick(DecideExpress()) : null;
 
         // ── Configuration summary card ──
         var summaryPanel = new StackPanel { Spacing = 4 };
@@ -3267,12 +3423,20 @@ public sealed class OnboardingPage : Page
         // Express: the built-in model is a switch here, so a user on a small disk or a metered
         // connection can skip its download (owner, 2026-10-16). The line under the card follows it.
         TextBlock? downloadNote = null;
+        var stoppedActions = new FlowPanel
+        {
+            HorizontalSpacing = 8,
+            VerticalSpacing = 8,
+            CenterRows = true,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
         void RefreshDownloadNote()
         {
             if (downloadNote is null || express is not { } current) return;
             var text = ExpressDownloadNote(current, _expressAiOn);
             downloadNote.Text = text ?? "";
             downloadNote.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
+            FillStoppedDownloadActions(stoppedActions, current.Decision);
         }
         if (express is { } offer && offer.Decision.Ai != ExpressAiAction.LeaveAlone && offer.BuiltInModelId is not null)
         {
@@ -3328,7 +3492,9 @@ public sealed class OnboardingPage : Page
                 HorizontalAlignment = HorizontalAlignment.Center,
             };
             _contentPanel.Children.Add(downloadNote);
+            _contentPanel.Children.Add(stoppedActions);
             RefreshDownloadNote();
+            _refreshSpeechDownload = RefreshDownloadNote;
         }
 
         var finishBtn = AppTheme.CreateAccentButton("Start Using VoiceWink");
@@ -3361,9 +3527,12 @@ public sealed class OnboardingPage : Page
             // Only the recording hotkey: paste-last and redo-last are Settings-only (2026-10-13), so
             // their stored values are left as they are.
             _settings.SetString(AppDefaults.HotkeyModifier, recordingBinding);
-            App.Services.GetRequiredService<Services.Input.HotkeyService>().ReloadHotkeys();
+            _hotkeys.ReloadHotkeys();
             // ONB-18: stored on every finish, so a first setup keeps Enter off unless it was picked.
             _settings.SetBool(AppDefaults.SendEnterAfterPaste, _holdSendsEnter ?? InitialHoldSendsEnter());
+            // PST-25: on for a first setup only; an existing install keeps the built-in off or its own choice.
+            if (!_settings.Contains(AppDefaults.HasCompletedOnboarding) && !_settings.Contains(AppDefaults.RestoreClipboardAfterPaste))
+                _settings.SetBool(AppDefaults.RestoreClipboardAfterPaste, true);
 
             // Apply LaunchAtLogin to the Windows registry via the dedicated service.
             // Going through SettingsViewModel.LaunchAtLogin would no-op when the singleton VM
@@ -3379,6 +3548,23 @@ public sealed class OnboardingPage : Page
             OnboardingCompleted?.Invoke();
         };
         AddButtonRow(CreateBackButton(), finishBtn);
+    }
+
+    /// <summary>ONB-15: the speech model Express still has to download for the chosen language, or null.</summary>
+    private ModelItemViewModel? ExpressSpeechModelToDownload()
+        => _path == SetupPath.Express && DecideExpress().Decision is { DownloadSpeechModel: true } decision
+            ? SpeechRow(decision.SpeechModel)
+            : null;
+
+    /// <summary>ONB-15: Language's Continue starts, keeps or swaps setup's own speech download. Finish writes the selection.</summary>
+    private void StartSpeechDownloadEarly(bool switchOn)
+    {
+        var row = ExpressSpeechModelToDownload();
+        var wanted = row is not null && (row.IsDownloading
+            || _earlySpeech.StartsOnContinue(row.Name, switchOn, EarlySpeechDownload.ConnectionIsUnrestricted()));
+        if (wanted)
+            _installedSpeechPick = null;   // ONB-21: asking for the download again replaces an earlier "Use <model>"
+        _earlySpeech.Want(wanted ? row!.Name : null);
     }
 
     /// <summary>Express setup's decision plus the built-in model it is about (null when none is offered).</summary>
@@ -3441,12 +3627,15 @@ public sealed class OnboardingPage : Page
         // built before the write, from the Defaults fallback.
         if (decision.WriteSpeechModel)
             models.PersistSelectionWithoutLoading(decision.SpeechModel);
-        if (decision.DownloadSpeechModel
-            && models.Models.FirstOrDefault(m => ModelDiskReconciliation.IsSameModel(m.Name, decision.SpeechModel)) is { } row)
+        if (decision.DownloadSpeechModel && SpeechRow(decision.SpeechModel) is { } row)
         {
-            // Fire-and-forget: the view model reports progress and errors on the Models page, and a
-            // recording made before it finishes joins this download (the manager's per-model lock).
-            _ = models.DownloadModelAsync(row);
+            // ONB-15: a Cancel pressed during setup stands; Home lists the model with a Download button.
+            if (SpeechDownloadCancelled(row))
+                models.KeepCancelledModelListed(row.Name);
+            // The view model reports progress and errors on the Models page, and a recording made
+            // before it finishes joins this download (the manager's per-model lock).
+            else
+                _earlySpeech.Want(row.Name);
         }
 
         if (plan.BuiltInModelId is not { } pick || decision.Ai == ExpressAiAction.LeaveAlone)
@@ -3465,11 +3654,67 @@ public sealed class OnboardingPage : Page
             _ = _builtInAdoption.Start(pick);
     }
 
+    private ExpressSetupPlan WithInstalledPick(ExpressSetupPlan plan)
+        => plan with
+        {
+            Decision = WithInstalledPick(plan.Decision,
+                SpeechRow(plan.Decision.SpeechModel) is { } row && SpeechDownloadStopped(row),
+                _speechModels.InstalledAlternativeTo(plan.Decision.SpeechModel, _selectedLanguage)?.Name,
+                _installedSpeechPick),
+        };
+
+    /// <summary>ONB-21: Express's decision with the installed model picked after the download stopped, while it stays stopped and that model is still the one offered.</summary>
+    internal static ExpressSetupDecision WithInstalledPick(ExpressSetupDecision decision, bool stopped, string? offered, string? picked)
+        => decision.DownloadSpeechModel && stopped && picked is not null && picked == offered
+            ? decision with { SpeechModel = picked, WriteSpeechModel = true, DownloadSpeechModel = false }
+            : decision;
+
+    /// <summary>ONB-21: Retry and an installed model under the Done step's line, once the speech download was cancelled or failed.</summary>
+    private void FillStoppedDownloadActions(FlowPanel panel, ExpressSetupDecision decision)
+    {
+        panel.Children.Clear();
+        var show = decision.DownloadSpeechModel && SpeechRow(decision.SpeechModel) is { IsDownloading: false, IsDownloaded: false } row
+                   && SpeechDownloadStopped(row);
+        panel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show) return;
+
+        panel.Children.Add(AppTheme.CreateCompactButton("Retry download", onClick: (_, _) =>
+        {
+            // The row of buttons goes away on a start, which moves Finish up under the pointer (UI-29).
+            HoldPointerClicksForDoubleClick();
+            _earlySpeech.Want(decision.SpeechModel);
+        }));
+        if (_speechModels.InstalledAlternativeTo(decision.SpeechModel, _selectedLanguage) is { } installed)
+        {
+            panel.Children.Add(AppTheme.CreateCompactButton($"Use {installed.DisplayName}", onClick: (_, _) =>
+            {
+                _installedSpeechPick = installed.Name;
+                ShowStep(_step);
+            }));
+        }
+    }
+
+    // True from the click on Cancel, while the attempt itself may still be ending.
+    private static bool SpeechDownloadCancelled(ModelItemViewModel row)
+        => Services.Transcription.BackgroundDownloads.Instance.WasCancelledByUser(row.Name);
+
+    private static bool SpeechDownloadStopped(ModelItemViewModel row)
+        => SpeechDownloadState(row.IsDownloading, SpeechDownloadCancelled(row), row.ErrorMessage)
+            is SetupSpeechDownload.Cancelled or SetupSpeechDownload.Failed;
+
+    /// <summary>ONB-21: a failed attempt, a Retry included, counts as stopped like a Cancel.</summary>
+    internal static SetupSpeechDownload SpeechDownloadState(bool downloading, bool cancelled, string? error)
+        => cancelled ? SetupSpeechDownload.Cancelled
+         : downloading ? SetupSpeechDownload.Running
+         : !string.IsNullOrEmpty(error) ? SetupSpeechDownload.Failed
+         : SetupSpeechDownload.AfterFinish;
+
     /// <summary>The Done step's line about what Express downloads, for this plan and the AI switch.</summary>
-    private static string? ExpressDownloadNote(ExpressSetupPlan plan, bool aiOn)
+    private string? ExpressDownloadNote(ExpressSetupPlan plan, bool aiOn)
     {
         var decision = plan.Decision;
-        var speech = decision.DownloadSpeechModel
+        var row = SpeechRow(decision.SpeechModel);
+        var speech = decision.DownloadSpeechModel && row is not { IsDownloaded: true }
             ? PredefinedModels.Models.FirstOrDefault(m => ModelDiskReconciliation.IsSameModel(m.Name, decision.SpeechModel))
             : null;
         var ai = aiOn && decision.Ai == ExpressAiAction.DownloadThenAdopt && plan.BuiltInModelId is { } id
@@ -3477,17 +3722,32 @@ public sealed class OnboardingPage : Page
             : null;
         return ExpressDownloadNote(
             speech is null ? null : (speech.DisplayName, speech.FileSizeBytes),
-            ai is null ? null : (ai.DisplayName, ai.ToDownloadDescriptor().FileSizeBytes));
+            ai is null ? null : (ai.DisplayName, ai.ToDownloadDescriptor().FileSizeBytes),
+            row is null ? SetupSpeechDownload.AfterFinish
+                : SpeechDownloadState(row.IsDownloading, SpeechDownloadCancelled(row), row.ErrorMessage),
+            row?.ErrorMessage);
     }
+
+    /// <summary>ONB-15: where the speech model's download stands when the Done step shows.</summary>
+    internal enum SetupSpeechDownload { AfterFinish, Running, Cancelled, Failed }
 
     /// <summary>
     /// The Done step's line about Express's background downloads, or null when nothing downloads.
     /// It names each model and its size, and says what waits for it: a dictation waits for the
     /// speech model, and AI enhancement turns on once its model is in.
     /// </summary>
-    internal static string? ExpressDownloadNote((string Name, long Bytes)? speech, (string Name, long Bytes)? ai)
+    internal static string? ExpressDownloadNote((string Name, long Bytes)? speech, (string Name, long Bytes)? ai,
+        SetupSpeechDownload state = SetupSpeechDownload.AfterFinish, string? error = null)
         => (speech, ai) switch
         {
+            ({ } s, _) when state != SetupSpeechDownload.AfterFinish => string.Join(" ", new[]
+            {
+                state == SetupSpeechDownload.Running
+                    ? $"{s.Name} ({DownloadProgressText.Size(s.Bytes)}) is downloading. Dictation works once it has downloaded."
+                    : state == SetupSpeechDownload.Failed ? $"{s.Name} ({DownloadProgressText.Size(s.Bytes)}): {error}"
+                    : $"You cancelled the {s.Name} download ({DownloadProgressText.Size(s.Bytes)}). Dictation needs a speech model.",
+                ExpressDownloadNote(null, ai),
+            }.OfType<string>()),
             ({ } s, { } a) => $"After you finish, {s.Name} ({DownloadProgressText.Size(s.Bytes)}) and {a.Name} " +
                               $"({DownloadProgressText.Size(a.Bytes)}) download in the background; Home shows their " +
                               $"progress, with Cancel. Dictation works once {s.Name} has downloaded, AI enhancement " +
@@ -3523,7 +3783,7 @@ public sealed class OnboardingPage : Page
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
             HorizontalAlignment = HorizontalAlignment.Center
-        });
+        }.AsHeading(1));
 
         if (subtitle != null)
         {
@@ -3826,6 +4086,23 @@ public sealed class OnboardingPage : Page
             Child = grid
         };
     }
+
+    /// <summary>The provider's key link with the key setup guide beside it (UI-56).</summary>
+    private static FlowPanel WithKeyGuide(HyperlinkButton consoleLink) => new()
+    {
+        HorizontalSpacing = 12,
+        Children =
+        {
+            consoleLink,
+            new HyperlinkButton
+            {
+                Content = AppTheme.KeyGuideText,
+                NavigateUri = new Uri(VoiceWinkUrls.ByokSetup),
+                FontSize = 12,
+                Padding = new Thickness(0),
+            },
+        },
+    };
 
     /// <summary>Creates a label + control row for form-style layout.</summary>
     private static StackPanel CreateLabeledRow(string label, UIElement control)

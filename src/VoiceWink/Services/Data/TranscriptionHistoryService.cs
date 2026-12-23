@@ -376,45 +376,123 @@ public sealed class TranscriptionHistoryService
         }
     }
 
-    public async Task DeleteAsync(int id, CancellationToken ct = default)
+    /// <summary>HIS-26: a deleted row whose image and reference copies stay on disk until it is restored or finished.</summary>
+    public sealed class HeldDelete
     {
-        string? referencePath;
-        string? imagePath;
+        internal HeldDelete(TranscriptionRecord row, IDisposable referenceClaim)
+        {
+            Row = row;
+            ReferenceClaim = referenceClaim;
+        }
+
+        internal TranscriptionRecord Row { get; }
+        internal IDisposable ReferenceClaim { get; }
+
+        /// <summary>A bulk or retention delete covered this row too, so it may not come back; read and written under the destructive gate.</summary>
+        internal bool Revoked { get; set; }
+    }
+
+    private readonly global::System.Collections.Concurrent.ConcurrentDictionary<int, HeldDelete> _heldDeletes = new();
+
+    /// <summary>HIS-26: deletes the row now and keeps its files for <see cref="RestoreAsync"/>; null when the row was already gone.</summary>
+    public async Task<HeldDelete?> DeleteForUndoAsync(int id, CancellationToken ct = default)
+    {
+        var held = await DeleteHoldingMediaAsync(id, ct).ConfigureAwait(false);
+        if (held != null) RaiseHistoryChanged();
+        return held;
+    }
+
+    /// <summary>HIS-26: puts the row back under its own Id; false when a later bulk or retention delete covered it.</summary>
+    public async Task<bool> RestoreAsync(HeldDelete held, CancellationToken ct = default)
+    {
         await _destructiveGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            using var db = _dbFactory.CreateDbContext();
-            var item = await db.TranscriptionRecords.FindAsync(new object[] { id }, ct).ConfigureAwait(false);
-            if (item == null)
-                return;
-
-            // Capture the media paths, but delete the files only AFTER the row commit
-            // succeeds — a failed SaveChangesAsync must never leave a surviving row
-            // pointing at an already-recycled file (the DeleteAllAsync invariant, F10).
-            imagePath = item.ImageFilePath;
-            referencePath = item.ReferenceImagePath;
-
-            db.TranscriptionRecords.Remove(item);
-            await SaveDeletesToleratingConcurrentDeletesAsync(db, ct).ConfigureAwait(false);
-            Logger.Debug("Deleted transcription #{Id}", id);
+            if (!held.Revoked)
+            {
+                using var db = _dbFactory.CreateDbContext();
+                db.TranscriptionRecords.Add(held.Row);
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                _heldDeletes.TryRemove(held.Row.Id, out _);
+            }
         }
         finally
         {
             _destructiveGate.Release();
         }
 
-        // Files delete AFTER the row commit. Reference copies additionally go through the
-        // single-owner check so a copy still referenced by another row survives (ENH-6b);
-        // the row's encoded value fans out to its paths (ENH-6f), one batch call.
-        if (!string.IsNullOrEmpty(imagePath))
-            _recycleImageFile(imagePath);
+        if (held.Revoked)
+        {
+            await FinishDeleteAsync(held).ConfigureAwait(false);
+            return false;
+        }
+        held.ReferenceClaim.Dispose();
+        RaiseHistoryChanged();
+        return true;
+    }
+
+    private async Task<HeldDelete?> DeleteHoldingMediaAsync(int id, CancellationToken ct)
+    {
+        await _destructiveGate.WaitAsync(ct).ConfigureAwait(false);
+        HeldDelete? held = null;
+        try
+        {
+            using var db = _dbFactory.CreateDbContext();
+            var item = await db.TranscriptionRecords.FindAsync(new object[] { id }, ct).ConfigureAwait(false);
+            if (item == null)
+                return null;
+
+            // Held BEFORE the commit, so no sweep ever sees the files without a row or a hold.
+            held = new HeldDelete(item, _referencePersistence.BeginInFlightLiveReferences(
+                Helpers.ReferencePathList.Decode(item.ReferenceImagePath)));
+            _heldDeletes[id] = held;
+
+            // The files go only AFTER the row commit succeeds — a failed SaveChangesAsync must
+            // never leave a surviving row pointing at an already-recycled file (the
+            // DeleteAllAsync invariant, F10).
+            db.TranscriptionRecords.Remove(item);
+            await SaveDeletesToleratingConcurrentDeletesAsync(db, ct).ConfigureAwait(false);
+            Logger.Debug("Deleted transcription #{Id}", id);
+            return held;
+        }
+        catch
+        {
+            if (held != null)
+            {
+                _heldDeletes.TryRemove(id, out _);
+                held.ReferenceClaim.Dispose();
+            }
+            throw;
+        }
+        finally
+        {
+            _destructiveGate.Release();
+        }
+    }
+
+    /// <summary>HIS-26: the undo was not taken, so the files go too.</summary>
+    public async Task FinishDeleteAsync(HeldDelete held)
+    {
+        _heldDeletes.TryRemove(held.Row.Id, out _);
+        // Reference copies go through the single-owner check so a copy still referenced by
+        // another row survives (ENH-6b); the row's encoded value fans out to its paths
+        // (ENH-6f), one batch call.
+        if (!string.IsNullOrEmpty(held.Row.ImageFilePath))
+            _recycleImageFile(held.Row.ImageFilePath);
+        held.ReferenceClaim.Dispose();
         // Post-commit reference cleanup is UNTOKENED (diff r5): the row is gone, and a
         // cancellation here is swallowed by ReferencePersistence's tri-state query guard
         // as a failed query — RETAINING every candidate — so honoring the caller's token
         // after commit could return "success" with the copies still on disk.
         await _referencePersistence.TryDeleteIfUnreferencedAsync(
-            Helpers.ReferencePathList.Decode(referencePath), CancellationToken.None).ConfigureAwait(false);
-        RaiseHistoryChanged();
+            Helpers.ReferencePathList.Decode(held.Row.ReferenceImagePath), CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>HIS-26: called under the destructive gate by every other delete, so an open undo cannot bring back a row it covers.</summary>
+    private void RevokeHeldDeletes(Func<TranscriptionRecord, bool> covered)
+    {
+        foreach (var held in _heldDeletes.Values)
+            if (covered(held.Row)) held.Revoked = true;
     }
 
     public async Task DeleteAllAsync(CancellationToken ct = default)
@@ -436,6 +514,7 @@ public sealed class TranscriptionHistoryService
 
             db.TranscriptionRecords.RemoveRange(items);
             await SaveDeletesToleratingConcurrentDeletesAsync(db, ct).ConfigureAwait(false);
+            RevokeHeldDeletes(_ => true);
             // ── COMMITTED. Everything below is fail-soft settlement (diff r4): the rows
             // are gone, so nothing past this line may abort the method — a throw would
             // skip retirement + media cleanup with the row-derived paths unrecoverable.
@@ -499,6 +578,7 @@ public sealed class TranscriptionHistoryService
                 db.TranscriptionRecords.RemoveRange(items);
                 await SaveDeletesToleratingConcurrentDeletesAsync(db, ct).ConfigureAwait(false);
             }
+            RevokeHeldDeletes(IsImageRow.Compile());
         }
         finally
         {
@@ -555,6 +635,7 @@ public sealed class TranscriptionHistoryService
                 db.TranscriptionRecords.RemoveRange(items);
                 await SaveDeletesToleratingConcurrentDeletesAsync(db, ct).ConfigureAwait(false);
             }
+            RevokeHeldDeletes(IsTextRow.Compile());
         }
         finally
         {
@@ -600,6 +681,7 @@ public sealed class TranscriptionHistoryService
                 db.TranscriptionRecords.RemoveRange(oldRecords);
                 await SaveDeletesToleratingConcurrentDeletesAsync(db, ct).ConfigureAwait(false);
             }
+            RevokeHeldDeletes(r => r.Timestamp < cutoffUtc);
         }
         finally
         {
@@ -637,12 +719,18 @@ public sealed class TranscriptionHistoryService
 
     public async Task<List<string>> GetAllImagePathsAsync(CancellationToken ct = default)
     {
+        // HIS-26: an image held for undo is still wanted. Read before the query for a restore during it, after for a delete.
+        var held = HeldImagePaths().ToList();
         using var db = _dbFactory.CreateDbContext();
-        return await db.TranscriptionRecords
+        var paths = await db.TranscriptionRecords
             .AsNoTracking()
             .Where(r => r.ImageFilePath != null)
             .Select(r => r.ImageFilePath!)
             .ToListAsync(ct).ConfigureAwait(false);
+        return paths.Concat(held).Concat(HeldImagePaths()).Distinct().ToList();
+
+        IEnumerable<string> HeldImagePaths()
+            => _heldDeletes.Values.Select(h => h.Row.ImageFilePath).OfType<string>();
     }
 
     /// <summary>

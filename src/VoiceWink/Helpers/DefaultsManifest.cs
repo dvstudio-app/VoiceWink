@@ -12,7 +12,7 @@ namespace VoiceWink.Helpers;
 /// fields the runner overwrites — identical by construction, so the "hash and applied fields
 /// disagree" class of bug can't happen (Codex plan r1). Hashing is a pure function of the SHIPPED
 /// template content (never the persisted record), so the manifest records "the hash of the default
-/// we last applied for this key." A per-DOMAIN manifest (prompts vs App-Mode) keeps blast radius
+/// we last shipped for this key"; a stored record that no longer matches it was edited (PRM-11). A per-DOMAIN manifest (prompts vs App-Mode) keeps blast radius
 /// contained: changing one prompt never touches App-Mode (Codex plan r1/r2).
 /// </summary>
 public static class DefaultsManifest
@@ -36,6 +36,9 @@ public static class DefaultsManifest
     public static PromptContent ContentOf(TemplatePrompt t) => new(
         t.Title, t.PromptText, t.Icon, t.Description,
         new List<string>(t.DefaultTriggerWords), t.IsImageGeneration, t.AskImageSize);
+
+    public static PromptContent ContentOf(CustomPrompt p) => new(
+        p.Title, p.PromptText, p.Icon, p.Description, p.TriggerWords, p.IsImageGeneration, p.AskImageSize);
 
     public static AppModeContent ContentOf(AppModeTemplate t) => new(
         t.Name, (string[])t.ProcessPatterns.Clone(), t.DefaultEnhancementKey);
@@ -83,6 +86,15 @@ public static class DefaultsManifest
         return Sha256Hex(sb.ToString());
     }
 
+    /// <summary>Whether content is what was hashed, whatever its line endings: a WinUI text box hands text back with bare CR (PRM-11).</summary>
+    public static bool Matches(PromptContent c, string? hash)
+    {
+        var lf = LocalPromptClassifier.Normalize(c.PromptText);
+        return Hash(c) == hash
+            || Hash(c with { PromptText = lf }) == hash
+            || Hash(c with { PromptText = lf.Replace("\n", "\r\n") }) == hash;
+    }
+
     private static string Sha256Hex(string s)
     {
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(s));
@@ -102,6 +114,8 @@ public static class DefaultsManifest
         None,
         /// <summary>A present default record must have its content overwritten.</summary>
         Overwrite,
+        /// <summary>The shipped content changed, but the user edited this record: leave it (PRM-11).</summary>
+        KeepEdited,
         /// <summary>No present record and the key was never recorded — a genuinely new shipped
         /// template — so add it.</summary>
         Add,
@@ -118,13 +132,15 @@ public static class DefaultsManifest
     /// <paramref name="isFirstRunBaseline"/> = this DOMAIN's manifest map was absent entirely
     /// (first UPD-4 run) — in which case an ABSENT record is treated as an intentional pre-UPD-4
     /// deletion (acknowledged, not resurrected), never as a new template.
+    /// <paramref name="edited"/> = the user changed the present record's managed content (PRM-11).
     /// </summary>
-    public static ReseedAction Decide(bool present, string? storedHash, string currentHash, bool isFirstRunBaseline)
+    public static ReseedAction Decide(bool present, string? storedHash, string currentHash, bool isFirstRunBaseline,
+        bool edited = false)
     {
         if (storedHash == currentHash)
             return ReseedAction.None;               // unchanged (present or already-acknowledged)
         if (present)
-            return ReseedAction.Overwrite;          // shipped content changed -> update in place
+            return edited ? ReseedAction.KeepEdited : ReseedAction.Overwrite; // shipped content changed
         if (storedHash != null)
             return ReseedAction.AcknowledgeDeleted; // known key, user deleted it -> don't resurrect
         return isFirstRunBaseline

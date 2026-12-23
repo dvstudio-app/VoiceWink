@@ -460,6 +460,7 @@ internal static class NativeInterop
     public static extern bool DestroyMenu(IntPtr hMenu);
 
     public const uint MF_STRING = 0x0000;
+    public const uint MF_GRAYED = 0x0001;
     public const uint MF_SEPARATOR = 0x0800;
     public const uint TPM_RETURNCMD = 0x0100;
     public const uint TPM_NONOTIFY = 0x0080;

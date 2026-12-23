@@ -12,41 +12,66 @@ public sealed class FlowPanel : Panel
     public double HorizontalSpacing { get; set; }
     public double VerticalSpacing { get; set; }
 
+    /// <summary>UI-55: each row centred, and the panel only as wide as its widest row.</summary>
+    public bool CenterRows { get; set; }
+
+    // Kept from Measure, so rounding in Arrange can never move a child to a row that has no height.
+    private List<FlowRow> _rows = [];
+
+    /// <summary>One row: its first child, how many it holds and its width without trailing space.</summary>
+    internal readonly record struct FlowRow(int Start, int Count, double Width);
+
+    /// <summary>Breaks children of these widths into rows; one wider than <paramref name="available"/> gets its own.</summary>
+    internal static List<FlowRow> BreakRows(IReadOnlyList<double> widths, double available, double spacing)
+    {
+        var rows = new List<FlowRow>();
+        var start = 0;
+        double width = 0;
+        for (var i = 0; i < widths.Count; i++)
+        {
+            var next = i == start ? widths[i] : width + spacing + widths[i];
+            if (i > start && next > available)
+            {
+                rows.Add(new FlowRow(start, i - start, width));
+                start = i;
+                next = widths[i];
+            }
+            width = next;
+        }
+        if (widths.Count > start) rows.Add(new FlowRow(start, widths.Count - start, width));
+        return rows;
+    }
+
     protected override Windows.Foundation.Size MeasureOverride(Windows.Foundation.Size availableSize)
     {
-        double x = 0, y = 0, rowHeight = 0;
-        foreach (var child in Children)
+        var widths = new double[Children.Count];
+        for (var i = 0; i < widths.Length; i++)
         {
-            child.Measure(availableSize);
-            var size = child.DesiredSize;
-            if (x > 0 && x + size.Width > availableSize.Width)
-            {
-                y += rowHeight + VerticalSpacing;
-                x = 0;
-                rowHeight = 0;
-            }
-            x += size.Width + HorizontalSpacing;
-            rowHeight = Math.Max(rowHeight, size.Height);
+            Children[i].Measure(availableSize);
+            widths[i] = Children[i].DesiredSize.Width;
         }
-        return new Windows.Foundation.Size(availableSize.Width, y + rowHeight);
+        _rows = BreakRows(widths, availableSize.Width, HorizontalSpacing);
+        var height = _rows.Sum(RowHeight) + Math.Max(0, _rows.Count - 1) * VerticalSpacing;
+        var width = CenterRows ? _rows.Select(r => r.Width).DefaultIfEmpty().Max() : availableSize.Width;
+        return new Windows.Foundation.Size(width, height);
     }
 
     protected override Windows.Foundation.Size ArrangeOverride(Windows.Foundation.Size finalSize)
     {
-        double x = 0, y = 0, rowHeight = 0;
-        foreach (var child in Children)
+        double y = 0;
+        foreach (var row in _rows)
         {
-            var size = child.DesiredSize;
-            if (x > 0 && x + size.Width > finalSize.Width)
+            var x = CenterRows ? Math.Max(0, (finalSize.Width - row.Width) / 2) : 0;
+            foreach (var child in Children.Skip(row.Start).Take(row.Count))
             {
-                y += rowHeight + VerticalSpacing;
-                x = 0;
-                rowHeight = 0;
+                var size = child.DesiredSize;
+                child.Arrange(new Windows.Foundation.Rect(x, y, size.Width, size.Height));
+                x += size.Width + HorizontalSpacing;
             }
-            child.Arrange(new Windows.Foundation.Rect(x, y, size.Width, size.Height));
-            x += size.Width + HorizontalSpacing;
-            rowHeight = Math.Max(rowHeight, size.Height);
+            y += RowHeight(row) + VerticalSpacing;
         }
-        return new Windows.Foundation.Size(finalSize.Width, y + rowHeight);
+        return new Windows.Foundation.Size(finalSize.Width, Math.Max(0, y - VerticalSpacing));
     }
+
+    private double RowHeight(FlowRow row) => Children.Skip(row.Start).Take(row.Count).Max(c => c.DesiredSize.Height);
 }

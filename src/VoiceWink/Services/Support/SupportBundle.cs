@@ -474,7 +474,30 @@ public static class SupportBundle
     public static string BuildMailto(string email, string subject, string body, string? tail)
     {
         subject ??= string.Empty;
-        body ??= string.Empty;
+        return $"mailto:{email}?subject={Uri.EscapeDataString(subject)}&body={FittedBody(subject, body, tail)}";
+    }
+
+    /// <summary>REL-69: a Gmail draft in the browser, on <see cref="BuildMailto(string, string, string, string?)"/>'s length budget.</summary>
+    public static string BuildGmailDraft(string email, string subject, string body, string? tail) =>
+        $"https://mail.google.com/mail/?view=cm&fs=1&to={Uri.EscapeDataString(email)}&su={Uri.EscapeDataString(subject)}"
+        + $"&body={FittedBody(subject, body, tail)}";
+
+    /// <summary>REL-69: an Outlook.com draft in the browser, on the same budget.</summary>
+    public static string BuildOutlookDraft(string email, string subject, string body, string? tail) =>
+        $"https://outlook.live.com/mail/0/deeplink/compose?to={Uri.EscapeDataString(email)}&subject={Uri.EscapeDataString(subject)}"
+        + $"&body={FittedBody(subject, body, tail)}";
+
+    /// <summary>REL-69: the whole report as text to paste into any mail, never cut.</summary>
+    public static string BuildReportText(string email, string subject, string body, string? tail) =>
+        $"To: {email}\r\nSubject: {subject}\r\n\r\n{CrLf(body)}{tail}";
+
+    // A WinUI TextBox separates lines with a bare CR, which a web page or a text box may drop.
+    private static string CrLf(string text) => text.ReplaceLineEndings("\r\n");
+
+    /// <summary>The escaped body plus tail, the body cut so the escaped subject and body stay inside <see cref="MaxMailtoChars"/>.</summary>
+    private static string FittedBody(string subject, string? body, string? tail)
+    {
+        body = CrLf(body ?? string.Empty);
         tail ??= string.Empty;
 
         // REL-46: measured after escaping — a space escapes to 3 chars, a CJK letter to 9.
@@ -492,7 +515,7 @@ public static class SupportBundle
             body = TruncatedBody(body, lo);
         }
 
-        return $"mailto:{email}?subject={Uri.EscapeDataString(subject)}&body={Uri.EscapeDataString(body + tail)}";
+        return Uri.EscapeDataString(body + tail);
     }
 
     /// <summary>The first <paramref name="keep"/> chars plus the overflow note, never ending on half a surrogate pair.</summary>

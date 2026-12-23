@@ -25,10 +25,12 @@ internal sealed record PasteDeliveryContext(
     /// </summary>
     bool ProofRequired = false);
 
+/// <param name="Proven">PST-25: a read showed the pasted text itself; false for a fail-open or fault <c>Delivered</c>.</param>
 internal sealed record PasteDeliveryReport(
     PasteDeliveryOutcome Outcome,
     bool ClipboardAsserted,
-    string Detail);
+    string Detail,
+    bool Proven = false);
 
 /// <summary>
 /// PST-6 delivery check: after the caller's Ctrl+V dispatch it verifies insertion via
@@ -175,25 +177,25 @@ internal sealed class PasteDeliveryVerifier
         var after1 = _readback();
         var v1 = Verdict(ctx, ctx.Before, after1, text);
         if (v1 == PasteInsertionVerdict.Inserted)
-            return Finalize(ctx, PasteDeliveryOutcome.Delivered, Detail("r1:inserted", after1));
+            return Finalize(ctx, PasteDeliveryOutcome.Delivered, "r1:inserted", after1);
         if (v1 == PasteInsertionVerdict.Unknown)
-            return Finalize(ctx, UnknownAtRung1(ctx), Detail("r1:unknown", after1));
+            return Finalize(ctx, UnknownAtRung1(ctx), "r1:unknown", after1);
 
         await _delay(StableReReadDelay).ConfigureAwait(false);
         var after1B = _readback();
         var v1B = Verdict(ctx, ctx.Before, after1B, text);
         if (v1B == PasteInsertionVerdict.Inserted)
-            return Finalize(ctx, PasteDeliveryOutcome.Delivered, Detail("r1:late-inserted", after1B));
+            return Finalize(ctx, PasteDeliveryOutcome.Delivered, "r1:late-inserted", after1B);
         if (v1B == PasteInsertionVerdict.Unknown)
-            return Finalize(ctx, UnknownAtRung1(ctx), Detail("r1:unstable-unknown", after1B));
+            return Finalize(ctx, UnknownAtRung1(ctx), "r1:unstable-unknown", after1B);
 
         await _delay(LateSettleDelay).ConfigureAwait(false);
         var after1C = _readback();
         var v1C = Verdict(ctx, ctx.Before, after1C, text);
         if (v1C == PasteInsertionVerdict.Inserted)
-            return Finalize(ctx, PasteDeliveryOutcome.Delivered, Detail("r1:very-late-inserted", after1C));
+            return Finalize(ctx, PasteDeliveryOutcome.Delivered, "r1:very-late-inserted", after1C);
         if (v1C == PasteInsertionVerdict.Unknown)
-            return Finalize(ctx, UnknownAtRung1(ctx), Detail("r1:late-unstable-unknown", after1C));
+            return Finalize(ctx, UnknownAtRung1(ctx), "r1:late-unstable-unknown", after1C);
 
         // Three stable NotInserted reads. Before PST-16 this was treated as PROOF of
         // non-delivery and authorised a second insertion; it is not proof of anything
@@ -202,7 +204,7 @@ internal sealed class PasteDeliveryVerifier
         // inserted, by the app or (via the pill copy) by the user.
         markUnconfirmed();
         Logger.Information("Paste delivery: unconfirmed after three stable reads — reporting uncertain");
-        return Finalize(ctx, PasteDeliveryOutcome.DeliveryUncertain, Detail("r1:unconfirmed", after1C));
+        return Finalize(ctx, PasteDeliveryOutcome.DeliveryUncertain, "r1:unconfirmed", after1C);
     }
 
     /// <summary>
@@ -215,8 +217,15 @@ internal sealed class PasteDeliveryVerifier
     /// presents the red clipboard-failure pairing instead of promising a
     /// Ctrl+V that cannot work.
     /// </summary>
-    private PasteDeliveryReport Finalize(PasteDeliveryContext ctx, PasteDeliveryOutcome outcome, string detail)
+    private PasteDeliveryReport Finalize(
+        PasteDeliveryContext ctx, PasteDeliveryOutcome outcome, string token, PasteTextReadback? after)
     {
+        // PST-25: the ordinary verdict counts any change in the element; proof needs the payload itself.
+        // shortcut: a longer text box is not proven, as the search would hold up Enter; raise with a faster search.
+        var proven = outcome == PasteDeliveryOutcome.Delivered
+            && after?.Text.Length <= PasteInsertionVerification.ReadbackCapCodeUnits
+            && PasteInsertionVerification.DecidePayloadSpecific(ctx.Before, after, ctx.PastedText) == PasteInsertionVerdict.Inserted;
+        var detail = $"{Detail(token, after)} proven={proven}";
         var clipboardAsserted = true;
         if (outcome != PasteDeliveryOutcome.Delivered)
             clipboardAsserted = ctx.RewriteClipboardUnderLease(ctx.PastedText);
@@ -227,7 +236,7 @@ internal sealed class PasteDeliveryVerifier
             Logger.Warning("Paste delivery verdict: outcome={Outcome} detail={Detail} clipboardAsserted={Asserted}",
                 outcome, detail, clipboardAsserted);
 
-        return new PasteDeliveryReport(outcome, clipboardAsserted, detail);
+        return new PasteDeliveryReport(outcome, clipboardAsserted, detail, proven);
     }
 
     /// <summary>

@@ -34,6 +34,7 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private bool _isSystemMuteEnabled;
     [ObservableProperty] private double _audioResumptionDelay;
     [ObservableProperty] private bool _isTextFormattingEnabled;
+    [ObservableProperty] private bool _spokenLineBreaksEnabled;
     [ObservableProperty] private bool _removeFillerWords;
     [ObservableProperty] private string _fillerWords;
     [ObservableProperty] private bool _appendTrailingSpace;
@@ -87,6 +88,7 @@ public partial class SettingsViewModel : ObservableObject
         _isSystemMuteEnabled = _settings.GetBool(AppDefaults.IsSystemMuteEnabled, true);
         _audioResumptionDelay = _settings.GetDouble(AppDefaults.AudioResumptionDelay, 0.0);
         _isTextFormattingEnabled = _settings.GetBool(AppDefaults.IsTextFormattingEnabled, true);
+        _spokenLineBreaksEnabled = _settings.GetBoolDefaulted(AppDefaults.SpokenLineBreaksEnabled);
         _removeFillerWords = _settings.GetBool(AppDefaults.RemoveFillerWords, true);
         _fillerWords = _settings.GetString(AppDefaults.FillerWords, AppDefaults.DefaultFillerWords);
         _appendTrailingSpace = _settings.GetBool(AppDefaults.AppendTrailingSpace, true);
@@ -109,6 +111,7 @@ public partial class SettingsViewModel : ObservableObject
         IsSystemMuteEnabled = _settings.GetBool(AppDefaults.IsSystemMuteEnabled, true);
         AudioResumptionDelay = _settings.GetDouble(AppDefaults.AudioResumptionDelay, 0.0);
         IsTextFormattingEnabled = _settings.GetBool(AppDefaults.IsTextFormattingEnabled, true);
+        SpokenLineBreaksEnabled = _settings.GetBoolDefaulted(AppDefaults.SpokenLineBreaksEnabled);
         RemoveFillerWords = _settings.GetBool(AppDefaults.RemoveFillerWords, true);
         FillerWords = _settings.GetString(AppDefaults.FillerWords, AppDefaults.DefaultFillerWords);
         AppendTrailingSpace = _settings.GetBool(AppDefaults.AppendTrailingSpace, true);
@@ -226,6 +229,11 @@ public partial class SettingsViewModel : ObservableObject
     partial void OnIsTextFormattingEnabledChanged(bool value)
     {
         _settings.SetBool(AppDefaults.IsTextFormattingEnabled, value);
+    }
+
+    partial void OnSpokenLineBreaksEnabledChanged(bool value)
+    {
+        _settings.SetBool(AppDefaults.SpokenLineBreaksEnabled, value);
     }
 
     partial void OnRemoveFillerWordsChanged(bool value)
@@ -353,6 +361,12 @@ public partial class SettingsViewModel : ObservableObject
         _standingCapture.NotifyDeviceSelectionChanged();
     }
 
+    /// <summary>PRV-7: not part of <see cref="ResetAllSettings"/>, which must not re-allow cloud calls.</summary>
+    internal bool LocalOnly => LocalOnlyMode.IsOn(_settings);
+
+    /// <summary>PRV-7: false when the choice lasts only until the app closes.</summary>
+    internal bool SetLocalOnly(bool on) => LocalOnlyMode.Set(_settings, on);
+
     [RelayCommand]
     public void ResetAllSettings()
     {
@@ -369,6 +383,7 @@ public partial class SettingsViewModel : ObservableObject
         IsSystemMuteEnabled = (bool)AppDefaults.Defaults[AppDefaults.IsSystemMuteEnabled];
         AudioResumptionDelay = (double)AppDefaults.Defaults[AppDefaults.AudioResumptionDelay];
         IsTextFormattingEnabled = (bool)AppDefaults.Defaults[AppDefaults.IsTextFormattingEnabled];
+        SpokenLineBreaksEnabled = (bool)AppDefaults.Defaults[AppDefaults.SpokenLineBreaksEnabled];
         RemoveFillerWords = (bool)AppDefaults.Defaults[AppDefaults.RemoveFillerWords];
         FillerWords = (string)AppDefaults.Defaults[AppDefaults.FillerWords];
         AppendTrailingSpace = (bool)AppDefaults.Defaults[AppDefaults.AppendTrailingSpace];
@@ -396,6 +411,7 @@ public partial class SettingsViewModel : ObservableObject
         _settings.SetBool(AppDefaults.IsTranscriptionCleanupEnabled, (bool)AppDefaults.Defaults[AppDefaults.IsTranscriptionCleanupEnabled]);
         _settings.SetInt(AppDefaults.TranscriptionRetentionMinutes, (int)AppDefaults.Defaults[AppDefaults.TranscriptionRetentionMinutes]);
         _settings.SetBool(AppDefaults.IsDiarizationEnabled, (bool)AppDefaults.Defaults[AppDefaults.IsDiarizationEnabled]);
+        _settings.SetBool(AppDefaults.AutoCopyFileTranscript, (bool)AppDefaults.Defaults[AppDefaults.AutoCopyFileTranscript]);
         // PRM-3: the per-provider "Send dictionary and trigger words" toggles reset to
         // their defaults (both ON, owner decision 2026-07-18) like any other
         // preference. The master Enable Dictionary toggle (Dictionary page) resets the

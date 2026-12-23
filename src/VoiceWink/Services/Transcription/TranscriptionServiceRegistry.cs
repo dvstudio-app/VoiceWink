@@ -18,6 +18,7 @@ public sealed class TranscriptionServiceRegistry
     private readonly ApiKeyManager _apiKeys;
     private readonly IHttpClientFactory _httpFactory;
     private readonly SettingsService _settings;
+    private readonly VoiceActivityDetectionService? _vad;
 
     private readonly object _cloudCacheLock = new();
     private ITranscriptionService? _cachedCloudService;
@@ -30,12 +31,14 @@ public sealed class TranscriptionServiceRegistry
         LocalModelPreparer localModels,
         ApiKeyManager apiKeys,
         IHttpClientFactory httpFactory,
-        SettingsService settings)
+        SettingsService settings,
+        VoiceActivityDetectionService? vad = null)
     {
         _localModels = localModels;
         _apiKeys = apiKeys;
         _httpFactory = httpFactory;
         _settings = settings;
+        _vad = vad;
     }
 
     /// <summary>
@@ -141,7 +144,7 @@ public sealed class TranscriptionServiceRegistry
         var http = _httpFactory.CreateClient("transcription");
         return model.Provider switch
         {
-            ModelProvider.Groq => new GroqClient(http, apiKey, model.Name),
+            ModelProvider.Groq => new GroqClient(http, apiKey, model.Name, _vad),
             // The "Send dictionary and trigger words" toggles are read per request
             // through the Funcs (PRM-3) — the cached client must react to a flip
             // without reconstruction. Both default ON (owner decision 2026-07-18).

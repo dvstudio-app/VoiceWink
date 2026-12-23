@@ -87,6 +87,9 @@ public interface IRenderEndpointController
     /// the endpoint is not there (AUD-37); throws for any other failure.
     /// </summary>
     RenderUnmuteOutcome Unmute(string endpointId);
+
+    /// <summary>AUD-61: whether one specific endpoint is muted now; null when it is not there, throws for any other failure.</summary>
+    bool? ReadMute(string endpointId);
 }
 
 /// <summary>
@@ -127,7 +130,17 @@ public sealed class NAudioRenderEndpointController : IRenderEndpointController
         }
     }
 
-    public RenderUnmuteOutcome Unmute(string endpointId)
+    public RenderUnmuteOutcome Unmute(string endpointId) => OnActiveDevice(endpointId, device =>
+    {
+        device.AudioEndpointVolume.Mute = false;
+        return RenderUnmuteOutcome.Unmuted;
+    }, gone: RenderUnmuteOutcome.EndpointGone);
+
+    public bool? ReadMute(string endpointId) =>
+        OnActiveDevice<bool?>(endpointId, device => device.AudioEndpointVolume.Mute, gone: null);
+
+    /// <summary>Runs one operation on one endpoint; <paramref name="gone"/> when the endpoint is not there.</summary>
+    private static T OnActiveDevice<T>(string endpointId, Func<MMDevice, T> operation, T gone)
     {
         MMDevice? device = null;
         try
@@ -140,10 +153,9 @@ public sealed class NAudioRenderEndpointController : IRenderEndpointController
             // endpoint is never activated (AUD-11: endpoint COM calls stall under a held lock).
             device = enumerator.GetDevice(endpointId);
             if (device.State != DeviceState.Active)
-                return RenderUnmuteOutcome.EndpointGone;
+                return gone;
 
-            device.AudioEndpointVolume.Mute = false;
-            return RenderUnmuteOutcome.Unmuted;
+            return operation(device);
         }
         // ONE catch over the whole body (AUD-37, Grok plan review): a removal racing the state read
         // throws from GetDevice, from the State read, from the Activate inside the AudioEndpointVolume
@@ -152,7 +164,7 @@ public sealed class NAudioRenderEndpointController : IRenderEndpointController
         // blocked every later mute for the session.
         catch (COMException ex) when (RenderEndpointGone.IsGoneHResult(ex.HResult))
         {
-            return RenderUnmuteOutcome.EndpointGone;
+            return gone;
         }
         finally
         {

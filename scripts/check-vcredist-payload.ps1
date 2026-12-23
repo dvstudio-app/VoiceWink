@@ -573,7 +573,7 @@ else {
             }
         }
 
-        # ggml-vulkan-whisper.dll is the backend itself (~58 MB, the payload's whole
+        # ggml-vulkan-whisper.dll is the backend itself (~39 MB since 1.9.6, the payload's whole
         # point) - whisper.dll alone would load and then have no GPU backend to bind.
         $ggmlVulkan = Join-Path $vulkanDir 'ggml-vulkan-whisper.dll'
         if (-not (Test-Path -LiteralPath $ggmlVulkan -PathType Leaf)) {

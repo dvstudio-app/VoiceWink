@@ -10,9 +10,9 @@
     <UseWinUI>true</UseWinUI>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>1.139.442</Version>
-    <AssemblyVersion>1.139.442.0</AssemblyVersion>
-    <FileVersion>1.139.442.0</FileVersion>
+    <Version>1.140.444</Version>
+    <AssemblyVersion>1.140.444.0</AssemblyVersion>
+    <FileVersion>1.140.444.0</FileVersion>
     <Company>DV Studio</Company>
     <Authors>Dieter Verlaeckt</Authors>
     <Product>VoiceWink</Product>
@@ -250,12 +250,12 @@
     <PackageReference Include="NAudio" Version="2.4.0" />
 
     <!-- Whisper -->
-    <PackageReference Include="Whisper.net" Version="1.9.1" />
-    <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
+    <PackageReference Include="Whisper.net" Version="1.9.6" />
+    <PackageReference Include="Whisper.net.Runtime" Version="1.9.6" />
     <!-- The GPU (Vulkan) whisper.cpp runtime, tried ahead of CPU when the
          pre-flight probe in Helpers/WhisperBackendLog proves the chain loadable (applied at
          App.ConfigureServices; a declined probe pins [Cpu] outright, because Whisper.net's
-         own vulkan-to-cpu fall-through measurably aborts on a partial payload). Ships ~58 MB at
+         own vulkan-to-cpu fall-through measurably aborts on a partial payload). Ships ~42 MB at
          runtimes\vulkan\win-x64\ — a SEPARATE directory from the CPU package's
          runtimes\win-x64\, and that separation is load-bearing: all four same-named DLLs
          (whisper / ggml-whisper / ggml-cpu-whisper / ggml-base-whisper) are DIFFERENT
@@ -267,13 +267,13 @@
          (2026-09-01) measured it MOOT here — it
          needs the CUDA Toolkit runtime on the USER's machine and silently falls back to
          Vulkan (proven by loaded-module inspection). -->
-    <PackageReference Include="Whisper.net.Runtime.Vulkan" Version="1.9.1" />
+    <PackageReference Include="Whisper.net.Runtime.Vulkan" Version="1.9.6" />
     <!-- 2026-10-17: the no-AVX CPU build of the same runtime, pinned by
          Helpers/WhisperBackendLog ONLY on a processor without the AVX2 class (AVX, AVX2, FMA,
          F16C) — the other two runtimes need that class, so without it local Whisper could not
          run there at all. Lands at runtimes\noavx\win-x64\ (~2.9 MB); its win-x86 and
          linux-x64 sets are stripped by StripNonWinX64WhisperNatives below. -->
-    <PackageReference Include="Whisper.net.Runtime.NoAvx" Version="1.9.1" />
+    <PackageReference Include="Whisper.net.Runtime.NoAvx" Version="1.9.6" />
 
     <!-- sherpa-onnx: the SECOND native inference runtime. Pinned to the exact
          versions the CPU benchmark measured, so the numbers in
@@ -590,7 +590,7 @@
     <Warning Text="App-local VC++ runtime DLLs missing from installer/runtime/vcredist/. They are normally committed; if absent, run scripts/fetch-vcredist.ps1 to regenerate them — scripts/check-vcredist-payload.ps1 will hard-fail the publish/portable path without them." />
   </Target>
 
-  <!-- Whisper.net.Runtime.Vulkan 1.9.1's linux-x64 ItemGroup carries NO Condition
+  <!-- Whisper.net.Runtime.Vulkan's linux-x64 ItemGroup (1.9.1 through 1.9.6) carries NO Condition
        (its Windows one is TFM-gated), so 59 MB of Linux .so files that cannot execute on
        Windows would ride every build AND publish. They arrive as None items with
        CopyToOutputDirectory — not RID-specific NuGet native assets — so a RID-specific
@@ -599,7 +599,7 @@
        the items' own TargetPath metadata so a package relayout on a future bump fails
        toward SHIPPING the files — which scripts/check-publish-payload.ps1's fail-closed
        layout assertion then catches — never toward deleting someone else's payload.
-       Widened 2026-10-17 to Whisper.net.Runtime.NoAvx 1.9.1, whose .targets
+       Widened 2026-10-17 to Whisper.net.Runtime.NoAvx (1.9.1 through 1.9.6), whose .targets
        carries NO Condition at all: its linux-x64 and win-x86 sets land under runtimes\noavx\
        beside the win-x64 one, and only win-x64 can load in this x64-only app. -->
   <Target Name="StripNonWinX64WhisperNatives" BeforeTargets="AssignTargetPaths">

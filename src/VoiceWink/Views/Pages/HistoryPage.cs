@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Serilog;
+using VoiceWink.Controls;
 using VoiceWink.Helpers;
 using VoiceWink.Models;
 using VoiceWink.Models.Entities;
@@ -15,6 +16,7 @@ using VoiceWink.Services.Data;
 using VoiceWink.Services.System;
 using VoiceWink.Services.TextProcessing;
 using VoiceWink.ViewModels;
+using VoiceWink.Views.Dialogs;
 using WinRT.Interop;
 
 namespace VoiceWink.Views.Pages;
@@ -33,6 +35,7 @@ public sealed class HistoryPage : Page
     private readonly ClipboardService _clipboard;
     private readonly AIEnhancementService _enhancement;
     private readonly MainViewModel _mainViewModel;
+    private readonly DictionaryViewModel _dictionary;
     private readonly PropertyChangedEventHandler _vmPropertyChanged;
     private readonly NotifyCollectionChangedEventHandler _transcriptionsCollectionChanged;
     private StackPanel? _listPanel;
@@ -41,9 +44,13 @@ public sealed class HistoryPage : Page
     private TextBlock? _countText;
     private TextBlock? _originalLabel;
     private TextBlock? _originalText;
+    // DCT-13: the texts on screen and the last selection in them, kept because a click elsewhere may drop it.
+    private DictationText? _shownDictation;
+    private string? _selectedText;
+    private Button? _correctBtn;
     private Border? _enhancedBadge;
     private Microsoft.UI.Xaml.Controls.Image? _detailImage;
-    private Button? _copyImageBtn;
+    private StackPanel? _imageButtons;
     private TextBlock? _detailImageNote; // HIS-1: missing/undisplayable-image note in the preview slot
     // HIS-1: fences async BitmapImage ImageOpened/ImageFailed callbacks — bumped on
     // every detail refresh so a stale selection's decode can't paint the current one.
@@ -107,8 +114,9 @@ public sealed class HistoryPage : Page
         _ => null
     };
 
-    public HistoryPage()
+    public HistoryPage(DictionaryViewModel dictionary)
     {
+        _dictionary = dictionary;
         RequestedTheme = AppTheme.ElementTheme;
         _viewModel = App.Services.GetRequiredService<HistoryViewModel>();
         _historyService = App.Services.GetRequiredService<TranscriptionHistoryService>();
@@ -135,7 +143,7 @@ public sealed class HistoryPage : Page
                     var removedFocus = FocusState.Unfocused;
                     if (_rowBorders.Remove(removed.Id, out var border))
                     {
-                        removedFocus = border.FocusState;
+                        removedFocus = FocusWithin(border);
                         _listPanel?.Children.Remove(border);
                         _renderedCount = Math.Max(0, _renderedCount - 1);
                     }
@@ -441,20 +449,21 @@ public sealed class HistoryPage : Page
         };
 
         // ── Filter pills (All / Text / Images) ─────────────────────
-        Border? _filterAllBtn = null, _filterTextBtn = null, _filterImagesBtn = null;
+        Button? _filterAllBtn = null, _filterTextBtn = null, _filterImagesBtn = null;
 
         void UpdateFilterVisuals()
         {
-            var activeBg = AppTheme.Brush(AppTheme.ActivePillBg);
             var activeFg = AppTheme.Brush(AppTheme.AccentBlueText);
-            var inactiveBg = AppTheme.TransparentBrush;
             var inactiveFg = AppTheme.Brush(AppTheme.SubtleText);
 
-            void Style(Border btn, bool active)
+            void Style(Button btn, bool active)
             {
-                btn.Background = active ? activeBg : inactiveBg;
-                if (btn.Child is TextBlock tb)
+                var face = active ? AppTheme.ActivePillBg : Microsoft.UI.Colors.Transparent;
+                AppTheme.SetButtonPalette(btn, face, face, face);
+                if (btn.Content is TextBlock tb)
                     tb.Foreground = active ? activeFg : inactiveFg;
+                // Colour alone tells Narrator nothing (A11Y-8).
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(btn, active ? "Selected" : string.Empty);
             }
 
             Style(_filterAllBtn!, _filterMode == FilterMode.All);
@@ -462,7 +471,7 @@ public sealed class HistoryPage : Page
             Style(_filterImagesBtn!, _filterMode == FilterMode.Images);
         }
 
-        Border CreateFilterPill(string label, FilterMode mode)
+        Button CreateFilterPill(string label, FilterMode mode)
         {
             var tb = new TextBlock
             {
@@ -472,13 +481,7 @@ public sealed class HistoryPage : Page
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            var pill = new Border
-            {
-                CornerRadius = new CornerRadius(14),
-                Padding = new Thickness(14, 5, 14, 5),
-                Child = tb
-            };
-            pill.Tapped += async (_, _) =>
+            var pill = AppTheme.CreatePlainButton(tb, new Thickness(14, 5, 14, 5), 14, async (_, _) =>
             {
                 try
                 {
@@ -492,7 +495,7 @@ public sealed class HistoryPage : Page
                 {
                     Logger.Error(ex, "Failed to apply filter");
                 }
-            };
+            });
             return pill;
         }
 
@@ -563,6 +566,17 @@ public sealed class HistoryPage : Page
             Visibility = Visibility.Collapsed
         };
 
+        foreach (var block in new[] { _detailText, _originalText })
+            block.SelectionChanged += (_, _) => { if (block.SelectedText.Length > 0) _selectedText = block.SelectedText; };
+        _correctBtn = AppTheme.CreateSecondaryButton(CorrectWordDialog.TitleText, async (_, _) =>
+        {
+            if (_shownDictation is { } text)
+                await CorrectWordDialog.OpenAsync(XamlRoot, text, _selectedText, _dictionary, _clipboard.SetClipboardAsync);
+        });
+        _correctBtn.HorizontalAlignment = HorizontalAlignment.Left;
+        _correctBtn.Margin = new Thickness(0, 12, 0, 0);
+        _correctBtn.Visibility = Visibility.Collapsed;
+
         // "Enhanced" badge shown above the enhanced text when enhancement is present
         _enhancedBadge = new Border
         {
@@ -604,27 +618,31 @@ public sealed class HistoryPage : Page
             Visibility = Visibility.Collapsed
         };
         ToolTipService.SetToolTip(_detailImage, "Double-click to open");
-        _detailImage.DoubleTapped += (_, _) =>
+        async void OpenDetailImage()
         {
             var item = _viewModel.SelectedTranscription;
             if (TryResolveHistoryImagePath(item?.ImageFilePath, out var safePath))
             {
                 try
                 {
-                    global::System.Diagnostics.Process.Start(new global::System.Diagnostics.ProcessStartInfo
+                    // Off the UI thread, for the reason ShellLink.TryOpenAsync gives.
+                    await Task.Run(() => global::System.Diagnostics.Process.Start(new global::System.Diagnostics.ProcessStartInfo
                     {
                         FileName = safePath,
                         UseShellExecute = true
-                    });
+                    }));
                 }
                 catch (Exception ex)
                 {
                     Logger.Warning(ex, "Failed to open image file");
                 }
             }
-        };
+        }
+        _detailImage.DoubleTapped += (_, _) => OpenDetailImage();
 
-        _copyImageBtn = AppTheme.CreateSecondaryButton("Copy Image to Clipboard", async (_, _) =>
+        // The keyboard's way to what a double-click does (A11Y-8).
+        var openImageBtn = AppTheme.CreateSecondaryButton("Open Image", (_, _) => OpenDetailImage());
+        var copyImageBtn = AppTheme.CreateSecondaryButton("Copy Image to Clipboard", async (_, _) =>
         {
             var item = _viewModel.SelectedTranscription;
             if (TryResolveHistoryImagePath(item?.ImageFilePath, out var safePath))
@@ -653,8 +671,13 @@ public sealed class HistoryPage : Page
                 }
             }
         });
-        _copyImageBtn.Margin = new Thickness(0, 0, 0, 8);
-        _copyImageBtn.Visibility = Visibility.Collapsed;
+        _imageButtons = new StackPanel
+        {
+            Spacing = 8,
+            Margin = new Thickness(0, 0, 0, 8),
+            Visibility = Visibility.Collapsed,
+            Children = { openImageBtn, copyImageBtn }
+        };
 
         // Copy is a deliberate user action, so a silent failure is the wrong answer — the user would
         // paste stale clipboard content believing it was their image. Uses the page's existing
@@ -688,7 +711,7 @@ public sealed class HistoryPage : Page
 
         var detailContentStack = new StackPanel
         {
-            Children = { _detailMeta, _enhancedBadge, _detailImage, _detailImageNote, _copyImageBtn, _detailText, _originalLabel, _originalText }
+            Children = { _detailMeta, _enhancedBadge, _detailImage, _detailImageNote, _imageButtons, _detailText, _originalLabel, _originalText, _correctBtn }
         };
 
         var detailGrid = new Grid();
@@ -799,6 +822,7 @@ public sealed class HistoryPage : Page
         layout.Children.Add(detailCard);
 
         Content = layout;
+        UndoLine.AttachTo(this, _viewModel.Undo); // HIS-26
     }
 
     private const int PageSize = 20;
@@ -860,9 +884,9 @@ public sealed class HistoryPage : Page
 
         // HIS-6: an external refresh keeps keyboard focus on the same row (else the selected one), so Delete never falls to row 1 (HIS-5).
         var focusedRow = preserveViewport
-            ? _rowBorders.FirstOrDefault(r => r.Value.FocusState != FocusState.Unfocused)
+            ? _rowBorders.FirstOrDefault(r => FocusWithin(r.Value) != FocusState.Unfocused)
             : default;
-        var focusState = focusedRow.Value?.FocusState ?? FocusState.Unfocused;
+        var focusState = focusedRow.Value is { } focusedBorder ? FocusWithin(focusedBorder) : FocusState.Unfocused;
 
         _renderGeneration++; // invalidate any in-flight RenderMoreAsync loop
         _listPanel.Children.Clear();
@@ -889,7 +913,13 @@ public sealed class HistoryPage : Page
             // offset, so a search after Load more and a scroll left the first match off screen.
             _listScroll?.ChangeView(null, 0, null, disableAnimation: true);
 
-        if (focusState != FocusState.Unfocused
+        // HIS-26: focus follows an undo to its row, or the next Delete would take the row that had focus.
+        if (_viewModel.RestoredRowId is { } restoredId && _rowBorders.TryGetValue(restoredId, out var restoredRow))
+        {
+            _viewModel.RestoredRowId = null;
+            restoredRow.Focus(focusState == FocusState.Unfocused ? FocusState.Programmatic : focusState);
+        }
+        else if (focusState != FocusState.Unfocused
             && (_rowBorders.TryGetValue(focusedRow.Key, out var refocus)
                 || (_selectedId.HasValue && _rowBorders.TryGetValue(_selectedId.Value, out refocus))))
             refocus.Focus(focusState);
@@ -1129,45 +1159,11 @@ public sealed class HistoryPage : Page
         copyBtn.Margin = new Thickness(8, 0, 0, 0);
 
         // ── Redo enhancement button ────────────────────────────────
-        var redoIcon = new FontIcon
-        {
-            Glyph = "\uE72C", // Refresh/Redo
-            FontSize = 11,
-            Foreground = AppTheme.Brush(AppTheme.SubtleText)
-        };
-        var redoBtn = new Border
-        {
-            Width = 24,
-            Height = 24,
-            CornerRadius = new CornerRadius(4),
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(2, 0, 0, 0),
-            Background = AppTheme.TransparentBrush,
-        };
-        redoBtn.Child = new Viewbox { Width = 12, Height = 12, Child = redoIcon };
-        // The mini recorder's redo button carries the same text-row label.
-        AppTheme.SetIconLabel(redoBtn, IsImageHistoryItem(capturedItem)
+        // The same words as the pill's "Run again" choice, which opens the same form.
+        var redoBtn = AppTheme.CreateIconButton("\uE72C", IsImageHistoryItem(capturedItem) // Refresh/Redo
             ? "Generate again"
-            : "Run again with a different AI model");
-
-        bool isRedoing = false;
-        redoBtn.PointerEntered += (_, _) =>
+            : "Run AI again", (_, _) =>
         {
-            if (isRedoing) return;
-            redoBtn.Background = AppTheme.Brush(ColorHelper.FromArgb(30, 48, 209, 88));
-            redoIcon.Foreground = AppTheme.Brush(AppTheme.AccentGreenText);
-        };
-        redoBtn.PointerExited += (_, _) =>
-        {
-            if (isRedoing) return;
-            redoBtn.Background = AppTheme.TransparentBrush;
-            redoIcon.Foreground = AppTheme.Brush(AppTheme.SubtleText);
-        };
-        redoBtn.PointerPressed += (_, pe) => pe.Handled = true;
-        redoBtn.Tapped += (_, e) =>
-        {
-            e.Handled = true;
-
             // Construct a RedoContext from the history item and use the shared model picker
             // (same dialog as MiniRecorder redo button and redo hotkey).
             // Parse "Provider/Model" from EnhancementModelName to pre-select in dialog.
@@ -1204,11 +1200,13 @@ public sealed class HistoryPage : Page
                 // swept/missing copy degrades with a note there, never a dead path here).
                 References: DecodeRowReferences(capturedItem.ReferenceImagePath),
                 PreviousImageThinking: capturedItem.ImageThinking,
-                PreviousImageFormat: capturedItem.ImageFormat
+                PreviousImageFormat: capturedItem.ImageFormat,
+                RawTextIsUnprocessed: true
             );
 
             _mainViewModel.RequestModelPickerWithContext(ctx);
-        };
+        }, hoverBackground: ColorHelper.FromArgb(30, 48, 209, 88), hoverForeground: AppTheme.AccentGreenText);
+        redoBtn.Margin = new Thickness(2, 0, 0, 0);
 
         // ── Iterate button (ENH-6, successful image rows only) ─────
         // Opens the text-first image dialog pre-seeded with THIS row's image as the
@@ -1227,42 +1225,13 @@ public sealed class HistoryPage : Page
         // can express. A row written by an older build that holds GIF bytes in a `.png` name still
         // shows Iterate and still fails — but now with the typed, rewritten message instead of a
         // provider 400. Accepted residual.
-        Border? iterateBtn = null;
+        Button? iterateBtn = null;
         if (capturedItem.EnhancedText == TranscriptionRecord.ImageGeneratedMarker
             && !string.IsNullOrEmpty(capturedItem.ImageFilePath)
             && ReferenceImagePolicy.MimeFromExtension(capturedItem.ImageFilePath) != null)
         {
-            var iterateIcon = new FontIcon
+            iterateBtn = AppTheme.CreateIconButton("\uE8B9", "New image from this one", (_, _) => // Picture
             {
-                Glyph = "\uE8B9", // Picture
-                FontSize = 11,
-                Foreground = AppTheme.Brush(AppTheme.SubtleText)
-            };
-            var iterateBorder = new Border
-            {
-                Width = 24,
-                Height = 24,
-                CornerRadius = new CornerRadius(4),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(2, 0, 0, 0),
-                Background = AppTheme.TransparentBrush,
-                Child = new Viewbox { Width = 12, Height = 12, Child = iterateIcon }
-            };
-            ToolTipService.SetToolTip(iterateBorder, "New image from this one");
-            iterateBorder.PointerEntered += (_, _) =>
-            {
-                iterateBorder.Background = AppTheme.Brush(ColorHelper.FromArgb(30, 0, 122, 255));
-                iterateIcon.Foreground = AppTheme.Brush(AppTheme.AccentBlueText);
-            };
-            iterateBorder.PointerExited += (_, _) =>
-            {
-                iterateBorder.Background = AppTheme.TransparentBrush;
-                iterateIcon.Foreground = AppTheme.Brush(AppTheme.SubtleText);
-            };
-            iterateBorder.PointerPressed += (_, pe) => pe.Handled = true;
-            iterateBorder.Tapped += (_, e) =>
-            {
-                e.Handled = true;
                 // ENH-6d: hand over the EXACT settings that generated this image —
                 // "another one like this" starts from this row's provider/model/
                 // aspect/size/quality, not the current defaults.
@@ -1281,8 +1250,8 @@ public sealed class HistoryPage : Page
                     capturedItem.ImageQuality,
                     capturedItem.ImageThinking,
                     capturedItem.ImageFormat);
-            };
-            iterateBtn = iterateBorder;
+            }, hoverBackground: ColorHelper.FromArgb(30, 0, 122, 255), hoverForeground: AppTheme.AccentBlueText);
+            iterateBtn.Margin = new Thickness(2, 0, 0, 0);
         }
 
         // ── Delete button ──────────────────────────────────────────
@@ -1440,6 +1409,17 @@ public sealed class HistoryPage : Page
             _listPanel.Children.Add(border);
     }
 
+    /// <summary>The focus a row holds itself or through a button inside it, whose own state the row does not show (A11Y-8).</summary>
+    private static FocusState FocusWithin(Border row)
+    {
+        if (row.XamlRoot is null) return FocusState.Unfocused;
+        var focused = FocusManager.GetFocusedElement(row.XamlRoot) as DependencyObject;
+        for (var at = focused; at != null; at = VisualTreeHelper.GetParent(at))
+            if (ReferenceEquals(at, row))
+                return (focused as UIElement)?.FocusState ?? FocusState.Unfocused;
+        return FocusState.Unfocused;
+    }
+
     /// <summary>HIS-6: highlight the row the view model selected after a delete, render it if it was the next unrendered row, and hand it the removed row's focus so Delete never lands on another row (HIS-5).</summary>
     private void ShowSelectionAfterRemove(FocusState removedFocus)
     {
@@ -1495,6 +1475,7 @@ public sealed class HistoryPage : Page
         _detailImageLoadGeneration++;
 
         var t = _viewModel.SelectedTranscription;
+        ShowCorrection(null);
         if (t == null)
         {
             _detailMeta!.Text = "";
@@ -1504,7 +1485,7 @@ public sealed class HistoryPage : Page
             _originalText!.Visibility = Visibility.Collapsed;
             _detailImage!.Visibility = Visibility.Collapsed;
             _detailImage.Source = null;
-            _copyImageBtn!.Visibility = Visibility.Collapsed;
+            _imageButtons!.Visibility = Visibility.Collapsed;
             _detailImageNote!.Visibility = Visibility.Collapsed;
             _detailPlaceholder!.Visibility = Visibility.Visible;
             return;
@@ -1513,7 +1494,7 @@ public sealed class HistoryPage : Page
         _detailPlaceholder!.Visibility = Visibility.Collapsed;
         _detailImage!.Visibility = Visibility.Collapsed;
         _detailImage.Source = null;
-        _copyImageBtn!.Visibility = Visibility.Collapsed;
+        _imageButtons!.Visibility = Visibility.Collapsed;
         _detailImageNote!.Visibility = Visibility.Collapsed;
         var modelInfo = ModelDisplayName.ResolveForHistory(t.ModelName);
         if (!string.IsNullOrEmpty(t.EnhancementModelName))
@@ -1571,7 +1552,7 @@ public sealed class HistoryPage : Page
             void ShowDetailImageNote()
             {
                 _detailImage!.Visibility = Visibility.Collapsed;
-                _copyImageBtn!.Visibility = Visibility.Collapsed;
+                _imageButtons!.Visibility = Visibility.Collapsed;
                 var stillResolvable = TryResolveHistoryImagePath(t.ImageFilePath, out _);
                 _detailImageNote!.Text = HistoryImagePresentation.DecidePreview(
                         isImageItem: true, isFailedGeneration: false, stillResolvable, decodeFailed: true)
@@ -1590,7 +1571,7 @@ public sealed class HistoryPage : Page
                     {
                         if (loadGeneration != _detailImageLoadGeneration) return;
                         _detailImage!.Visibility = Visibility.Visible;
-                        _copyImageBtn!.Visibility = Visibility.Visible;
+                        _imageButtons!.Visibility = Visibility.Visible;
                     };
                     bitmap.ImageFailed += (_, _) =>
                     {
@@ -1629,6 +1610,7 @@ public sealed class HistoryPage : Page
             _detailText!.Text = t.Text;
             _originalLabel!.Visibility = Visibility.Collapsed;
             _originalText!.Visibility = Visibility.Collapsed;
+            ShowCorrection(new DictationText(t.Text, null));
         }
         else if (hasEnhancement)
         {
@@ -1646,6 +1628,7 @@ public sealed class HistoryPage : Page
             _originalLabel!.Visibility = Visibility.Visible;
             _originalText!.Text = t.Text;
             _originalText.Visibility = Visibility.Visible;
+            ShowCorrection(DictationText.Create(t.Text, t.EnhancedText!));
         }
         else
         {
@@ -1653,7 +1636,17 @@ public sealed class HistoryPage : Page
             _detailText!.Text = t.Text;
             _originalLabel!.Visibility = Visibility.Collapsed;
             _originalText!.Visibility = Visibility.Collapsed;
+            ShowCorrection(new DictationText(t.Text, null));
         }
+    }
+
+    /// <summary>DCT-13: the texts "Correct a word" works on; null (nothing selected, an image) hides it.</summary>
+    private void ShowCorrection(DictationText? text)
+    {
+        // shortcut: a redo's row is already processed and a row keeps the effective language, so a preview can rarely differ; store both with the row if a user reports one.
+        _shownDictation = text is null ? null : text with { IsUnprocessed = true, Language = _viewModel.SelectedTranscription?.Language };
+        _selectedText = null;
+        _correctBtn!.Visibility = string.IsNullOrWhiteSpace(text?.Shown) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// <summary>

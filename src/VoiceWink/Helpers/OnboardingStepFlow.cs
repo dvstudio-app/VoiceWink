@@ -36,6 +36,12 @@ internal static class OnboardingStepFlow
     /// <summary>The legal step's index in the switch. Not a display number.</summary>
     internal const int LegalStepIndex = 1;
 
+    /// <summary>The License step's place on a license-first run (ONB-20), before Language; it reuses the removed Theme step's 2.</summary>
+    internal const int EarlyLicenseStepIndex = 2;
+
+    /// <summary>The License step's usual index in the switch.</summary>
+    internal const int LicenseStepIndex = 10;
+
     /// <summary>The Updates step's index in the switch (both paths since A42, 2026-10-19).</summary>
     internal const int UpdatesStepIndex = 12;
 
@@ -45,17 +51,22 @@ internal static class OnboardingStepFlow
     /// <summary>The microphone test's index in the switch (AUD-50); it reuses the removed Clipboard step's 8.</summary>
     internal const int MicrophoneStepIndex = 8;
 
-    // Indices are the page's switch cases, which LNC-15 did not renumber: 2 (Theme), 8 (Clipboard,
+    // Indices are the page's switch cases, which LNC-15 did not renumber: 2 (Theme, reused by
+    // the early License step since ONB-20), 8 (Clipboard,
     // reused by the microphone test since AUD-50) and 9 (Startup) were removed from both paths (owner delegation, 2026-10-13). 12 (Updates) was on
     // Advanced only from 2026-10-13; since A42 (owner, 2026-10-19) Express offers the
     // automatic-update-check choice too, so both paths show it.
-    private static readonly int[] AdvancedSteps = [0, 1, 3, 4, 5, 6, 7, MicrophoneStepIndex, 10, 11, 12, 13];
-    private static readonly int[] ExpressSteps = [0, 1, 3, 7, MicrophoneStepIndex, 10, 11, 12, 13];
+    private static readonly int[] AdvancedSteps = [0, 1, 3, 4, 5, 6, 7, MicrophoneStepIndex, LicenseStepIndex, 11, 12, 13];
+    private static readonly int[] ExpressSteps = [0, 1, 3, 7, MicrophoneStepIndex, LicenseStepIndex, 11, 12, 13];
 
     /// <summary>The steps a run shows, in order: the path's list, minus the legal step when skipped.</summary>
-    internal static IReadOnlyList<int> Steps(SetupPath path, bool skipLegal)
+    /// <param name="licenseFirst">ONB-20: the License step moves up to right after the terms.</param>
+    internal static IReadOnlyList<int> Steps(SetupPath path, bool skipLegal, bool licenseFirst = false)
     {
         var steps = path == SetupPath.Express ? ExpressSteps : AdvancedSteps;
+        // Ascending, because Resolve and Back compare indices.
+        if (licenseFirst)
+            steps = steps.Select(s => s == LicenseStepIndex ? EarlyLicenseStepIndex : s).Order().ToArray();
         return skipLegal ? steps.Where(s => s != LegalStepIndex).ToArray() : steps;
     }
 

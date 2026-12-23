@@ -38,6 +38,10 @@ public enum PromptTraceOp
     /// language on each request, so precedence could not be verified from the file.
     /// </summary>
     LanguageResolution,
+    /// <summary>ENH-51: a run of the Try form, never a dictation.</summary>
+    EnhancementTry,
+    /// <summary>ENH-51: what a try's provider returned.</summary>
+    EnhancementTryOutput,
 }
 
 /// <summary>
@@ -223,6 +227,8 @@ public static class PromptTraceLog
         PromptTraceOp.EnhancementOutput => "enhancement output",
         PromptTraceOp.FileTranscriptionOutput => "file transcription output",
         PromptTraceOp.LanguageResolution => "language resolution",
+        PromptTraceOp.EnhancementTry => "enhancement (try)",
+        PromptTraceOp.EnhancementTryOutput => "enhancement (try) output",
         _ => "trace",
     };
 
@@ -488,7 +494,7 @@ public static class PromptTraceLog
     }
 
     /// <summary>Language tags: BCP-47-ish (<c>en</c>, <c>pt-BR</c>) or the app's literal
-    /// <c>auto</c> / <c>auto (detect)</c> forms.</summary>
+    /// <c>auto</c> / <c>auto (detect)</c> forms, or a comma-separated list of tags (LNG-1).</summary>
     private static string? ValidateLanguage(string value)
     {
         if (value is "auto" or "auto (detect)")
@@ -496,7 +502,7 @@ public static class PromptTraceLog
         if (!IsCleanScalar(value, 24))
             return null;
         return global::System.Text.RegularExpressions.Regex.IsMatch(
-            value, "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*$")
+            value, "^[a-z]{2,3}(-[A-Za-z0-9]{1,8})*(,[a-z]{2,3}(-[A-Za-z0-9]{1,8})*)*$")
             ? value
             : null;
     }

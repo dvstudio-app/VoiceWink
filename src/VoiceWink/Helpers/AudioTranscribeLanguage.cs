@@ -25,9 +25,9 @@ internal static class AudioTranscribeLanguage
     internal static string DisplayLine(string modelName, string? requestedLanguage)
     {
         var effective = EffectiveTranscriptionLanguage.ForModelName(
-            CloudModels.Canonicalize(modelName), requestedLanguage ?? EffectiveTranscriptionLanguage.Auto).Language;
-        var language = ModelManagementViewModel.LanguageDisplayNames.TryGetValue(effective, out var name)
-            ? name
+            modelName, requestedLanguage ?? EffectiveTranscriptionLanguage.Auto).Language;
+        var language = LanguageSet.IsSet(effective) ? ModelManagementViewModel.GetLanguageDisplayName(effective)
+            : ModelManagementViewModel.LanguageDisplayNames.TryGetValue(effective, out var name) ? name
             : "(unrecognised language)";
         return $"Model: {ModelDisplayName.Resolve(modelName)} · Language: {language}";
     }

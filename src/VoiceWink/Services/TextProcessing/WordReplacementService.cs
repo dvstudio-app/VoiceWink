@@ -73,28 +73,19 @@ public sealed class WordReplacementService
 
         foreach (var compiled in replacements)
         {
-            if (compiled.IsCjk)
+            try
             {
-                var next = result.Replace(compiled.Original, compiled.Replacement, StringComparison.OrdinalIgnoreCase);
+                var next = compiled.Apply(result);
                 if (!ReferenceEquals(next, result)) { result = next; anyChanged = true; }
             }
-            else
+            catch (Exception ex)
             {
-                try
-                {
-                    // An evaluator keeps the user's text literal: as a replacement string, $1 / $& / $$ are substitutions.
-                    var next = compiled.Pattern!.Replace(result, _ => compiled.Replacement);
-                    if (!ReferenceEquals(next, result)) { result = next; anyChanged = true; }
-                }
-                catch (Exception ex)
-                {
-                    // SEC-3: both values are user-authored dictionary text. Kept adjacent and
-                    // LAST so the single `dictTerm=` end-of-line scrub covers the pair — correct
-                    // rather than lossy, since neither may leave the device.
-                    Logger.Warning(ex, "Failed to apply replacement: dictTerm={Original} → {Replacement}",
-                        Helpers.LogValueSanitizer.SingleLine(compiled.Original),
-                        Helpers.LogValueSanitizer.SingleLine(compiled.Replacement));
-                }
+                // SEC-3: both values are user-authored dictionary text. Kept adjacent and
+                // LAST so the single `dictTerm=` end-of-line scrub covers the pair — correct
+                // rather than lossy, since neither may leave the device.
+                Logger.Warning(ex, "Failed to apply replacement: dictTerm={Original} → {Replacement}",
+                    Helpers.LogValueSanitizer.SingleLine(compiled.Original),
+                    Helpers.LogValueSanitizer.SingleLine(compiled.Replacement));
             }
         }
 
@@ -131,17 +122,7 @@ public sealed class WordReplacementService
             foreach (var original in originals)
             {
                 if (string.IsNullOrWhiteSpace(original)) continue;
-                if (IsCjk(original))
-                {
-                    compiled.Add(new CompiledReplacement(original, row.ReplacementText, IsCjk: true, Pattern: null));
-                }
-                else
-                {
-                    // Not \b, which needs a word char inside ("c++" never matched); ZWNJ/ZWJ stay word chars as in \b.
-                    var pattern = new Regex($@"(?<![\w\u200C\u200D]){Regex.Escape(original)}(?![\w\u200C\u200D])",
-                        RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout);
-                    compiled.Add(new CompiledReplacement(original, row.ReplacementText, IsCjk: false, Pattern: pattern));
-                }
+                compiled.Add(CompiledReplacement.Create(original, row.ReplacementText));
             }
         }
 
@@ -161,7 +142,33 @@ public sealed class WordReplacementService
     /// <c>string.Replace</c> path (no word boundaries make sense in CJK); everything else
     /// carries a pre-compiled <see cref="Regex"/> so transcription doesn't pay the parse cost.
     /// </summary>
-    private sealed record CompiledReplacement(string Original, string Replacement, bool IsCjk, Regex? Pattern);
+    internal sealed record CompiledReplacement(string Original, string Replacement, Regex? Pattern)
+    {
+        /// <summary>One rule as the pipeline matches it; DCT-13's correction uses it too, so its copy and preview cannot differ.</summary>
+        internal static CompiledReplacement Create(string original, string replacement)
+            // Not \b, which needs a word char inside ("c++" never matched); ZWNJ/ZWJ stay word chars as in \b.
+            => new(original, replacement, IsCjk(original) ? null : new Regex(
+                $@"(?<![\w\u200C\u200D]){Regex.Escape(original)}(?![\w\u200C\u200D])",
+                RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeout));
+
+        /// <summary>The text with every match replaced; the same instance when nothing matched.</summary>
+        internal string Apply(string text) => Pattern is null
+            ? text.Replace(Original, Replacement, StringComparison.OrdinalIgnoreCase)
+            // An evaluator keeps the user's text literal: as a replacement string, $1 / $& / $$ are substitutions.
+            : Pattern.Replace(text, _ => Replacement);
+
+        /// <summary>How many places <see cref="Apply"/> changes.</summary>
+        internal int CountIn(string text)
+            => Pattern?.Count(text) ?? Regex.Count(text, Regex.Escape(Original), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        /// <summary>Where the first match starts, or -1.</summary>
+        internal int IndexIn(string text)
+        {
+            if (Pattern is null) return text.IndexOf(Original, StringComparison.OrdinalIgnoreCase);
+            var match = Pattern.Match(text);
+            return match.Success ? match.Index : -1;
+        }
+    }
 
     private static bool IsCjk(string text)
     {

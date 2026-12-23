@@ -15,11 +15,15 @@ public class CustomPrompt : IJsonOnDeserializing, IJsonOnDeserialized
     /// <summary>
     /// UPD-4 provenance: the immutable <see cref="TemplatePrompt.Key"/> this prompt was
     /// seeded from (null for user-created prompts). How <c>DefaultPromptsReseed</c> matches a
-    /// persisted default across versions to overwrite its content. The runtime <see cref="Id"/>
+    /// persisted default across versions to update its content if unedited. The runtime <see cref="Id"/>
     /// stays a GUID — App-Mode <c>LinkedEnhancementId</c> references the Id, never the SeedKey —
     /// so a re-seed preserves the Id and links never dangle.
     /// </summary>
     public string? SeedKey { get; set; }
+
+    /// <summary>The <see cref="SeedKey"/> of the built-in this personal copy was made from, so an update keeps an app mode linked to it (PRM-11).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CopiedFromSeedKey { get; set; }
 
     public string Title { get; set; } = string.Empty;
     public string PromptText { get; set; } = string.Empty;

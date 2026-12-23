@@ -54,11 +54,9 @@ public sealed class OpenAITranscriptionClient : ITranscriptionService
     {
         Logger.Information("OpenAI transcription: {Model}", _model);
 
-        using var fileStream = new FileStream(audioFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        var (audio, fileName) = await CloudUploadAudio.OpenAsync(audioFilePath, ct).ConfigureAwait(false);
         using var content = new MultipartFormDataContent();
-        var fileContent = new StreamContent(fileStream);
-        fileContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
-        content.Add(fileContent, "file", Path.GetFileName(audioFilePath));
+        content.Add(audio, "file", fileName);
         content.Add(new StringContent(_model), "model");
         content.Add(new StringContent("json"), "response_format");
 
@@ -66,9 +64,12 @@ public sealed class OpenAITranscriptionClient : ITranscriptionService
         // wrong, and the failure is silent (200 with the pin ignored).
         var usesLanguagesArray = Helpers.OpenAITranscriptionParameters.UsesLanguagesArray(_model);
         var languageField = usesLanguagesArray ? "languages[]" : "language";
-        var hasLanguage = !string.IsNullOrEmpty(language) && language != "auto";
-        if (hasLanguage)
-            content.Add(new StringContent(language!), languageField);
+        // LNG-1: a list is one languages[] part per code; the single `language` field cannot carry it.
+        IReadOnlyList<string> languages = string.IsNullOrEmpty(language) || language == "auto" ? []
+            : !Helpers.LanguageSet.IsSet(language) ? [language]
+            : usesLanguagesArray ? Helpers.LanguageSet.Codes(language) : [];
+        foreach (var code in languages)
+            content.Add(new StringContent(code), languageField);
 
         // The 'prompt' parameter stays deliberately unsent for EVERY OpenAI model. The API
         // documents it, but we OBSERVED gpt-4o-transcribe echoing the prompt back on
@@ -107,7 +108,7 @@ public sealed class OpenAITranscriptionClient : ITranscriptionService
             $"openai transcription · {_model}",
             ("model", _model),
             ("response_format", "json"),
-            (languageField, hasLanguage ? language : "auto (detect)"),
+            (languageField, languages.Count > 0 ? string.Join(',', languages) : "auto (detect)"),
             // Two entries on purpose: the raw trace gets the verbatim terms (its whole job is
             // the exact payload, as it already is for Deepgram/ElevenLabs), while the COUNT is
             // separately labelled so the redacted sidecar — which masks the values — can still

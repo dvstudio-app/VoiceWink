@@ -23,9 +23,12 @@ namespace VoiceWink.Services.System;
 /// adopted once by UNIQUE Title/Name (first occurrence). See <see cref="DefaultsManifest"/> for
 /// the per-domain hash manifest and the reconcile decision.
 ///
+/// EDITED BUILT-INS ARE KEPT (PRM-11): a prompt whose content is not what was last shipped for its key
+/// is the user's, and only "Reset to default" brings it back under updates. App-Mode presets are still
+/// overwritten when changed.
+///
 /// Downgrade note: the content hash has no direction — an older build re-applies its (older)
-/// defaults and re-stamps; switching builds re-clobbers default edits each switch. Accepted under
-/// "overwrite when changed".
+/// defaults and re-stamps, and a build older than PRM-11 overwrites edits when it does.
 ///
 /// THE LINK IS THE USER'S WIRING (launch defaults audit, 2026-09-13): a default App-Mode config's
 /// <c>LinkedEnhancementId</c> is deliberately not hashed content (<see cref="DefaultsManifest.AppModeContent"/>),
@@ -35,7 +38,8 @@ namespace VoiceWink.Services.System;
 /// to the template's current default target. Until this audit the arm re-pointed every default's
 /// link to the template's target at EVERY start, so a user's own choice was replaced silently. The
 /// <c>Overwrite</c> arm still applies the default link along with the content, once, at the release
-/// that changed the template — the owner's "overwrite when changed" rule, kept distinct on purpose.
+/// that changed the template — the owner's "overwrite when changed" rule, kept distinct on purpose —
+/// unless the link points at a personal copy of a built-in, which the user chose for it (PRM-11).
 /// </summary>
 public static class DefaultPromptsReseed
 {
@@ -126,6 +130,7 @@ public static class DefaultPromptsReseed
         // default has no index entry — both are valid link targets).
         var promptIdByKey = BuildPromptIdIndex(promptArr!);
         var promptIds = BuildPromptIdSet(promptArr!);
+        var copyIds = BuildPromptIdSet(promptArr!, copiesOnly: true);
 
         // ── App-Mode domain ─────────────────────────────────────────────────
         var newAppModeMap = new Dictionary<string, string>(manifest.AppModes, global::System.StringComparer.Ordinal);
@@ -139,7 +144,7 @@ public static class DefaultPromptsReseed
         }
         else
         {
-            appModesChanged = ReconcileAppModes(appModeArr!, manifest.AppModes, manifest.AppModesPresent, promptIdByKey, promptIds, newAppModeMap)
+            appModesChanged = ReconcileAppModes(appModeArr!, manifest.AppModes, manifest.AppModesPresent, promptIdByKey, promptIds, copyIds, newAppModeMap)
                 | mintedAppModes > 0;
         }
 
@@ -203,7 +208,10 @@ public static class DefaultPromptsReseed
         // default's old title to its immutable key here. Keys never change (see PromptTemplates).
         var titleToKey = PromptTemplates.All.Where(t => PreSeedKeyPromptKeys.Contains(t.Key)).Select(t => (t.Key, t.Title))
             .Append(("improve-accuracy", "Improve Accuracy")); // renamed -> "Improve Transcription" (2026-07-22)
-        var changed = AdoptLegacyBySingleField(arr, "Title", titleToKey);
+        // PRM-11: only a list from before SeedKeys, whose records lack the property; every later build writes it, null for
+        // the user's own prompts, and one of those may carry a deleted default's title.
+        var preSeedKeyList = !domainPresent && !arr.Any(n => n is JsonObject o && o.ContainsKey("SeedKey"));
+        var changed = preSeedKeyList && AdoptLegacyBySingleField(arr, "Title", titleToKey);
 
         var present = IndexObjectsBySeedKey(arr);
         var firstRun = !domainPresent;
@@ -213,11 +221,17 @@ public static class DefaultPromptsReseed
             var content = DefaultsManifest.ContentOf(t);
             var currentHash = DefaultsManifest.Hash(content);
             storedHashes.TryGetValue(t.Key, out var stored);
-            var action = DefaultsManifest.Decide(present.ContainsKey(t.Key), stored, currentHash, firstRun);
+            // PRM-11: a record adopted by title just now is a pre-SeedKey default, never an edit.
+            var edited = !preSeedKeyList && present.TryGetValue(t.Key, out var record) && IsEdited(record, stored, currentHash);
+            var action = DefaultsManifest.Decide(present.ContainsKey(t.Key), stored, currentHash, firstRun, edited);
 
             switch (action)
             {
+                case DefaultsManifest.ReseedAction.KeepEdited:
+                    Logger.Information("Default re-seed: kept the user's edited built-in {SeedKey}", t.Key);
+                    break;
                 case DefaultsManifest.ReseedAction.Overwrite:
+                    if (BuiltInEnhancement.GivenPhrases.Contains(t)) GivePhrasesToCopy(arr, present[t.Key], t.Key, content.TriggerWords);
                     ApplyPromptContent(present[t.Key], content);
                     changed = true;
                     break;
@@ -232,6 +246,28 @@ public static class DefaultPromptsReseed
             newMap[t.Key] = currentHash; // always record the current shipped hash for known keys
         }
         return changed;
+    }
+
+    // A copy standing before its built-in took over from it, so a phrase the built-in gains must reach the copy too (ENH-50b).
+    private static void GivePhrasesToCopy(JsonArray arr, JsonObject builtIn, string key, IReadOnlyList<string> shipped)
+    {
+        var copy = arr.OfType<JsonObject>().TakeWhile(o => o != builtIn)
+            .FirstOrDefault(o => GetString(o, "CopiedFromSeedKey") == key && !TriggersOf(o).Any());
+        if (copy is null) return;
+        var taken = TriggersOf(builtIn).Concat(arr.OfType<JsonObject>().Where(o => o != builtIn).SelectMany(TriggersOf)).ToHashSet();
+        var gained = shipped.Where(w => !taken.Contains(BuiltInEnhancement.CanonicalTrigger(w))).ToList();
+        if (gained.Count > 0) copy["TriggerWords"] = NewStringArray(gained);
+    }
+
+    private static IEnumerable<string> TriggersOf(JsonObject prompt) =>
+        (global::System.Text.Json.JsonSerializer.Deserialize<CustomPrompt>(prompt)!.TriggerWords ?? [])
+            .Select(BuiltInEnhancement.CanonicalTrigger).Where(w => w.Length > 0);
+
+    // With no stored hash (after an import) an older untouched default cannot be told from an edit, and is kept.
+    private static bool IsEdited(JsonObject record, string? stored, string currentHash)
+    {
+        var content = DefaultsManifest.ContentOf(global::System.Text.Json.JsonSerializer.Deserialize<CustomPrompt>(record)!);
+        return !DefaultsManifest.Matches(content, stored) && !DefaultsManifest.Matches(content, currentHash);
     }
 
     private static void ApplyPromptContent(JsonObject obj, DefaultsManifest.PromptContent c)
@@ -257,7 +293,8 @@ public static class DefaultPromptsReseed
 
     private static bool ReconcileAppModes(
         JsonArray arr, Dictionary<string, string> storedHashes, bool domainPresent,
-        IReadOnlyDictionary<string, string> promptIdByKey, IReadOnlySet<string> promptIds, Dictionary<string, string> newMap)
+        IReadOnlyDictionary<string, string> promptIdByKey, IReadOnlySet<string> promptIds,
+        IReadOnlySet<string> copyIds, Dictionary<string, string> newMap)
     {
         var changed = AdoptLegacyBySingleField(arr, "Name", AppModeTemplates.Defaults.Select(t => (t.Key, t.Name)));
 
@@ -275,7 +312,9 @@ public static class DefaultPromptsReseed
             switch (action)
             {
                 case DefaultsManifest.ReseedAction.Overwrite:
-                    ApplyAppModeContent(present[t.Key], content, linkId);
+                    // PRM-11: the user chose a personal copy for this app mode; the update keeps that choice.
+                    var current = GetString(present[t.Key], "LinkedEnhancementId");
+                    ApplyAppModeContent(present[t.Key], content, current != null && copyIds.Contains(current) ? current : linkId);
                     changed = true;
                     break;
                 case DefaultsManifest.ReseedAction.Add:
@@ -434,12 +473,13 @@ public static class DefaultPromptsReseed
     // Every non-empty string Id in the prompt array, read through the same tolerant GetString the
     // index uses, so one malformed record is skipped rather than turning the whole fail-soft reseed
     // into a no-op (Codex plan round).
-    private static HashSet<string> BuildPromptIdSet(JsonArray promptArr)
+    private static HashSet<string> BuildPromptIdSet(JsonArray promptArr, bool copiesOnly = false)
     {
         var ids = new HashSet<string>(global::System.StringComparer.Ordinal);
         foreach (var node in promptArr)
         {
             if (node is not JsonObject obj) continue;
+            if (copiesOnly && string.IsNullOrEmpty(GetString(obj, "CopiedFromSeedKey"))) continue;
             var id = GetString(obj, "Id");
             if (!string.IsNullOrEmpty(id)) ids.Add(id);
         }

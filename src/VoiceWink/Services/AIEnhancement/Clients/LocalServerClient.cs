@@ -71,14 +71,64 @@ internal sealed class LocalServerClient
     /// still means "nothing was received": a stall (<see cref="LocalReplyStalledException"/>) or a
     /// connection lost mid-reply is never retried.
     /// </summary>
-    private Task<string> EnhanceOnceAsync(string systemPrompt, string userText, CancellationToken ct)
-        => _config.LocalApi == LocalServerApi.Ollama
+    private async Task<string> EnhanceOnceAsync(string systemPrompt, string userText, CancellationToken ct)
+    {
+        await EnsureStaysOnThisPcAsync(ct).ConfigureAwait(false);
+        return await (_config.LocalApi == LocalServerApi.Ollama
             ? OllamaChatAsync(systemPrompt, userText, ct)
             // The OpenAI-compatible body is the generic one OpenAICompatibleClient already builds
             // for every non-OpenAI provider, streamed; only the HttpClient differs.
             : OpenAICompatibleClient.StreamLocalChatAsync(_http, _config, systemPrompt, userText,
                 (why, body) => MalformedStream(LocalServerApi.OpenAICompatible, why, body),
-                StreamReportedError, ct);
+                StreamReportedError, ct)).ConfigureAwait(false);
+    }
+
+    /// <summary>PRV-7: while Local only is on, asks Ollama whether it forwards this model to another computer; a renamed cloud model shows only there.</summary>
+    // shortcut: another server on this PC that relays to a cloud (LiteLLM) cannot be detected, upgrade when such servers report it
+    private async Task EnsureStaysOnThisPcAsync(CancellationToken ct)
+    {
+        if (_config.LocalOnly?.Invoke() != true)
+            return;
+        if (LocalOnlyMode.IsForwardedName(_config.ModelName))
+            throw new LocalOnlyException();
+
+        var isOllama = _config.LocalApi == LocalServerApi.Ollama;
+        var baseUrl = _config.GetBaseUrl().TrimEnd('/');
+        // Ollama also serves the OpenAI-compatible API, with /api beside /v1.
+        var root = !isOllama && baseUrl.EndsWith("/v1", StringComparison.OrdinalIgnoreCase) ? baseUrl[..^3] : baseUrl;
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{root}/api/show");
+        AddAuthorization(request, _config);
+        request.Content = new StringContent(JsonSerializer.Serialize(new { model = _config.ModelName }), Encoding.UTF8, "application/json");
+        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        // Another server has no such page; any other failure leaves the question open, so nothing is sent.
+        if (!isOllama && response.StatusCode is global::System.Net.HttpStatusCode.NotFound
+                or global::System.Net.HttpStatusCode.MethodNotAllowed or global::System.Net.HttpStatusCode.NotImplemented)
+            return;
+        await response.EnsureSuccessOrLogAndThrowAsync("Local server model details", Logger, ct).ConfigureAwait(false);
+        var json = await response.Content.ReadAsStringLimitedAsync(ct).ConfigureAwait(false);
+        if (ForwardsElsewhere(json) ?? isOllama)
+            throw new LocalOnlyException();
+    }
+
+    /// <summary>True when an <c>/api/show</c> reply names another host or model behind this one; null when it is not that reply.</summary>
+    internal static bool? ForwardsElsewhere(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return null;
+            return Names("remote_host") || Names("remote_model");
+
+            bool Names(string field) => doc.RootElement.TryGetProperty(field, out var value)
+                && value.ValueKind != JsonValueKind.Null
+                && !(value.ValueKind == JsonValueKind.String && value.GetString() is "");
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>
     /// The Ollama <c>/api/chat</c> request body. <c>think:false</c> turns reasoning off on a
@@ -87,7 +137,8 @@ internal sealed class LocalServerClient
     /// streams (LAI-15, one JSON object per line); <c>stream:false</c> returns one JSON object.
     /// </summary>
     internal static string BuildOllamaChatBody(AIProviderConfig config, string systemPrompt, string userText, bool stream = false)
-        => JsonSerializer.Serialize(new
+    {
+        var json = JsonSerializer.Serialize(new
         {
             model = config.ModelName,
             messages = new object[]
@@ -105,6 +156,22 @@ internal sealed class LocalServerClient
                 num_predict = config.MaxTokens
             }
         });
+        if (!config.RefuseIfTooLong)
+            return json;
+        // TRN-115: an error instead of a prompt cut at the front; an Ollama that does not know these is caught by ThrowIfOverContext.
+        var body = global::System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
+        body["truncate"] = false;
+        body["shift"] = false;
+        return body.ToJsonString();
+    }
+
+    /// <summary>TRN-115: a prompt and reply that filled the context were cut to fit it.</summary>
+    // shortcut: Ollama only, another local server that cuts a long prompt silently is not noticed, upgrade when such servers report it
+    private static void ThrowIfOverContext(OllamaReplyStats stats, bool refuseIfTooLong)
+    {
+        if (refuseIfTooLong && stats.PromptTokens + (stats.EvalTokens ?? 0) >= OllamaContextTokens)
+            throw new InvalidOperationException(LocalEngine.OnThisPcEngine.TooLongMessage);
+    }
 
     private async Task<string> OllamaChatAsync(string systemPrompt, string userText, CancellationToken ct)
     {
@@ -119,8 +186,8 @@ internal sealed class LocalServerClient
             (why, body) => MalformedStream(LocalServerApi.Ollama, why, body),
             StreamReportedError, ct).ConfigureAwait(false);
         return result.WholeBody is { } json
-            ? ParseOllamaChat(json, _config.ModelName)
-            : ResolveStreamedOllama(result.Streamed!, _config.ModelName);
+            ? ParseOllamaChat(json, _config.ModelName, _config.RefuseIfTooLong)
+            : ResolveStreamedOllama(result.Streamed!, _config.ModelName, _config.RefuseIfTooLong);
     }
 
     /// <summary>
@@ -128,12 +195,13 @@ internal sealed class LocalServerClient
     /// <c>done:true</c> object (where Ollama puts its durations), with the thinking length summed over
     /// every chunk, and is logged BEFORE the length refusal, as the one-object path does.
     /// </summary>
-    internal static string ResolveStreamedOllama(LocalStreamedReply reply, string model)
+    internal static string ResolveStreamedOllama(LocalStreamedReply reply, string model, bool refuseIfTooLong = false)
     {
         var stats = reply.FinalObject is { } final
             ? OllamaReplyStats.Read(final, reply.ThinkingRawChars > 0 ? reply.ThinkingRawChars : null)
             : default;
         LogReplyStats(model, stats);
+        ThrowIfOverContext(stats, refuseIfTooLong);
         if (reply.FinishReason == "length")
         {
             Logger.Warning("Enhancement output truncated at num_predict (done_reason=length, model={Model})", model);
@@ -168,7 +236,7 @@ internal sealed class LocalServerClient
     /// provider, so the raw transcript pastes instead of a sentence that stops mid-word — decided
     /// OUTSIDE the guard, because inside it that throw would read as contract drift.
     /// </summary>
-    internal static string ParseOllamaChat(string json, string model)
+    internal static string ParseOllamaChat(string json, string model, bool refuseIfTooLong = false)
     {
         // Warning, never Error, for every malformed reply, and deliberately NOT through
         // ProviderResponseGuard (which logs Error so contract drift reaches Sentry): a user-run
@@ -191,7 +259,9 @@ internal sealed class LocalServerClient
             // LAI-14: where the time went - counts and durations only, never the reply's text.
             // Before the length refusal, so a reply that ran out of tokens (thinking that leaked
             // through think:false would) is accounted for too.
-            LogReplyStats(model, OllamaReplyStats.Read(root));
+            var stats = OllamaReplyStats.Read(root);
+            LogReplyStats(model, stats);
+            ThrowIfOverContext(stats, refuseIfTooLong);
         }
         if (root.ValueKind == JsonValueKind.Object
             && root.TryGetProperty("done_reason", out var doneReason)
@@ -279,6 +349,7 @@ internal sealed class LocalServerClient
     /// </summary>
     public async Task<bool?> PreloadOllamaModelAsync(CancellationToken ct)
     {
+        await EnsureStaysOnThisPcAsync(ct).ConfigureAwait(false);
         var baseUrl = _config.GetBaseUrl().TrimEnd('/');
         using (var load = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/generate"))
         {

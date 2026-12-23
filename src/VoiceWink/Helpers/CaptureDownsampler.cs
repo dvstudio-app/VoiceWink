@@ -130,7 +130,8 @@ namespace VoiceWink.Helpers;
 /// than a compile error that would now catch a violation for you.</para>
 ///
 /// <para><b>Not thread-safe, by design.</b> One instance per recording attempt, touched only from
-/// NAudio's single capture thread. Scratch buffers are fields reused across calls, so a steady
+/// NAudio's single capture thread, or in a warm recording under the capture ring's lock (AUD-62).
+/// Scratch buffers are fields reused across calls, so a steady
 /// stream of same-sized buffers allocates nothing after the first — the capture thread must not be
 /// handed avoidable GC pressure. See the lifetime and straggler notes in
 /// <c>AudioRecorderService</c>.</para>

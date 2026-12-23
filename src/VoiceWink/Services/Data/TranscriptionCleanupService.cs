@@ -1,6 +1,7 @@
 using Serilog;
 using VoiceWink.Helpers;
 using VoiceWink.Services.AIEnhancement;
+using VoiceWink.Services.Audio;
 using VoiceWink.Services.System;
 
 namespace VoiceWink.Services.Data;
@@ -178,13 +179,16 @@ public sealed class TranscriptionCleanupService
 
             var tracked = new HashSet<string>(_wavLedger.Snapshot(), StringComparer.OrdinalIgnoreCase);
             var cutoff = DateTime.UtcNow.AddDays(-HardRetentionDays);
+            // A spoken request from before this process is a leftover at any age; one from this process may still be in use (ENH-50b).
+            var spokenCutoff = HookBudget.ProcessStartUtc() is { } started && started > cutoff ? started : cutoff;
             var deleted = 0;
             foreach (var file in Directory.GetFiles(RecordingsRoot, "*.wav"))
             {
                 try
                 {
                     if (tracked.Contains(file)) continue;
-                    if (File.GetCreationTimeUtc(file) >= cutoff) continue;
+                    var spoken = Path.GetFileName(file).StartsWith(SpokenRequestRecorder.FilePrefix, StringComparison.OrdinalIgnoreCase);
+                    if (File.GetCreationTimeUtc(file) >= (spoken ? spokenCutoff : cutoff)) continue;
                     if (!VerifiedFileAccess.IsVerifiedUnder(file, RecordingsRoot)) continue;
                     File.Delete(file);
                     deleted++;
@@ -193,7 +197,7 @@ public sealed class TranscriptionCleanupService
             }
 
             if (deleted > 0)
-                Logger.Information("Cleaned up {Count} orphaned recording(s) older than {Days} days", deleted, HardRetentionDays);
+                Logger.Information("Cleaned up {Count} orphaned recording(s)", deleted);
         }
         catch (Exception ex)
         {

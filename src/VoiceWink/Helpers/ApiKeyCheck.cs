@@ -55,6 +55,7 @@ internal static class ApiKeyCheck
     internal const string ReasonUnexpectedStatus = "unexpected-status";
     internal const string ReasonNetwork = "network";
     internal const string ReasonClientFault = "client-fault";
+    internal const string ReasonLocalOnly = "local-only";
 
     /// <summary>
     /// Pure verdict over a response. <paramref name="isExpectedPostAuthRejection"/> is the probe's
@@ -128,6 +129,10 @@ internal static class ApiKeyCheck
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return new(ApiKeyCheckOutcome.Unverified, null, ReasonTimeout);
+        }
+        catch (LocalOnlyException)
+        {
+            return new(ApiKeyCheckOutcome.Unverified, null, ReasonLocalOnly);
         }
         catch (HttpRequestException)
         {

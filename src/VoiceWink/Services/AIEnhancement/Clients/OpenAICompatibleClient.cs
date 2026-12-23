@@ -143,6 +143,13 @@ public sealed class OpenAICompatibleClient
         {
             json = BuildGenericChatBody(_config, systemPrompt, userText, stream: false);
         }
+        // TRN-115: OpenRouter cuts the middle out of a prompt too long for a small model unless told not to.
+        if (_config is { Provider: AIProvider.OpenRouter, RefuseIfTooLong: true })
+        {
+            var body = global::System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
+            body["plugins"] = JsonSerializer.SerializeToNode(new[] { new { id = "context-compression", enabled = false } });
+            json = body.ToJsonString();
+        }
 
         // Gemini uses different endpoint
         var endpoint = _config.Provider == AIProvider.Gemini

@@ -42,7 +42,7 @@ internal readonly record struct ExpressSetupDecision(
 /// before going Back to Express, or the AI page's switch turned on while the download runs.</para>
 ///
 /// <para>Pure and write-free: the Done step renders this decision as a preview, and only the
-/// finish click performs it, so going Back to change the language cannot leave an earlier
+/// finish click writes it (the speech download may start earlier, ONB-15), so going Back to change the language cannot leave an earlier
 /// decision written.</para>
 /// </summary>
 internal static class ExpressSetupDefaults

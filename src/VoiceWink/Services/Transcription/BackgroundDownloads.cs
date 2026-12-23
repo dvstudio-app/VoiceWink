@@ -4,7 +4,7 @@ namespace VoiceWink.Services.Transcription;
 
 /// <summary>
 /// The model downloads running right now, for the surfaces that are not the download's own page:
-/// the Downloads card (Home, and the speech step of custom setup), and the recorder pill when a
+/// the Downloads card (Home, custom setup's speech step, Express setup's steps), and the recorder pill when a
 /// dictation waits for a download someone else started (Express setup starts both models in the
 /// background, and a recording made before the speech model is in waits on the download manager's
 /// per-model lock, which reports no progress).
@@ -100,7 +100,7 @@ public sealed class BackgroundDownloads
         foreach (var s in stopped)
         {
             if (StillWanted(s))
-                rows.Add(new DownloadRow(s.Key, s.DisplayName, 0, s.TotalBytes, CanCancel: false, Stopped: true, StartedTicks: 0, s.Note));
+                rows.Add(new DownloadRow(s.Key, s.DisplayName, 0, s.TotalBytes, CanCancel: false, Stopped: true, StartedTicks: 0, s.Note, s.Alternative));
             else
                 unwanted.Add(s);
         }
@@ -175,15 +175,15 @@ public sealed class BackgroundDownloads
     /// <summary>
     /// Keeps a download the user cancelled listed as stopped, with <paramref name="restart"/> behind
     /// its Download button, while <paramref name="stillWanted"/> holds. <paramref name="note"/> says
-    /// why it stays.
+    /// why it stays, and <paramref name="alternative"/> what can be used instead of downloading it (ONB-21).
     /// </summary>
     internal void MarkStopped(string key, string displayName, long? totalBytes, string note,
-        Action restart, Func<bool> stillWanted)
+        Action restart, Func<bool> stillWanted, Func<DownloadAlternative?>? alternative = null)
     {
         lock (_gate)
         {
             _stopped.RemoveAll(s => SameKey(s.Key, key));
-            _stopped.Add(new StoppedDownload(key, displayName, totalBytes is > 0 ? totalBytes : null, note, restart, stillWanted));
+            _stopped.Add(new StoppedDownload(key, displayName, totalBytes is > 0 ? totalBytes : null, note, restart, stillWanted, alternative));
         }
         RaiseChanged();
     }
@@ -209,6 +209,20 @@ public sealed class BackgroundDownloads
         catch (Exception ex)
         {
             Logger.Warning("Restarting a download threw: {ErrorType}", ex.GetType().Name);
+        }
+        RaiseChanged();
+    }
+
+    /// <summary>Uses a stopped download's alternative, then re-reads the rows, because a selection change alone raises nothing (ONB-21).</summary>
+    internal void UseInstead(DownloadAlternative alternative)
+    {
+        try
+        {
+            alternative.Use();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning("Using another model instead of a download threw: {ErrorType}", ex.GetType().Name);
         }
         RaiseChanged();
     }
@@ -356,7 +370,7 @@ public sealed class BackgroundDownloads
     }
 
     private sealed record StoppedDownload(string Key, string DisplayName, long? TotalBytes, string Note,
-        Action Restart, Func<bool> StillWanted);
+        Action Restart, Func<bool> StillWanted, Func<DownloadAlternative?>? Alternative);
 
     private sealed class Subscription(Action dispose) : IDisposable
     {
@@ -368,7 +382,11 @@ public sealed class BackgroundDownloads
 
 /// <summary>
 /// One line of the Downloads card. <see cref="StartedTicks"/> is when the download began, for the
-/// Cancel button's double-click guard; <see cref="Note"/> is set on a stopped one.
+/// Cancel button's double-click guard; <see cref="Note"/> is set on a stopped one, and its
+/// <see cref="Alternative"/> is a call because rows are also read off the UI thread (ONB-21).
 /// </summary>
 internal sealed record DownloadRow(string Key, string DisplayName, double Fraction, long? TotalBytes,
-    bool CanCancel, bool Stopped, long StartedTicks, string? Note);
+    bool CanCancel, bool Stopped, long StartedTicks, string? Note, Func<DownloadAlternative?>? Alternative = null);
+
+/// <summary>What a stopped download's row offers to use instead, by the name on its button (ONB-21).</summary>
+internal sealed record DownloadAlternative(string DisplayName, Action Use);

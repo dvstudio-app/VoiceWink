@@ -95,7 +95,7 @@ public sealed class LegalAcceptanceDialog : ContentDialog
                 FontSize = 16,
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-            });
+            }.AsHeading(1));
             if (state.EulaChanged)
                 changes.Children.Add(ChangeEntry("EULA", service.Eula!.SummaryFor(state.AcceptedEulaHash)));
             if (state.PrivacyChanged)
@@ -134,7 +134,7 @@ public sealed class LegalAcceptanceDialog : ContentDialog
         },
     };
 
-    private static TextBlock SectionHeader(string text) => new()
+    private static TextBlock SectionHeader(string text) => new TextBlock
     {
         Text = text,
         FontSize = 16,
@@ -142,7 +142,7 @@ public sealed class LegalAcceptanceDialog : ContentDialog
         Foreground = AppTheme.Brush(AppTheme.TextPrimary),
         TextWrapping = TextWrapping.Wrap,
         Margin = new Thickness(0, 4, 0, 8),
-    };
+    }.AsHeading(1);
 
     private void OnPrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
     {
@@ -201,6 +201,11 @@ public sealed class LegalBundleCorruptedDialog : ContentDialog
 
     // The app exits when this dialog closes, so a refused launch has nowhere to be shown;
     // ShellLink logs it.
-    private void OnExitAndReinstall(ContentDialog sender, ContentDialogButtonClickEventArgs args) =>
-        ShellLink.TryOpen(VoiceWinkUrls.Reinstall);
+    private async void OnExitAndReinstall(ContentDialog sender, ContentDialogButtonClickEventArgs args)
+    {
+        // Holds the dialog open until the launch is done, because closing it ends the app.
+        var deferral = args.GetDeferral();
+        try { await ShellLink.TryOpenAsync(VoiceWinkUrls.Reinstall); }
+        finally { deferral.Complete(); }
+    }
 }

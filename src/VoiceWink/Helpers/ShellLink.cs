@@ -16,8 +16,14 @@ internal static class ShellLink
     private static readonly object StoreLaunchGate = new();
     private static Task<bool>? _storeLaunch;
 
-    /// <summary>Open <paramref name="target"/>; false when the shell refused it.</summary>
-    public static bool TryOpen(string target)
+    /// <summary>
+    /// Open <paramref name="target"/> off the UI thread; false when the shell refused it. ShellExecuteEx pumps
+    /// messages on the calling thread, which crashed WinUI inside a link's Click.
+    /// </summary>
+    public static Task<bool> TryOpenAsync(string target) => Task.Run(() => TryOpen(target));
+
+    /// <summary>The launch itself; never on the UI thread, which takes <see cref="TryOpenAsync"/>.</summary>
+    internal static bool TryOpen(string target)
     {
         try
         {
@@ -37,8 +43,7 @@ internal static class ShellLink
 
     /// <summary>
     /// VoiceWink's Microsoft Store listing in the Store app, or its web page when the Store app cannot
-    /// be started (LNC-14). False only when neither opened. Off the UI thread: the Store protocol's
-    /// ShellExecuteEx pumps messages on the calling thread and crashed WinUI inside a link's Click.
+    /// be started (LNC-14). False only when neither opened. Off the UI thread, like <see cref="TryOpenAsync"/>.
     /// </summary>
     public static Task<bool> TryOpenStoreListingAsync() =>
         ShareStoreLaunch(static () => TryOpen(VoiceWinkUrls.StoreListing) || TryOpen(VoiceWinkUrls.StoreListingWeb));

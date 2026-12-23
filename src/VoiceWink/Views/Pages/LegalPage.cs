@@ -194,7 +194,7 @@ public sealed class LegalPage : Page
         var browserUrl = $"https://voicewink.app/legal/{slug}-v{doc.Version}";
         var browserLink = AppTheme.CreateActionLink(
             $"View in browser: voicewink.app/legal/{slug}-v{doc.Version}",
-            () => ShellLink.TryOpen(browserUrl),
+            () => _ = ShellLink.TryOpenAsync(browserUrl),
             browserUrl);
         browserLink.Margin = new Thickness(0, 12, 0, 0);
 

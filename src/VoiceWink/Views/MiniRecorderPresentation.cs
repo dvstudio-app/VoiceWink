@@ -67,16 +67,45 @@ public abstract record PillContent
     /// rendered as the status line INSIDE the pipeline pill — the stop button stays reachable,
     /// unlike a Message pill which would cover it (the same reasoning as ImageJob.Notice);
     /// the controller owns its expiry.
-    /// <paramref name="WaitingForImageOptions"/> marks an Enhancing that is waiting on the image-options dialog (UI-5f).</summary>
+    /// <paramref name="WaitingForImageOptions"/> marks an Enhancing that is waiting on the image-options dialog (UI-5f).
+    /// PILL-12: in Transcribing and Enhancing <paramref name="StartedAtUtc"/> is when that stage began,
+    /// <paramref name="LongWait"/> says it has run long enough to show a clock, and
+    /// <paramref name="DecodedFraction"/> is the share of the audio the engine reported (null = none reported).</summary>
     public sealed record Pipeline(
         RecordingState State,
         DateTime? StartedAtUtc,
         bool CanSkipEnhancement,
         string? Notice = null,
-        bool WaitingForImageOptions = false) : PillContent
+        bool WaitingForImageOptions = false,
+        bool LongWait = false,
+        double? DecodedFraction = null) : PillContent
     {
         /// <summary>The Enhancing status line: the image-options wait names itself (UI-5f).</summary>
         public string EnhancingText => WaitingForImageOptions ? "Waiting for image options..." : "Enhancing...";
+
+        /// <summary>PILL-12: VoiceWink is working and the user waits; the image-options dialog waits on the user instead.</summary>
+        public bool IsWorking => State == RecordingState.Transcribing
+            || (State == RecordingState.Enhancing && !WaitingForImageOptions);
+
+        /// <summary>PILL-12: the status line carries the stage clock; a notice keeps the line to itself.</summary>
+        public bool ShowsClock => LongWait && IsWorking && Notice == null;
+
+        /// <summary>PILL-12: a long rewrite that can be skipped offers the plain text.</summary>
+        public bool OffersPlainText => ShowsClock && State == RecordingState.Enhancing && CanSkipEnhancement;
+
+        /// <summary>PILL-12: the Transcribing or Enhancing status line at <paramref name="nowUtc"/>, worded as on Audio Transcribe.</summary>
+        public string StatusLineAt(DateTime nowUtc)
+        {
+            if (Notice != null) return Notice;
+            var stage = State == RecordingState.Enhancing ? EnhancingText : "Transcribing...";
+            return ShowsClock && StartedAtUtc is { } started
+                ? Helpers.FileTranscriptionStatus.Format(stage, nowUtc - started, DecodedFraction)
+                : stage;
+        }
+
+        /// <summary>PILL-12: true when <paramref name="other"/> differs in the decoded share alone, so only the line needs an update.</summary>
+        public bool DiffersOnlyInProgressFrom(Pipeline other)
+            => this != other && this with { DecodedFraction = other.DecodedFraction } == other;
     }
 
     /// <summary>Model-download progress (owned by the live download).</summary>
@@ -90,8 +119,8 @@ public abstract record PillContent
     public sealed record ImageJob(string? Notice, string? Progress = null) : PillContent;
 
     /// <summary>A redo/retry affordance pill. Its retained CONTEXT lives in RedoCoordinator/VM; this
-    /// is only the visible surface.</summary>
-    public sealed record Affordance(AffordanceKind Kind, string Text, MiniRecorderTone Tone, PillMessageAction Action = PillMessageAction.None) : PillContent;
+    /// is only the visible surface. <paramref name="DoneTake"/> (REL-68) is the unconfirmed take its Done button resolves; null = no button.</summary>
+    public sealed record Affordance(AffordanceKind Kind, string Text, MiniRecorderTone Tone, PillMessageAction Action = PillMessageAction.None, string? DoneTake = null) : PillContent;
 }
 
 /// <summary>
@@ -114,8 +143,8 @@ public readonly record struct PillHandle(long Value)
 /// <item><see cref="CanDismiss"/> ⇔ lifetime is <see cref="PillLifetime.UntilDismissed"/> (shows ×).</item>
 /// <item>The stop button shows for a cancellable live source (Pipeline/ImageJob/Download).</item>
 /// <item>The action button shows for an <see cref="PillContent.Affordance"/>.</item>
-/// <item><see cref="MessageAction"/> is the body click of a message or affordance (LNC-11, PILL-11) — <c>None</c>
-/// for a live source and for text that carries no action.</item>
+/// <item><see cref="MessageAction"/> is the body click of a message, an affordance (LNC-11, PILL-11) or a pipeline notice
+/// (AUD-64) — <c>None</c> for every other live source and for text that carries no action.</item>
 /// </list>
 /// </summary>
 public sealed record PillPresentation(PillHandle Handle, PillContent Content, PillLifetime Lifetime)
@@ -127,6 +156,7 @@ public sealed record PillPresentation(PillHandle Handle, PillContent Content, Pi
     {
         PillContent.Message m => m.Action,
         PillContent.Affordance a => a.Action,
+        PillContent.Pipeline { Notice: { } notice } => Helpers.PillPageLink.ActionFor(notice),
         _ => PillMessageAction.None,
     };
 }
@@ -151,6 +181,12 @@ public interface IMiniRecorderRenderer
     /// <summary>Stop button tapped (pipeline/download/image-job pills). Handle captured at
     /// pointer-DOWN; the controller routes it against the current content.</summary>
     event Action<PillHandle> StopRequested;
+
+    /// <summary>PILL-12: "Keep the plain text" tapped during a long rewrite. Handle captured at pointer-DOWN.</summary>
+    event Action<PillHandle> KeepPlainTextRequested;
+
+    /// <summary>REL-68: "Done" tapped on an unconfirmed paste. Handle captured at pointer-DOWN.</summary>
+    event Action<PillHandle> DoneRequested;
 
     /// <summary>Pill right-clicked to hide it while its owner keeps running (2026-07-30). Handle
     /// captured at pointer-DOWN (ABA guard) and consumed once per press.</summary>

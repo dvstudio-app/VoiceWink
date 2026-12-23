@@ -72,7 +72,7 @@ public sealed class CaptureEffectsReader
     /// AUD-16's log-safe tag; <paramref name="endpointId"/> is the raw endpoint id and is used
     /// ONLY to address the query — it is never logged (it is device-identifying, the same reason
     /// AUD-16 hashes it).</summary>
-    public void LogAfterStart(string? endpointId, string deviceTag)
+    public void LogAfterStart(string? endpointId, string deviceTag, string logPrefix = "")
     {
         if (Interlocked.CompareExchange(ref _probeInFlight, 1, 0) != 0)
         {
@@ -83,7 +83,7 @@ public sealed class CaptureEffectsReader
             // round, 2026-08-19). The busy line is a pure Serilog call with preformatted strings
             // — zero audio-stack work — and both call sites already log "Recording started"
             // synchronously on this same path, so logging it inline adds no new blocking class.
-            try { Logger.Information("Capture effects: {Payload} (dev={DeviceTag})", "unavailable (probe busy)", deviceTag); }
+            try { Logger.Information(logPrefix + "Capture effects: {Payload} (dev={DeviceTag})", "unavailable (probe busy)", deviceTag); }
             catch { /* the diagnostic must never become a fault source */ }
             return;
         }
@@ -92,7 +92,7 @@ public sealed class CaptureEffectsReader
         {
             try
             {
-                Logger.Information("Capture effects: {Payload} (dev={DeviceTag})",
+                Logger.Information(logPrefix + "Capture effects: {Payload} (dev={DeviceTag})",
                     BuildPayload(endpointId), deviceTag);
             }
             catch (Exception ex)

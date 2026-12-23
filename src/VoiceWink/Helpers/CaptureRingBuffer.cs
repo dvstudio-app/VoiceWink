@@ -1,7 +1,7 @@
 namespace VoiceWink.Helpers;
 
 /// <summary>Diagnostics returned by <see cref="CaptureRingBuffer.AttachSink"/>.</summary>
-/// <param name="DrainedBytes">Converted bytes replayed from the ring into the sink.</param>
+/// <param name="DrainedBytes">Bytes replayed: from the ring, its own format's; from a claim, converted ones.</param>
 /// <param name="DrainedChunks">Chunks the replay touched (including a trimmed boundary chunk).</param>
 /// <param name="TrimmedByCapacity">True when the cut predates the oldest retained chunk — audio
 /// between the cut and the ring start was already evicted. Should never happen at the configured
@@ -9,8 +9,9 @@ namespace VoiceWink.Helpers;
 public readonly record struct SinkAttachResult(long DrainedBytes, int DrainedChunks, bool TrimmedByCapacity);
 
 /// <summary>
-/// AUD-6: bounded RAM-only ring of converted capture chunks (16 kHz mono 16-bit PCM), the bridge
-/// between the standing warm capture and a recording's WAV writer. Holds the last
+/// AUD-6: bounded RAM-only ring of raw capture chunks in the format <see cref="Reset"/> was given
+/// (AUD-62: converting is the sink's job, so an idle stream never filters), the bridge between
+/// the standing warm capture and a recording's WAV writer. Holds the last
 /// <see cref="CapacitySeconds"/> seconds of audio so the drain can start at the HOTKEY instant
 /// even though the writer attaches a few (or, under an AV stall, a few hundred) milliseconds later.
 ///
@@ -24,9 +25,8 @@ public readonly record struct SinkAttachResult(long DrainedBytes, int DrainedChu
 ///
 /// <para><b>Cut-point math — arrival-based, honestly bounded.</b> Chunks are stamped with their
 /// arrival timestamp (the same <c>Stopwatch.GetTimestamp</c> clock the hotkey dispatch stamps);
-/// a chunk's span is derived from its byte length
-/// (<see cref="CaptureFormatConverter.TargetBytesPerMillisecond"/>) ending at the stamp, and the
-/// boundary chunk is trimmed to the cut at sample alignment. Delivery latency skews arrival
+/// a chunk's span is derived from its byte length and the ring's byte rate, ending at the stamp,
+/// and the boundary chunk is trimmed to the cut at a whole frame. Delivery latency skews arrival
 /// stamps late, so persisted audio TYPICALLY begins up to ~one driver delivery period
 /// (10–30 ms) before the cut. The bound is NOT absolute (Codex diff r1): a delivery burst after
 /// a scheduler stall stamps old audio "now", so audio queued across such a stall lands after
@@ -42,7 +42,9 @@ public sealed class CaptureRingBuffer
 
     private readonly object _lock = new();
     private readonly long _ticksPerSecond;
-    private readonly int _capacityBytes;
+    private int _bytesPerSecond = CaptureFormatConverter.TargetBytesPerMillisecond * 1000;
+    private int _frameBytes = sizeof(short);
+    private long _capacityBytes;
     private readonly Queue<Chunk> _chunks = new();
     private long _totalBytes;
     private long _nextSequence;
@@ -53,19 +55,19 @@ public sealed class CaptureRingBuffer
     /// <param name="ticksPerSecond">Timestamp frequency — <c>Stopwatch.Frequency</c> in
     /// production; injected so the cut math is testable with a fake clock.</param>
     /// <param name="capacityBytes">Override for tests; defaults to <see cref="CapacitySeconds"/>
-    /// of target-format audio.</param>
+    /// of 16 kHz mono 16-bit audio, the format until <see cref="Reset"/>.</param>
     public CaptureRingBuffer(long ticksPerSecond, int? capacityBytes = null)
     {
         _ticksPerSecond = ticksPerSecond;
         _capacityBytes = capacityBytes
-            ?? CapacitySeconds * CaptureFormatConverter.TargetBytesPerMillisecond * 1000;
+            ?? (long)CapacitySeconds * _bytesPerSecond;
     }
 
     /// <summary>Monotonic count of appended chunks — diagnostics only.</summary>
     public long AppendedChunkCount { get { lock (_lock) return _nextSequence; } }
 
     /// <summary>
-    /// Append a converted chunk (called on the capture thread). Always enters the ring — constant
+    /// Append a raw chunk of whole frames (called on the capture thread). Always enters the ring — constant
     /// memory, no mode branches — and is additionally delivered to the live sink when one is
     /// attached. A throwing sink propagates to the caller (the standing service's handler owns
     /// the catch); the chunk is already in the ring at that point.
@@ -74,18 +76,18 @@ public sealed class CaptureRingBuffer
     {
         if (chunk.Length == 0) return;
 
-        // A single chunk larger than the whole ring would survive eviction (the loop keeps at
-        // least one entry), silently breaking the "capacity is the hard ceiling" guarantee the
-        // privacy wording stands on (Codex diff r2). Cannot occur with real WASAPI buffer sizes;
-        // enforced anyway — keep the NEWEST tail, sample-aligned.
-        if (chunk.Length > _capacityBytes)
-        {
-            var keep = _capacityBytes & ~1;
-            chunk = chunk[^keep..];
-        }
-
         lock (_lock)
         {
+            // A single chunk larger than the whole ring would survive eviction (the loop keeps at
+            // least one entry), silently breaking the "capacity is the hard ceiling" guarantee the
+            // privacy wording stands on (Codex diff r2). Cannot occur with real WASAPI buffer sizes;
+            // enforced anyway — keep the NEWEST tail, frame-aligned.
+            if (chunk.Length > _capacityBytes)
+            {
+                var keep = (int)WholeFrames(_capacityBytes);
+                chunk = chunk[^keep..];
+            }
+
             _chunks.Enqueue(new Chunk(_nextSequence++, timestamp, chunk));
             _totalBytes += chunk.Length;
             while (_totalBytes > _capacityBytes && _chunks.Count > 1)
@@ -126,11 +128,9 @@ public sealed class CaptureRingBuffer
                 var startTimestamp = chunk.EndTimestamp - BytesToTicks(data.Length);
                 if (startTimestamp < cutTimestamp)
                 {
-                    // Boundary chunk: trim everything older than the cut, sample-aligned.
-                    var skipMs = TicksToMs(cutTimestamp - startTimestamp);
-                    skipBytes = (int)Math.Clamp(
-                        (long)(skipMs * CaptureFormatConverter.TargetBytesPerMillisecond) & ~1L,
-                        0, data.Length);
+                    // Boundary chunk: trim everything older than the cut, frame-aligned.
+                    var skip = (double)(cutTimestamp - startTimestamp) * _bytesPerSecond / _ticksPerSecond;
+                    skipBytes = (int)Math.Clamp(WholeFrames((long)skip), 0, data.Length);
                 }
                 else if (first)
                 {
@@ -161,6 +161,20 @@ public sealed class CaptureRingBuffer
         lock (_lock) _sink = null;
     }
 
+    /// <summary>Clear, and switch to a new capture format; throws under an attached sink, which converts from the old one.</summary>
+    public void Reset(int bytesPerSecond, int frameBytes)
+    {
+        lock (_lock)
+        {
+            if (_sink != null)
+                throw new InvalidOperationException("The capture ring cannot change format under an attached sink.");
+            Clear();
+            _bytesPerSecond = bytesPerSecond;
+            _frameBytes = frameBytes;
+            _capacityBytes = (long)CapacitySeconds * bytesPerSecond;
+        }
+    }
+
     /// <summary>Drop all retained audio (standing capture stopped/rebuilt — stale audio from a
     /// previous device must not linger in RAM, and a later cut could never legally reach it
     /// anyway). Keeps the sequence counter monotonic.</summary>
@@ -173,8 +187,8 @@ public sealed class CaptureRingBuffer
         }
     }
 
-    private long BytesToTicks(int bytes) =>
-        (long)((double)bytes / CaptureFormatConverter.TargetBytesPerMillisecond / 1000.0 * _ticksPerSecond);
+    private long BytesToTicks(int bytes) => (long)((double)bytes * _ticksPerSecond / _bytesPerSecond);
 
-    private double TicksToMs(long ticks) => ticks * 1000.0 / _ticksPerSecond;
+    // Modulo, not a bit mask: 24-bit frames are 3 or 6 bytes.
+    private long WholeFrames(long bytes) => bytes - bytes % _frameBytes;
 }

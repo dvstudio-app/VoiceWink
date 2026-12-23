@@ -14,6 +14,9 @@ public enum SpeechModelNotReadyReason
 
     /// <summary>Its on-demand download failed on the network or the model source (TRN-118.1).</summary>
     DownloadFailed,
+
+    /// <summary>Another model was loaded between a file job's prepare and its decode (TRN-118).</summary>
+    ModelChanged,
 }
 
 /// <summary>The selected local speech model cannot serve this dictation; Message is the app-authored pill sentence (TRN-109).</summary>
@@ -23,6 +26,7 @@ public sealed class SpeechModelNotReadyException : InvalidOperationException
     internal const string NotLoadedMessage = "Model couldn't load — download it again on Models";
     internal const string AppRuleUnknownMessage = "Couldn't identify the app — pick a model in Retry";
     internal const string DownloadFailedMessage = "Speech model download failed — check your connection";
+    internal const string ModelChangedMessage = "Speech model changed — try again";
 
     public SpeechModelNotReadyException(SpeechModelNotReadyReason reason, Exception? inner = null)
         : base(reason switch
@@ -30,6 +34,7 @@ public sealed class SpeechModelNotReadyException : InvalidOperationException
             SpeechModelNotReadyReason.DownloadCancelled => DownloadCancelledMessage,
             SpeechModelNotReadyReason.AppRuleUnknown => AppRuleUnknownMessage,
             SpeechModelNotReadyReason.DownloadFailed => DownloadFailedMessage,
+            SpeechModelNotReadyReason.ModelChanged => ModelChangedMessage,
             _ => NotLoadedMessage,
         }, inner)
         => Reason = reason;

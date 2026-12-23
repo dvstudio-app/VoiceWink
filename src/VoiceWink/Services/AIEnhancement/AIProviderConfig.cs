@@ -123,6 +123,12 @@ public class AIProviderConfig
     /// lines. Set beside <see cref="ReplyWindows"/>.</summary>
     internal Helpers.LocalReplyProgress? ReplyProgress { get; set; }
 
+    /// <summary>TRN-115: a file transcript that does not fit the model must fail, never be cut without a word; false leaves every request as it was.</summary>
+    internal bool RefuseIfTooLong { get; set; }
+
+    /// <summary>PRV-7: the live Local only switch, read before every send to a Local server; null reads as off.</summary>
+    internal Func<bool>? LocalOnly { get; init; }
+
     public string GetBaseUrl()
     {
         // User-configured base URL takes priority (supports Azure OpenAI, proxies, self-hosted)

@@ -50,6 +50,12 @@ internal static class MiniRecorderTimings
     /// <summary>HKY-11: the "Cancelled" pill after a recording is cancelled — a confirmation, not news.</summary>
     public const int CancelledSeconds = 2;
 
+    /// <summary>PILL-14: the pill after a recording under half a second is discarded.</summary>
+    public const double TooShortSeconds = 1.5;
+
+    /// <summary>PILL-12: how long a transcription or rewrite runs before the pill shows its clock.</summary>
+    public const int LongWaitSeconds = 5;
+
     /// <summary>
     /// The post-finish dismiss deadline for a pill of the given tone, or <c>null</c> for NO
     /// deadline. Error (red) → <c>null</c>: never auto-dismisses (ERR-PERSIST — cleared only by an

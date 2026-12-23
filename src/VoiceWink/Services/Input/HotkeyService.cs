@@ -293,6 +293,9 @@ public sealed class HotkeyService : IDisposable
     /// </summary>
     internal Func<KeyCode, bool> KeyDownProbe { get; set; } = DefaultIsKeyPhysicallyDown;
 
+    /// <summary>ONB-17: lets presses through while setup's hotkey check is on screen.</summary>
+    internal HotkeyCheckPassThrough CheckPassThrough { get; } = new();
+
     /// <summary>True if the most recent stop was triggered by push-to-talk (long press release).</summary>
     public bool WasPushToTalk { get; private set; }
 
@@ -1332,6 +1335,8 @@ public sealed class HotkeyService : IDisposable
             return true; // repeat of a suppressed dedicated press — inert until release
         }
 
+        if (CheckPassThrough.OnDown(keyCode, _isHandsFreeMode, KeyDownProbe)) return false;
+
         // ONE volatile read of the binding snapshot for this whole decision (HKY-3). Re-reading
         // per branch could straddle a ReloadHotkeys and classify one press against two different
         // configurations.
@@ -1644,6 +1649,8 @@ public sealed class HotkeyService : IDisposable
 
         // HKY-11: its repeats were swallowed, so its up is too — even for a combo, whose idle up passes.
         if (releasedCancelledKey) return true;
+
+        if (CheckPassThrough.OnUp(keyCode)) return false;
 
         var config = _config;
 

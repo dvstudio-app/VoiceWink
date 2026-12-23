@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Serilog;
+using VoiceWink.Controls;
 using VoiceWink.Helpers;
 using VoiceWink.Models;
 using VoiceWink.Models.Enums;
@@ -32,6 +33,7 @@ public sealed class ModelsPage : Page
     private SpeedRatingsNotice.Tracker? _speedNotice;
     private StackPanel? _cloudProviderList;
     private ComboBox? _languageCombo;
+    private MyLanguagesEditor? _myLanguages;
     private TextBlock? _gpuAdvisory;
     private TextBlock? _gpuStatus;
     private readonly Action _onGpuSelfTestChanged;
@@ -42,7 +44,8 @@ public sealed class ModelsPage : Page
     private TextBlock? _languageNote;
     private readonly EnhancementViewModel _enhancement;
 
-    public ModelsPage(EnhancementViewModel enhancement)
+    /// <param name="openLanguages">Open at the language drop-down with its list open (UI-55).</param>
+    public ModelsPage(EnhancementViewModel enhancement, bool openLanguages = false)
     {
         RequestedTheme = AppTheme.ElementTheme;
         Background = AppTheme.Brush(AppTheme.ContentBg);
@@ -51,6 +54,7 @@ public sealed class ModelsPage : Page
         _speedNotice = _viewModel.CreateSpeedNotice();
         _apiKeyManager = App.Services.GetRequiredService<ApiKeyManager>();
         BuildUI();
+        if (openLanguages) AppTheme.ScrollToOnLoad(this, () => _languageCombo!, () => AppTheme.OpenPicker(_languageCombo!));
         // UI-12: the GPU row's status line follows the self-test as it runs — raised on the
         // warm-up's thread, so hop to the dispatcher and honour the unload fence like every
         // other queued rebuild here.
@@ -158,6 +162,14 @@ public sealed class ModelsPage : Page
         // ── Cloud Providers section ─────────────────────────────────
         var cloudSection = AppTheme.CreateSectionHeader("Cloud Providers");
         var cloudRoute = CreateSectionRouteLine("Audio is sent to the provider you choose.");
+        // UI-56: once for the section, because each provider's own header row is full.
+        var cloudIntro = new FlowPanel
+        {
+            HorizontalSpacing = 12,
+            Margin = cloudRoute.Margin,
+            Children = { cloudRoute, AppTheme.CreateKeyGuideLink(12) },
+        };
+        cloudRoute.Margin = default;
         _cloudProviderList = new StackPanel { Spacing = 16 };
 
         var root = new StackPanel
@@ -174,7 +186,7 @@ public sealed class ModelsPage : Page
                 gpuCard,
                 _modelList,
                 cloudSection,
-                cloudRoute,
+                cloudIntro,
                 _cloudProviderList
             }
         };
@@ -316,8 +328,8 @@ public sealed class ModelsPage : Page
             RefreshGpuAdvisory);
 
     /// <summary>
-    /// Builds the language selection card with human-readable display names,
-    /// sorted alphabetically with "Auto-detect" pinned first.
+    /// Builds the language selection card: <see cref="LanguagePickerRows"/>, and under it the
+    /// "My languages" pickers while that row is chosen (LNG-1).
     /// Each ComboBoxItem stores the ISO code as its Tag for lossless round-tripping.
     /// </summary>
     private Border BuildLanguageCombo()
@@ -331,44 +343,25 @@ public sealed class ModelsPage : Page
         var combo = _languageCombo;
         AppTheme.AllowParentScroll(combo);
 
-        // "Auto-detect" always first
-        var autoItem = new ComboBoxItem
-        {
-            Content = "Auto-detect",
-            Tag = "auto"
-        };
-        combo.Items.Add(autoItem);
-
-        // All other languages sorted alphabetically by display name
-        var sorted = ModelManagementViewModel.SupportedLanguages
-            .Where(c => c != "auto")
-            .OrderBy(c => ModelManagementViewModel.GetLanguageDisplayName(c),
-                     StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        foreach (var isoCode in sorted)
-        {
-            combo.Items.Add(new ComboBoxItem
-            {
-                Content = ModelManagementViewModel.GetLanguageDisplayName(isoCode),
-                Tag = isoCode
-            });
-        }
-
-        // Select the current value by matching Tag
-        foreach (ComboBoxItem item in combo.Items)
-        {
-            if (item.Tag is string tag && tag == _viewModel.SelectedLanguage)
-            {
-                combo.SelectedItem = item;
-                break;
-            }
-        }
+        _myLanguages = new MyLanguagesEditor(_viewModel.SetMyLanguages);
+        LanguagePickerRows.Fill(combo, LanguagePickerRows.ForModelsPage(_viewModel.SelectedLanguage),
+            LanguageSet.IsSet(_viewModel.SelectedLanguage) ? LanguagePickerRows.MyLanguagesTag : _viewModel.SelectedLanguage);
+        if (LanguageSet.IsSet(_viewModel.SelectedLanguage)) _myLanguages.Show(_viewModel.SelectedLanguage);
 
         combo.SelectionChanged += (s, e) =>
         {
-            if (combo.SelectedItem is ComboBoxItem selected && selected.Tag is string isoCode)
-                _viewModel.SelectedLanguage = isoCode;
+            if ((combo.SelectedItem as ComboBoxItem)?.Tag is not string code) return;
+            if (code != LanguagePickerRows.MyLanguagesTag)
+            {
+                _myLanguages.View.Visibility = Visibility.Collapsed;
+                _viewModel.SelectedLanguage = code;
+                return;
+            }
+            // The remembered list comes back; with none yet, the pickers start from the language in use.
+            if (!LanguageSet.IsSet(_viewModel.SelectedLanguage) && _viewModel.MyLanguages is { Length: > 0 } remembered)
+                _viewModel.SelectedLanguage = remembered;
+            _myLanguages.Show(_viewModel.SelectedLanguage);
+            _viewModel.SelectedLanguage = _myLanguages.Value; // an imported code the pickers cannot show gives way to what they show
         };
 
         var titleBlock = new TextBlock
@@ -409,6 +402,7 @@ public sealed class ModelsPage : Page
 
         var stack = new StackPanel();
         stack.Children.Add(grid);
+        stack.Children.Add(_myLanguages.View);
         stack.Children.Add(_languageNote);
         UpdateLanguageNote();
 
@@ -436,14 +430,12 @@ public sealed class ModelsPage : Page
     {
         if (_languageNote is null) return;
 
-        // IsSameModel, not bare string equality: a persisted Parakeet selection may carry the
-        // pre-flip spelling, and losing this lookup silently suppresses the language-constraint
-        // note for exactly the users who most need it (self-review, config lens).
-        var model = PredefinedModels.Models.FirstOrDefault(
-            m => ModelDiskReconciliation.IsSameModel(m.Name, _viewModel.SelectedModelName));
-        var note = ModelLanguageSupport.ComposeLanguageNote(model, _viewModel.SelectedLanguage);
+        var model = EffectiveTranscriptionLanguage.Find(_viewModel.SelectedModelName);
+        var note = ModelLanguageSupport.ComposeModelsPageNote(model, _viewModel.SelectedLanguage);
 
         _languageNote.Text = note ?? "";
+        _languageNote.Foreground = AppTheme.Brush(
+            EffectiveTranscriptionLanguage.For(model, _viewModel.SelectedLanguage).Diverges ? AppTheme.WarningText : AppTheme.SubtleText);
         _languageNote.Visibility = note is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
@@ -466,13 +458,13 @@ public sealed class ModelsPage : Page
         Visibility = Visibility.Collapsed,
     };
 
-    /// <summary>UI-58: where the selected speech model sends audio; null while it cannot run (not downloaded, no key, no model).</summary>
+    /// <summary>UI-58: where the selected speech model sends audio; null while it cannot run (not downloaded, no key, no model, blocked by Local only).</summary>
     private DataRouteTag.Route? CurrentSpeechRoute()
     {
         if (_viewModel.Models.FirstOrDefault(m => m.IsSelected) is { } local)
             return local.IsDownloaded && local.UnavailableReason.Length == 0 ? DataRouteTag.Route.ThisPc : null;
         var selectedName = CloudModels.Canonicalize(_viewModel.SelectedModelName);
-        return CloudModels.Models.FirstOrDefault(m => m.Name == selectedName) is { } cloud
+        return !_enhancement.LocalOnly && CloudModels.Models.FirstOrDefault(m => m.Name == selectedName) is { } cloud
                && _apiKeyManager.HasApiKey(cloud.Provider.ToString().ToLowerInvariant())
             ? new DataRouteTag.Route(cloud.Provider.ToString())
             : null;
@@ -532,7 +524,6 @@ public sealed class ModelsPage : Page
 
         _activeModelSize = new TextBlock
         {
-            Text = modelSize,
             FontSize = 12,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
             // TRN-7: the subtitle gained the star pair, so it is now long enough to reach the
@@ -545,6 +536,8 @@ public sealed class ModelsPage : Page
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 2, 0, 0)
         };
+
+        SetRatingText(_activeModelSize, modelSize);
 
         _activeRouteTag = CreateRouteTagText();
         var textPanel = new StackPanel
@@ -632,9 +625,13 @@ public sealed class ModelsPage : Page
                 });
             }
 
+            var parakeetAvailable = _viewModel.Models.FirstOrDefault(m => ModelDiskReconciliation.IsSameModel(m.Name, DefaultLocalModel.ParakeetName))
+                is { UnavailableReason.Length: 0 };
+            var recommended = DefaultLocalModel.Resolve(parakeetAvailable, _viewModel.SelectedLanguage);
             foreach (var model in _viewModel.Models)
             {
-                _modelList.Children.Add(CreateModelCard(model, compute, speeds));
+                _modelList.Children.Add(CreateModelCard(model, compute, speeds,
+                    isRecommended: ModelDiskReconciliation.IsSameModel(model.Name, recommended)));
             }
 
             // Update the active model status card — check local models first, then cloud
@@ -644,10 +641,10 @@ public sealed class ModelsPage : Page
                 if (_activeModelName != null)
                     _activeModelName.Text = activeModel.DisplayName;
                 if (_activeModelSize != null)
-                    _activeModelSize.Text = ComposeActiveModelSubtitle(
+                    SetRatingText(_activeModelSize, ComposeActiveModelSubtitle(
                         activeModel.FileSizeDisplay,
                         GetRatingStarsLabel(activeModel.Name, compute, speeds),
-                        GetLanguageSupportLabel(activeModel.Name));
+                        GetLanguageSupportLabel(activeModel.Name)));
             }
             else
             {
@@ -661,10 +658,10 @@ public sealed class ModelsPage : Page
                     if (_activeModelName != null)
                         _activeModelName.Text = cloudModel.DisplayName;
                     if (_activeModelSize != null)
-                        _activeModelSize.Text = ComposeActiveModelSubtitle(
+                        SetRatingText(_activeModelSize, ComposeActiveModelSubtitle(
                             cloudModel.Provider.ToString(),
                             GetRatingStarsLabel(cloudModel.Name, compute, speeds),
-                            GetLanguageSupportLabel(cloudModel.Name));
+                            GetLanguageSupportLabel(cloudModel.Name)));
                 }
                 else
                 {
@@ -673,10 +670,8 @@ public sealed class ModelsPage : Page
                     if (_activeModelName != null)
                         _activeModelName.Text = "No model selected";
                     if (_activeModelSize != null)
-                        _activeModelSize.Text = UnusableModelSelection.RecommendationLine(
-                            _viewModel.Models.FirstOrDefault(m => ModelDiskReconciliation.IsSameModel(m.Name, DefaultLocalModel.ParakeetName))
-                                is { UnavailableReason.Length: 0 },
-                            _viewModel.SelectedLanguage);
+                        SetRatingText(_activeModelSize, UnusableModelSelection.RecommendationLine(
+                            parakeetAvailable, _viewModel.SelectedLanguage));
                 }
             }
             RefreshRouteTag();
@@ -684,9 +679,14 @@ public sealed class ModelsPage : Page
             // Sync language combo with ViewModel (may have changed on model select)
             if (_languageCombo != null)
             {
+                // LNG-1: the "My languages" pickers pass through one or no language while they are being filled.
+                var editing = _myLanguages?.View.Visibility == Visibility.Visible && _myLanguages.Value == _viewModel.SelectedLanguage;
+                var shown = editing || LanguageSet.IsSet(_viewModel.SelectedLanguage)
+                    ? LanguagePickerRows.MyLanguagesTag : _viewModel.SelectedLanguage;
+                if (shown == LanguagePickerRows.MyLanguagesTag && !editing) _myLanguages?.Show(_viewModel.SelectedLanguage);
                 foreach (ComboBoxItem item in _languageCombo.Items)
                 {
-                    if (item.Tag is string tag && tag == _viewModel.SelectedLanguage)
+                    if (item.Tag is string tag && tag == shown)
                     {
                         _languageCombo.SelectedItem = item;
                         break;
@@ -700,7 +700,7 @@ public sealed class ModelsPage : Page
     }
 
     private UIElement CreateModelCard(ModelItemViewModel model, LocalComputeSnapshot compute,
-        TranscriptionSpeedStore? speeds)
+        TranscriptionSpeedStore? speeds, bool isRecommended)
     {
         // A selected model still downloading is not in use yet (Express setup selects it before the
         // download ends), so it is shown as a download until it is installed.
@@ -748,40 +748,36 @@ public sealed class ModelsPage : Page
         // The colour carries the meaning; the tooltip says it.
         ToolTipService.SetToolTip(iconBorder, AppTheme.ModelStatusTooltip(isActive, model.IsDownloaded));
 
-        var nameBlock = new TextBlock
+        // One wrapping block, as on the AI page: a narrow window wraps the size and the tag instead of cutting them off.
+        var title = new TextBlock
         {
-            Text = model.DisplayName,
             FontSize = 14,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
-            VerticalAlignment = VerticalAlignment.Center
+            TextWrapping = TextWrapping.Wrap
         };
-
-        var sizeBlock = new TextBlock
+        title.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = model.DisplayName });
+        title.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
         {
-            Text = model.FileSizeDisplay,
+            Text = $"  {model.FileSizeDisplay.Replace(' ', '\u00A0')}",
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.SubtleText),
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(8, 0, 0, 0)
-        };
-
-        var nameRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Children = { nameBlock, sizeBlock }
-        };
+            FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText)
+        });
+        // TRN-116: never on a row whose engine cannot run here (no Whisper build fits this processor).
+        if (isRecommended && model.UnavailableReason.Length == 0)
+            title.Inlines.Add(AppTheme.CreateBestForThisPcTag());
 
         // Description based on model type
         var description = GetModelDescription(model.Name, compute, speeds);
         var descBlock = new TextBlock
         {
-            Text = description,
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 2, 0, 0)
         };
+        SetRatingText(descBlock, description);
         // Where this row's speed star came from: this PC's speed check, or an estimate for it.
         if (ModelRatings.Find(model.Name) is { } rating
             && ModelRatings.SpeedTooltip(ModelRatings.Rate(rating, compute, speeds ?? TranscriptionSpeedStore.Current,
@@ -794,7 +790,7 @@ public sealed class ModelsPage : Page
         {
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(12, 0, 0, 0),
-            Children = { nameRow, descBlock }
+            Children = { title, descBlock }
         };
         if (model.UnavailableReason.Length > 0)
         {
@@ -808,12 +804,12 @@ public sealed class ModelsPage : Page
             });
         }
 
-        var leftPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { iconBorder, textPanel }
-        };
+        var leftPanel = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        leftPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        leftPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(textPanel, 1);
+        leftPanel.Children.Add(iconBorder);
+        leftPanel.Children.Add(textPanel);
 
         // ── Right side: actions ───────────────────────────────────────
         var rightPanel = new StackPanel
@@ -916,7 +912,7 @@ public sealed class ModelsPage : Page
         // removed the same day the flip merged.
 
         // ── Assemble card grid ────────────────────────────────────────
-        var grid = new Grid();
+        var grid = new Grid { ColumnSpacing = 16 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetColumn(leftPanel, 0);
@@ -1064,7 +1060,7 @@ public sealed class ModelsPage : Page
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
             VerticalAlignment = VerticalAlignment.Center
-        };
+        }.AsHeading(3);
 
         var headerLeft = new StackPanel
         {
@@ -1408,7 +1404,8 @@ public sealed class ModelsPage : Page
                     }
                     statusIcon.Glyph = "\uE7BA"; // Warning
                     statusIcon.Foreground = AppTheme.Brush(AppTheme.WarningText);
-                    statusLabel.Text = "Could not validate — key saved";
+                    statusLabel.Text = check.Reason == Helpers.ApiKeyCheck.ReasonLocalOnly
+                        ? Helpers.LocalOnlyMode.KeySavedText : "Could not validate — key saved";
                     statusLabel.Foreground = AppTheme.Brush(AppTheme.WarningText);
                     RefreshRouteTag();
                 }
@@ -1498,12 +1495,13 @@ public sealed class ModelsPage : Page
         // Guidance line, mirroring the local rows' description style (owner 2026-07-31).
         var cloudDescBlock = new TextBlock
         {
-            Text = GetCloudModelDescription(model.Name),
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 2, 0, 0)
         };
+
+        SetRatingText(cloudDescBlock, GetCloudModelDescription(model.Name));
 
         var cloudTextPanel = new StackPanel
         {
@@ -1645,6 +1643,13 @@ public sealed class ModelsPage : Page
     internal static string? GetRatingStarsLabel(string modelName, LocalComputeSnapshot compute,
         TranscriptionSpeedStore? speeds = null) =>
         ModelRatings.StarsFor(modelName, compute, speeds);
+
+    /// <summary>A11Y-5: the stars on screen, "4 of 5" to a screen reader.</summary>
+    private static void SetRatingText(TextBlock target, string text)
+    {
+        target.Text = text;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(target, ModelRatings.Spoken(text));
+    }
 
     internal static string GetModelDescription(string modelName) =>
         GetModelDescription(modelName, LocalComputeSnapshot.Current);

@@ -11,7 +11,7 @@ namespace VoiceWink.Models;
 /// <c>DefaultPromptsReseed</c> matches a persisted default across versions to overwrite
 /// its CONTENT when the shipped default changes. Editing a template's TEXT here now
 /// reaches EXISTING installs on the next launch (the re-seed overwrites the matched
-/// record) — not only fresh installs / re-added templates as before. Keys are immutable:
+/// record unless the user edited it, PRM-11) — not only fresh installs / re-added templates as before. Keys are immutable:
 /// renaming a key would orphan the persisted record; add a legacy alias instead.
 /// </summary>
 public static class PromptTemplates
@@ -27,17 +27,10 @@ public static class PromptTemplates
     /// because bullets parse better than a run-on sentence, not the vocabulary.</para>
     /// <para>Declared once here so a future template cannot invent its own heading;
     /// <c>PromptTemplatesTests</c> asserts every prompt-bearing template uses exactly this.</para>
-    /// <para><b>Reach, stated honestly:</b> the reshape lands on the five templates in
-    /// <see cref="All"/>, because that is the only list <c>DefaultPromptsReseed</c> iterates. A
-    /// user who ALREADY added a translation keeps its pre-2026-08-02 one-paragraph wording
-    /// permanently — the reseed never sees the key, and <c>EnhancementViewModel.AddFromTemplate</c>
-    /// refuses to re-add a template whose <c>SeedKey</c> is already present. Only the CONTENT is
-    /// unaffected (the rules are identical either way), so this is a cosmetic split, not a
-    /// behavioural one. Reseeding <see cref="Extended"/> instead would be WORSE: an absent
-    /// translation is an unknown key, so <c>DefaultsManifest.Decide</c> would return Add and push
-    /// three translation prompts onto every user who never wanted them. Closing the split properly
-    /// needs an overwrite-only-if-present migration — a deliberate change, not a side effect of a
-    /// formatting pass (Codex diff review, 2026-08-02).</para>
+    /// <para><b>Reach:</b> <c>DefaultPromptsReseed</c> iterates <see cref="All"/> only. A translation
+    /// added earlier keeps its own wording until its language is changed (ENH-14). Never reseed
+    /// <see cref="Extended"/>: an absent translation is an unknown key, so it would be added for
+    /// every user who never wanted one.</para>
     /// </summary>
     internal const string HowHeading = "# How";
 
@@ -73,7 +66,7 @@ public static class PromptTemplates
     /// <summary>Default templates shown in the "Add from Template" dialog (excludes translations).</summary>
     public static TemplatePrompt[] All => [ImproveAccuracy, Assistant, Chat, Email, CodingAgent, GenerateImage];
 
-    /// <summary>All templates including translations — shown when the user searches or expands.</summary>
+    /// <summary>Every template a stored <c>SeedKey</c> can name, the three retired translations included; "Reset to default" reads it.</summary>
     public static TemplatePrompt[] Extended => [ImproveAccuracy, Assistant, Chat, Email, CodingAgent, GenerateImage, TranslateDutch, TranslateChinese, TranslateEnglish];
 
     public static readonly TemplatePrompt ImproveAccuracy = new()
@@ -118,7 +111,8 @@ public static class PromptTemplates
             - If it's a question meant for the recipient, keep it a question — don't answer it.
             """,
         Icon = "E8BD",    // chat bubbles
-        Description = "Casual chat-style formatting"
+        Description = "Casual chat-style formatting",
+        DefaultTriggerWords = ["format as a chat message"]
     };
 
     public static readonly TemplatePrompt Email = new()
@@ -146,7 +140,8 @@ public static class PromptTemplates
             - Never invent names, facts, or details. When a greeting or closing is warranted but no name was dictated, write it without names.
             """,
         Icon = "E715",    // envelope
-        Description = "Professional e-mail formatting"
+        Description = "Professional e-mail formatting",
+        DefaultTriggerWords = ["format as an email", "format as an e-mail"]
     };
 
     public static readonly TemplatePrompt CodingAgent = new()
@@ -164,7 +159,8 @@ public static class PromptTemplates
             - If it's a question or a request meant for the agent, keep it as one — never answer it or write the code yourself.
             """,
         Icon = "E943",    // code
-        Description = "Instruction for a coding agent"
+        Description = "Instruction for a coding agent",
+        DefaultTriggerWords = ["format as a coding prompt"]
     };
 
     public static readonly TemplatePrompt GenerateImage = new()
@@ -183,6 +179,16 @@ public static class PromptTemplates
         AskImageSize = true
     };
 
+    /// <summary>The picker's one translation entry; its text is written when the user has named a language (ENH-14).</summary>
+    public static readonly TemplatePrompt Translation = new()
+    {
+        Key = "translation",
+        Title = "Translation",
+        Icon = "E774",    // globe
+        Description = "Translates transcription to the language you enter"
+    };
+
+    // Retired from the picker (ENH-14); cards added from them carry these keys.
     public static readonly TemplatePrompt TranslateDutch = new()
     {
         Key = "translate-dutch",
@@ -217,6 +223,7 @@ public static class PromptTemplates
     /// Shared translation rules — questions and requests are translated, never
     /// answered (the same failure class as the cleanup incidents: small models
     /// otherwise answer a question-shaped transcript in the target language).
+    /// The text is what makes a card a translation: on a rewording, add the old one to <c>TranslationPrompt</c> (ENH-14).
     /// </summary>
     internal static string TranslationText(string language) => $"""
         Translate the transcript to {language}.

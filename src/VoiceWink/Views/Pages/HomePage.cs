@@ -5,11 +5,13 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Serilog;
 using VoiceWink.Helpers;
 using VoiceWink.Services.Licensing;
 using VoiceWink.ViewModels;
+using VoiceWink.Views.Dialogs;
 
 namespace VoiceWink.Views.Pages;
 
@@ -37,7 +39,13 @@ public sealed class HomePage : Page
     private readonly Services.System.AppRestartService _restart;
     private readonly TextBlock _transcriptionBlock;
     private readonly Button _copyButton;
+    private readonly Button _correctButton;
+    private string? _selectedText;
     private readonly PropertyChangedEventHandler _vmPropertyChanged;
+    private bool _vmAttached;
+    // REL-68: the three facts about the last take, and what can be done while it is unresolved.
+    private readonly TextBlock _takeFacts;
+    private readonly StackPanel _takeActions;
 
     /// <summary>What the last-transcription card says before anything is dictated. It names no way
     /// to record: the hotkey line under the mic is that.</summary>
@@ -95,13 +103,32 @@ public sealed class HomePage : Page
     private readonly TextBlock _speechCutText;
     private bool _speechCutsAttached;
 
-    // REL-67: shown on the start after a session ended without a clean exit, until dismissed.
+    // REL-67/REL-76: shown on the start after VoiceWink crashed or hung, until dismissed.
     private readonly Helpers.UnexpectedExitMarker _unexpectedExit;
+    private readonly Func<string, Task<bool>> _copy;
     private readonly Border _unexpectedExitNotice;
-    private const string UnexpectedExitText = "VoiceWink closed unexpectedly.";
+    private const string UnexpectedExitText = "VoiceWink stopped working last time.";
     private const string UnexpectedExitAction = "Report a problem";
     private const string UnexpectedExitDismiss = "Dismiss";
-    private const string UnexpectedExitReportSubject = "VoiceWink closed unexpectedly";
+    private const string UnexpectedExitReportSubject = "VoiceWink stopped working";
+
+    // ENH-49: one line about AI enhancement for a user who dictates without it.
+    private readonly AiRewritingHint _aiHint;
+    private readonly Border _aiHintNotice;
+    private readonly TextBlock _aiHintText;
+
+    // APM-5: the one-time offer of App Mode's ready-made rules, and the rules its line names now.
+    private readonly Services.AppMode.AppRulesOffer _appRules;
+    private readonly Border _appRulesNotice;
+    private readonly TextBlock _appRulesText;
+    private string[] _offeredRules = [];
+
+    // UI-55: speech model, language, microphone and AI, each a chip that opens its picker.
+    private static readonly string[] ChipGlyphs = ["\uE8F1", "\uE774", "\uE720", "\uE945"];
+    private readonly Func<NextDictationChip[]> _readNextDictation;
+    private readonly Controls.FlowPanel _chipRow;
+    private readonly List<(Button Button, TextBlock Text)> _chips = [];
+    private NextDictationChip[] _nextDictation = [];
 
     // Spacing, top to bottom, as the owner tuned it on a local build (2026-10-14): more air above the
     // mic and between the status and the hotkey line, less between the hotkey line and the last
@@ -111,18 +138,24 @@ public sealed class HomePage : Page
     private const double MicGapAbove = 28;
     private const double MicGapBelow = 12;
     private const double StatusGapBelow = 22;
-    private const double HotkeyGapBelow = 24;
+    private const double HotkeyGapBelow = 14;
+    private const double ChipsGapBelow = 24;
 
     /// <param name="recordingHotkey">The recording hotkey's canonical binding ("RightControl",
     /// "Ctrl+Space"), read by the window when it builds the page — Home is rebuilt on every
     /// navigation, so a change made in Settings shows on return.</param>
-    public HomePage(StoreRatingPrompt storeRating, Services.Data.LifetimeMetricsService metrics,
+    internal HomePage(StoreRatingPrompt storeRating, Services.Data.LifetimeMetricsService metrics,
         Services.System.ClipboardService clipboard, string recordingHotkey,
         Services.Audio.SpeechCutTracker speechCuts, Func<Services.Audio.MicrophoneCheckRecorder> microphoneCheck,
         Services.DictationReadinessService readiness, Services.System.AppRestartService restart,
-        Helpers.UnexpectedExitMarker unexpectedExit)
+        Helpers.UnexpectedExitMarker unexpectedExit, Func<NextDictationChip[]> readNextDictation,
+        DictionaryViewModel dictionary, AiRewritingHint aiHint, Services.AppMode.AppRulesOffer appRules)
     {
+        _readNextDictation = readNextDictation;
+        _aiHint = aiHint;
+        _appRules = appRules;
         _unexpectedExit = unexpectedExit;
+        _copy = clipboard.SetClipboardAsync;
         _readiness = readiness;
         _restart = restart;
         _storeRating = storeRating;
@@ -144,7 +177,7 @@ public sealed class HomePage : Page
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 0, 0, TitleGapBelow)
-        };
+        }.AsHeading(1);
 
         // ── Time saved pill ──────────────────────────────────────────
         // A Button rather than a tapped Border, so it takes keyboard focus and Enter; its look is set
@@ -216,6 +249,16 @@ public sealed class HomePage : Page
         _speechCutNotice = BuildNotice(out _speechCutText, MicrophoneCheckText.CutNoticeAction,
             () => _ = OpenMicrophoneCheckAsync(), MicrophoneCheckText.CutNoticeHide, () => _speechCuts.Dismiss());
 
+        // ── AI enhancement line (ENH-49) ─────────────────────────────
+        _aiHintNotice = BuildNotice(out _aiHintText, AiRewritingHint.ExampleLink,
+            () => _ = OpenAiExampleAsync(), AiRewritingHint.HideLabel, HideAiHint, isTip: true);
+
+        // ── App Mode offer (APM-5) ───────────────────────────────────
+        _appRulesNotice = BuildNotice(out _appRulesText, Services.AppMode.AppRulesOffer.ActionLabel,
+            TurnOnAppRules, AiRewritingHint.HideLabel, HideAppRules, isTip: true,
+            actionName: Services.AppMode.AppRulesOffer.ActionName);
+        _appRulesNotice.Margin = new Thickness(0, LineGapBelow, 0, LineGapBelow);
+
         // ── Free-trial line (LNC-11) ─────────────────────────────────
         // Countdown / ended line + a link to the License page, whose Buy-primary panel carries
         // the transaction. Collapsed unless the trial is running or has ended with no key.
@@ -265,9 +308,6 @@ public sealed class HomePage : Page
         };
 
         // ── Record button (blue circle with microphone icon) ─────────
-        var normalBg = AppTheme.Brush(AppTheme.AccentBlue);
-        var hoverBg = AppTheme.Brush(AppTheme.AccentBlueHover);
-
         var micIcon = new FontIcon
         {
             Glyph = "",
@@ -278,22 +318,20 @@ public sealed class HomePage : Page
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        var recordButton = new Border
-        {
-            Width = 64,
-            Height = 64,
-            CornerRadius = new CornerRadius(32),
-            Background = normalBg,
-            Child = micIcon,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-
+        // A Button, so Tab and Space reach it (A11Y-8).
+        var recordButton = AppTheme.CreatePlainButton(micIcon, new Thickness(0), 32,
+            async (_, _) => await _viewModel.ToggleRecordAsync());
+        AppTheme.SetButtonPalette(recordButton, AppTheme.AccentBlue, AppTheme.AccentBlueHover, AppTheme.AccentBlueHover);
+        recordButton.Width = 64;
+        recordButton.Height = 64;
+        recordButton.HorizontalAlignment = HorizontalAlignment.Center;
+        recordButton.VerticalAlignment = VerticalAlignment.Center;
+        // Space only: the app's own Enter after a push-to-talk paste would start a new recording here.
+        KeyEventHandler ignoreEnter = (_, e) => e.Handled = e.Key == Windows.System.VirtualKey.Enter;
+        recordButton.PreviewKeyDown += ignoreEnter;
+        recordButton.PreviewKeyUp += ignoreEnter;
         AutomationProperties.SetName(recordButton, "Record");
         ToolTipService.SetToolTip(recordButton, "Click to start/stop recording");
-        recordButton.PointerEntered += (_, _) => recordButton.Background = hoverBg;
-        recordButton.PointerExited += (_, _) => recordButton.Background = normalBg;
-        recordButton.Tapped += async (_, _) => await _viewModel.ToggleRecordAsync();
 
         // Stack glow + button via a Grid so they overlap concentrically
         var buttonContainer = new Grid
@@ -359,6 +397,24 @@ public sealed class HomePage : Page
         ToolTipService.SetToolTip(hotkeyLine, HotkeyLineTooltip);
         AutomationProperties.SetHelpText(hotkeyLine, HotkeyLineTooltip);
 
+        // ── What the next dictation uses (UI-55) ─────────────────────
+        _chipRow = new Controls.FlowPanel
+        {
+            HorizontalSpacing = 8,
+            VerticalSpacing = 8,
+            CenterRows = true,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, ChipsGapBelow),
+        };
+        for (var i = 0; i < ChipGlyphs.Length; i++)
+        {
+            var index = i;
+            var chip = BuildChip(ChipGlyphs[i], () => App.MainWindowInstance?.NavigateToPicker(_nextDictation[index].Opens));
+            _chips.Add(chip);
+            _chipRow.Children.Add(chip.Button);
+        }
+        RefreshNextDictation();
+
         // ── Last Transcription section ───────────────────────────────
         var sectionHeader = AppTheme.CreateSectionHeader("Last Transcription");
         sectionHeader.HorizontalAlignment = HorizontalAlignment.Center;
@@ -370,9 +426,9 @@ public sealed class HomePage : Page
             TextAlignment = TextAlignment.Center,
             FontSize = 14,
             IsTextSelectionEnabled = true,
-            // Room on both sides for the copy button at the right edge, so centred text stays centred
-            // and never runs under it.
-            Margin = new Thickness(28, 0, 28, 0),
+            // Room on both sides for the two buttons at the right edge, so centred text stays centred
+            // and never runs under them.
+            Margin = new Thickness(52, 0, 52, 0),
         };
         // The copy button sits at the card's right edge, vertically centred (owner, 2026-10-14: copy
         // from Home as easily as from History) — History's own button, through the one shared helper.
@@ -384,14 +440,47 @@ public sealed class HomePage : Page
         _copyButton.HorizontalAlignment = HorizontalAlignment.Right;
         _copyButton.VerticalAlignment = VerticalAlignment.Center;
         _copyButton.Margin = new Thickness(0, 0, -12, 0);
+        // DCT-13: the last selection is kept, because a click elsewhere may drop it.
+        _transcriptionBlock.SelectionChanged += (_, _) =>
+        {
+            if (_transcriptionBlock.SelectedText.Length > 0) _selectedText = _transcriptionBlock.SelectedText;
+        };
+        _correctButton = AppTheme.CreateIconButton("\uE70F", CorrectWordDialog.TitleText, async (_, _) =>
+            await CorrectWordDialog.OpenAsync(XamlRoot,
+                DictationText.ForShown(_viewModel.LastDictation, _viewModel.LastTranscription ?? ""),
+                _selectedText, dictionary, clipboard.SetClipboardAsync));
+        _correctButton.HorizontalAlignment = HorizontalAlignment.Right;
+        _correctButton.Margin = new Thickness(0, 0, 12, 0);
         ShowLastTranscription();
 
         var transcriptionCard = AppTheme.CreateCard(new Grid
         {
-            Children = { _transcriptionBlock, _copyButton }
+            Children = { _transcriptionBlock, _correctButton, _copyButton }
         });
         transcriptionCard.MaxWidth = 560;
         transcriptionCard.HorizontalAlignment = HorizontalAlignment.Center;
+
+        _takeFacts = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 8, 0, 0),
+        };
+        _takeActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 16,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 6, 0, 0),
+            Children =
+            {
+                AppTheme.CreateActionLink("Retry", () => _ = _viewModel.RetryTakeAsync()),
+                AppTheme.CreateActionLink("Delete recording", () => _viewModel.ClearTake(_viewModel.Takes.Open?.Id)),
+            }
+        };
 
         // ── PropertyChanged handler ──────────────────────────────────
         _vmPropertyChanged = (_, e) =>
@@ -402,11 +491,22 @@ public sealed class HomePage : Page
                     RenderStatus();
                 else if (e.PropertyName == nameof(MainViewModel.LastTranscription))
                     ShowLastTranscription();
+                // A press without a usable model can end in another one being selected.
+                if (e.PropertyName == nameof(MainViewModel.RecordingState))
+                    RefreshNextDictation();
+                if (e.PropertyName is nameof(MainViewModel.LastTake) or nameof(MainViewModel.RecordingState)
+                    or nameof(MainViewModel.IsRetryAvailable))
+                    ShowLastTake();
             });
         };
         Loaded += (_, _) =>
         {
-            _viewModel.PropertyChanged += _vmPropertyChanged;
+            // A missed Unloaded would otherwise subscribe twice.
+            if (!_vmAttached)
+            {
+                _viewModel.PropertyChanged += _vmPropertyChanged;
+                _vmAttached = true;
+            }
             // LNC-11: re-read the trial line on every arrival (a key activated on the License page
             // hides it; a day rolled over on another page moves it) and keep it current while here.
             RefreshTrialLine();
@@ -432,16 +532,20 @@ public sealed class HomePage : Page
                 _speechCutsAttached = true;
             }
             RefreshSpeechCutNotice();
-            _unexpectedExitNotice.Visibility = _unexpectedExit.HasPendingNotice ? Visibility.Visible : Visibility.Collapsed;
+            RefreshUnexpectedExitNotice();
             if (!_readinessAttached)
             {
                 _readiness.Changed += OnReadinessChanged;
+                _readiness.MicrophonesRead += OnReadinessChanged;
                 _readinessAttached = true;
             }
+            RefreshNextDictation();
+            RefreshAppRules();
             _ = _readiness.RefreshAsync(includeMicrophone: true);
             // Refresh with current values in case they changed while on another page
             RenderStatus();
             ShowLastTranscription();
+            ShowLastTake();
         };
 
         // ── Hero layout ──────────────────────────────────────────────
@@ -459,16 +563,31 @@ public sealed class HomePage : Page
                 _speechCutNotice,
                 _trialPanel,
                 _downloadsCard.Element,
+                _aiHintNotice,
                 _storeRatingLink,
                 buttonContainer,
                 statusPanel,
                 hotkeyLine,
+                _chipRow,
                 sectionHeader,
-                transcriptionCard
+                transcriptionCard,
+                _takeFacts,
+                _takeActions,
+                // Last, so it never moves the last-dictation report out of view.
+                _appRulesNotice
             }
         };
 
         AppTheme.SetPageScrollContent(this, heroPanel);
+    }
+
+    private void ShowLastTake()
+    {
+        var take = _viewModel.LastTake;
+        _takeFacts.Text = take == null ? "" : "Last dictation. " + string.Join(" · ", take.Lines);
+        _takeFacts.Visibility = take == null ? Visibility.Collapsed : Visibility.Visible;
+        _takeActions.Visibility = _viewModel.RecordingState == Models.Enums.RecordingState.Idle && _viewModel.Takes.Open != null
+            ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ShowLastTranscription()
@@ -476,11 +595,74 @@ public sealed class HomePage : Page
         var text = _viewModel.LastTranscription;
         var hasText = !string.IsNullOrEmpty(text);
         _transcriptionBlock.Text = hasText ? text : NoTranscriptionText;
-        _transcriptionBlock.Foreground = AppTheme.Brush(hasText ? AppTheme.TextSecondary : AppTheme.DimText);
+        _transcriptionBlock.Foreground = AppTheme.Brush(hasText ? AppTheme.TextSecondary : AppTheme.SubtleText);
         _copyButton.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
+        _correctButton.Visibility = _copyButton.Visibility;
+        _selectedText = null;
     }
 
-    private void OnTrialTick(object? sender, object e) => RefreshTrialLine();
+    private void OnTrialTick(object? sender, object e)
+    {
+        RefreshTrialLine();
+        // UI-55: a finished download can change the model or switch AI on, and settings raise nothing.
+        RefreshNextDictation();
+        RefreshAppRules();
+        // REL-76: the crash lookup can end after Home is on screen.
+        RefreshUnexpectedExitNotice();
+    }
+
+    /// <summary>UI-55: fail-soft like the trial line, so a read that throws hides the row and never the page.</summary>
+    private void RefreshNextDictation()
+    {
+        try
+        {
+            _nextDictation = _readNextDictation();
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug(ex, "Home next-dictation row: a read failed — hiding the row");
+            _chipRow.Visibility = Visibility.Collapsed;
+            return;
+        }
+        for (var i = 0; i < _chips.Count; i++)
+        {
+            var (button, text) = _chips[i];
+            text.Text = _nextDictation[i].Text;
+            AutomationProperties.SetName(button, _nextDictation[i].Name);
+            AutomationProperties.SetHelpText(button, _nextDictation[i].Tooltip);
+            ToolTipService.SetToolTip(button, _nextDictation[i].Tooltip);
+        }
+        _chipRow.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>UI-55: a small icon, the value and a chevron. The value wraps, so nothing is trimmed when one chip is wider than the page.</summary>
+    private static (Button Button, TextBlock Text) BuildChip(string glyph, Action open)
+    {
+        var text = new TextBlock
+        {
+            FontSize = 13,
+            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var grid = new Grid { ColumnSpacing = 7 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Add(new FontIcon { Glyph = glyph, FontSize = 13, Foreground = AppTheme.Brush(AppTheme.SubtleText), VerticalAlignment = VerticalAlignment.Center }, 0);
+        Add(text, 1);
+        Add(new FontIcon { Glyph = "\uE76C", FontSize = 9, Foreground = AppTheme.Brush(AppTheme.SubtleText), VerticalAlignment = VerticalAlignment.Center }, 2);
+        var button = AppTheme.CreateCardButton(grid, (_, _) => open());
+        button.Padding = new Thickness(10, 5, 12, 5);
+        button.CornerRadius = new CornerRadius(14);
+        return (button, text);
+
+        void Add(FrameworkElement child, int column)
+        {
+            Grid.SetColumn(child, column);
+            grid.Children.Add(child);
+        }
+    }
 
     /// <summary>UI-53: while idle, what dictation still needs and its fix; otherwise the pipeline's own status.</summary>
     private void RenderStatus()
@@ -498,16 +680,18 @@ public sealed class HomePage : Page
         else _fixLink.Visibility = Visibility.Collapsed;
     }
 
-    /// <summary>Changed is raised on any thread; a page that left the tree drops it here.</summary>
+    /// <summary>Both events are raised on any thread; a page that left the tree drops them here.</summary>
     private void OnReadinessChanged() => DispatcherQueue.TryEnqueue(() =>
     {
         if (!IsLoaded)
         {
             _readiness.Changed -= OnReadinessChanged;
+            _readiness.MicrophonesRead -= OnReadinessChanged;
             _readinessAttached = false;
             return;
         }
         RenderStatus();
+        RefreshNextDictation();
     });
 
     private void OnFixClicked()
@@ -740,9 +924,11 @@ public sealed class HomePage : Page
     {
         var version = Interlocked.Increment(ref _timeSavedRefreshVersion);
         string? value;
+        var dictations = 0;
         try
         {
             var stats = await _metrics.GetAggregateStatsAsync();
+            dictations = stats.Total;
             value = TimeSavedEstimate.HomeValue(TimeSavedEstimate.Minutes(stats.TotalWords, stats.Total));
         }
         catch (Exception ex)
@@ -757,7 +943,90 @@ public sealed class HomePage : Page
             _timeSavedPill.Visibility = value is not null ? Visibility.Visible : Visibility.Collapsed;
             if (value is not null)
                 AutomationProperties.SetName(_timeSavedPill, $"{value} {TimeSavedEstimate.HomeLabel}. Open Metrics.");
+            RefreshAiHint(dictations);
         });
+    }
+
+    /// <summary>ENH-49: re-decided with the totals, so the line comes with the fifth dictation; a read that throws hides it, never the page.</summary>
+    private void RefreshAiHint(int dictations)
+    {
+        string? text;
+        try
+        {
+            text = _aiHint.TextFor(dictations);
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug(ex, "Home AI enhancement line: a read failed — hiding the line");
+            text = null;
+        }
+        _aiHintText.Text = text ?? "";
+        AutomationProperties.SetName(_aiHintNotice, text ?? "");
+        _aiHintNotice.Visibility = text is not null ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void HideAiHint()
+    {
+        _aiHint.Hide();
+        _aiHintNotice.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>APM-5: re-decided on every arrival and tick, so the line comes once AI can run; a read that throws hides it, never the page.</summary>
+    private void RefreshAppRules()
+    {
+        var text = "";
+        try
+        {
+            var due = _appRules.Due();
+            _offeredRules = due.Select(rule => rule.Id).ToArray();
+            if (due.Count > 0) text = Services.AppMode.AppRulesOffer.Line(due);
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug(ex, "Home App Mode line: a read failed — hiding the line");
+        }
+        _appRulesText.Text = text;
+        AutomationProperties.SetName(_appRulesNotice, text);
+        _appRulesNotice.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void TurnOnAppRules()
+    {
+        // The page's green "Active" cards are the confirmation; nothing turned on means the line was out of date.
+        if (_appRules.TurnOn(_offeredRules)) App.MainWindowInstance?.NavigateToPage("appmode");
+        else RefreshAppRules();
+    }
+
+    private void HideAppRules()
+    {
+        _appRules.Dismiss();
+        _appRulesNotice.Visibility = Visibility.Collapsed;
+    }
+
+    private async Task OpenAiExampleAsync()
+    {
+        try
+        {
+            var dialog = AppDialog.Create(AiRewritingHint.ExampleTitle, new StackPanel
+            {
+                Children =
+                {
+                    AppDialog.Label(AiRewritingHint.SpokenLabel),
+                    AppDialog.Body(AiRewritingHint.Spoken),
+                    new Border { Height = AppDialog.GroupSpacing },
+                    AppDialog.Label(AiRewritingHint.PastedLabel),
+                    AppDialog.Body(AiRewritingHint.Pasted),
+                },
+            }, AppDialog.CloseText, XamlRoot);
+            dialog.PrimaryButtonText = AiRewritingHint.OpenPage;
+            dialog.DefaultButton = ContentDialogButton.Primary;
+            if (await DialogLease.MainWindow.ShowAsync(dialog, "AI enhancement example") == ContentDialogResult.Primary)
+                App.MainWindowInstance?.NavigateToPage("enhancement");
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning(ex, "Could not show the AI enhancement example");
+        }
     }
 
     /// <summary>Changed is raised on the recording pipeline's thread; a page that left the tree drops it here.</summary>
@@ -790,19 +1059,19 @@ public sealed class HomePage : Page
             await Dialogs.MicrophoneCheckDialog.OpenAsync(root, _microphoneCheck);
     }
 
-    /// <summary>Home's amber notice: a warning icon, the text over an action link, and a hide button; collapsed until shown.</summary>
-    private static Border BuildNotice(out TextBlock text, string actionText, Action action, string hideLabel, Action hide)
+    /// <summary>Home's notice: an icon, the text over an action link, and a hide button; an amber warning, or blue for a tip. Collapsed until shown.</summary>
+    private static Border BuildNotice(out TextBlock text, string actionText, Action action, string hideLabel, Action hide, bool isTip = false, string? actionName = null)
     {
-        var warningBrush = AppTheme.Brush(AppTheme.WarningText);
+        var iconBrush = AppTheme.Brush(isTip ? AppTheme.AccentBlueText : AppTheme.WarningText);
         text = new TextBlock
         {
             FontSize = 13,
-            Foreground = warningBrush,
+            Foreground = isTip ? AppTheme.Brush(AppTheme.TextPrimary) : iconBrush,
             TextWrapping = TextWrapping.Wrap,
         };
-        var actionLink = AppTheme.CreateActionLink(actionText, action);
+        var actionLink = AppTheme.CreateActionLink(actionText, action, accessibleName: actionName);
         actionLink.Margin = new Thickness(0, 2, 0, 0);
-        var warningIcon = new FontIcon { Glyph = "\uE7BA", FontSize = 14, Foreground = warningBrush, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0) };
+        var icon = new FontIcon { Glyph = isTip ? "\uE945" : "\uE7BA", FontSize = 14, Foreground = iconBrush, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0) };
         var hideButton = AppTheme.CreateIconButton("\uE711", hideLabel, (_, _) => hide());
         hideButton.VerticalAlignment = VerticalAlignment.Top;
         var grid = new Grid { ColumnSpacing = 10 };
@@ -812,21 +1081,24 @@ public sealed class HomePage : Page
         var textPanel = new StackPanel { Children = { text, actionLink } };
         Grid.SetColumn(textPanel, 1);
         Grid.SetColumn(hideButton, 2);
-        grid.Children.Add(warningIcon);
+        grid.Children.Add(icon);
         grid.Children.Add(textPanel);
         grid.Children.Add(hideButton);
-        var notice = AppTheme.CreateNoticeBox(AppTheme.AccentAmber, grid, new Thickness(12, 8, 6, 8));
+        var notice = AppTheme.CreateNoticeBox(isTip ? AppTheme.AccentBlue : AppTheme.AccentAmber, grid, new Thickness(12, 8, 6, 8));
         notice.Margin = new Thickness(0, 0, 0, LineGapBelow);
         notice.Visibility = Visibility.Collapsed;
         return notice;
     }
+
+    private void RefreshUnexpectedExitNotice() =>
+        _unexpectedExitNotice.Visibility = _unexpectedExit.HasPendingNotice ? Visibility.Visible : Visibility.Collapsed;
 
     // REL-67: the existing problem report, so the user still chooses what to attach and sends it themselves.
     private async Task OpenUnexpectedExitReportAsync()
     {
         try
         {
-            var dialog = new Dialogs.ReportProblemDialog(UnexpectedExitReportSubject) { XamlRoot = this.XamlRoot };
+            var dialog = new Dialogs.ReportProblemDialog(_copy, UnexpectedExitReportSubject) { XamlRoot = this.XamlRoot };
             await DialogLease.MainWindow.ShowAsync(dialog, "Report a problem");
         }
         catch (Exception ex)
@@ -844,9 +1116,11 @@ public sealed class HomePage : Page
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         _viewModel.PropertyChanged -= _vmPropertyChanged;
+        _vmAttached = false;
         if (_readinessAttached)
         {
             _readiness.Changed -= OnReadinessChanged;
+            _readiness.MicrophonesRead -= OnReadinessChanged;
             _readinessAttached = false;
         }
         if (_speechCutsAttached)

@@ -24,8 +24,11 @@ public static class AppDefaults
 
     // Recording & Transcription
     public const string IsTextFormattingEnabled = "IsTextFormattingEnabled";
+    public const string SpokenLineBreaksEnabled = "SpokenLineBreaksEnabled";
     public const string RemoveFillerWords = "RemoveFillerWords";
     public const string SelectedLanguage = "SelectedLanguage";
+    /// <summary>LNG-1: the remembered "My languages" list, comma-separated codes; empty = none.</summary>
+    public const string MyLanguages = "MyLanguages";
     public const string AppendTrailingSpace = "AppendTrailingSpace";
 
     // History
@@ -147,6 +150,8 @@ public static class AppDefaults
     /// availability-aware answer lives.</para></summary>
     public const string DefaultWhisperModel = "ggml-small-q8_0";
     public const string IsDiarizationEnabled = "isDiarizationEnabled";
+    /// <summary>TRN-104b: copy a finished file transcript to the clipboard without a click.</summary>
+    public const string AutoCopyFileTranscript = "autoCopyFileTranscript";
     /// <summary>
     /// PRM-3: "Send dictionary and trigger words" toggle (named "Enable Dictionary"
     /// until 2026-07-23) for sending Dictionary words + trigger words to ElevenLabs
@@ -526,11 +531,22 @@ public static class AppDefaults
     /// <summary>UI-54: whether the first-hide tray notice was shown, written only by <c>Helpers.TrayHideNotice</c>; app-managed, NOT in <see cref="Defaults"/>.</summary>
     public const string TrayHideNoticeShown = "trayHideNoticeShown";
 
+    /// <summary>LIC-45: the last free-trial reminder shown on the pill (1 = last 48 hours, 2 = last 24), written only by <c>Helpers.TrialReminder</c>; app-managed, NOT in <see cref="Defaults"/>.</summary>
+    public const string TrialReminderStage = "trialReminderStage";
+
     /// <summary>UI-53: whether the "VoiceWink is ready" notice was shown or is not owed, written only by <c>Services.DictationReadinessService</c>; app-managed, NOT in <see cref="Defaults"/>.</summary>
     public const string ReadyNoticeShown = "readyNoticeShown";
 
+    /// <summary>ENH-49: whether the user hid Home's AI rewriting line, written only by <c>Helpers.AiRewritingHint</c>; app-managed, NOT in <see cref="Defaults"/>.</summary>
+    public const string AiRewritingHintHidden = "aiRewritingHintHidden";
+
+    /// <summary>APM-5: whether Home's App Mode offer was taken or hidden, written only by <c>Services.AppMode.AppRulesOffer</c>; app-managed, NOT in <see cref="Defaults"/>.</summary>
+    public const string AppRulesOfferAnswered = "appRulesOfferAnswered";
+
     // AI Enhancement
     public const string AiEnhancementEnabled = "aiEnhancementEnabled";
+    /// <summary>PRV-7: refuses cloud speech, cloud AI, images and a Local server on another computer (<see cref="LocalOnlyMode"/>).</summary>
+    public const string LocalOnly = "localOnly";
     public const string AiProvider = "aiProvider";
     public const string AiImageProvider = "aiImageProvider";
     public const string AiModelPrefix = "aiModel_";
@@ -563,6 +579,9 @@ public static class AppDefaults
 
     /// <summary>LAI-30: "version|retired model id" of the last start-up switch offer shown; app-managed, NOT in <see cref="Defaults"/>: a record of what was shown.</summary>
     public const string RetiredModelOfferShown = "retiredModelOfferShown";
+
+    /// <summary>AUD-61: the endpoint ids of the outputs VoiceWink muted and has not restored, so a start after a crash can offer to; app-managed, NOT in <see cref="Defaults"/>: a pending job, not a preference.</summary>
+    public const string MutedOutputIds = "mutedOutputIds";
 
     /// <summary>
     /// LNC-15: the built-in AI model Express setup started downloading, until it is in and taken
@@ -612,8 +631,10 @@ public static class AppDefaults
         [AudioResumptionDelay] = 0.0,
         [IsSoundFeedbackEnabled] = true,
         [IsTextFormattingEnabled] = true,
+        [SpokenLineBreaksEnabled] = false, // TRN-113: off, it also changes dictation that merely mentions the words
         [RemoveFillerWords] = true,
         [SelectedLanguage] = "auto",
+        [MyLanguages] = "",
         [AppendTrailingSpace] = true,
         [IsHistoryEnabled] = true,
         // OFF since 2026-09-13 (owner decision, launch defaults audit): ON with a 7-day window
@@ -632,6 +653,7 @@ public static class AppDefaults
         [FillerWords] = DefaultFillerWords,
         [SelectedModelName] = DefaultWhisperModel,
         [IsDiarizationEnabled] = false,
+        [AutoCopyFileTranscript] = true,
         [ElevenLabsKeytermsEnabled] = true,
         [DeepgramKeytermsEnabled] = true,
         [OpenAIKeywordsEnabled] = true,
@@ -650,6 +672,7 @@ public static class AppDefaults
         [GpuAccelerationEnabled] = true,
         [BuiltInThinkingEnabled] = false,
         [AiEnhancementEnabled] = false,
+        [LocalOnly] = false,
         [AiProvider] = "OpenAI",
         [AiImageProvider] = "OpenAI",
         [LastActivePromptId] = "",

@@ -38,7 +38,7 @@ public partial class App : Application, Services.IAppLifetime
     // GRACEFULLY. Disposing it would silently close the channel and send every uninstall
     // back to killing the app, which is exactly what that card exists to stop.
     private static EventWaitHandle? _uninstallQuitSignal;
-    // REL-67: written in the constructor, so Home can say the previous session ended unexpectedly.
+    // REL-67: written in the constructor, so Home can say the previous session crashed.
     private Helpers.UnexpectedExitMarker? _unexpectedExit;
     private const string MutexName = "VoiceWink-SingleInstance-9F3A7B2C";
 
@@ -92,6 +92,10 @@ public partial class App : Application, Services.IAppLifetime
     private bool TrayIconReady => _trayIcon?.IsCreated == true;
     // UI-54: built from the settings OnLaunched already resolved, so the hide paths add no lookup.
     private Helpers.TrayHideNotice? _trayHideNotice;
+    // LIC-45: the trial's pill reminder, tray line and License page on opening.
+    private Helpers.TrialReminder? _trialReminder;
+    // LIC-54: the tray's Buy copies the address of a link Windows refused to open.
+    private Func<string, Task<bool>>? _copyText;
     // DCT-1: what InitializeDatabase learned, for the Dictionary seed that runs after it — the
     // factory it already resolved (no second service-locator lookup for the same singleton;
     // AGENTS.md) and whether InitializeDatabaseCore CREATED the database this launch (a fresh
@@ -393,14 +397,13 @@ public partial class App : Application, Services.IAppLifetime
         // launch.
         Helpers.RestartHandoff.LogLastOutcome(Log.Logger);
 
-        // REL-67: crashes skip ProcessExit and SessionEnded, so only they leave the marker.
+        // REL-67/REL-76: a crash skips ProcessExit and SessionEnded, but so do a forced stop and a Windows crash, so a left marker is only a reason to look.
         var unexpectedExit = new Helpers.UnexpectedExitMarker(AppPaths.RootDir, Environment.ProcessId);
         _unexpectedExit = unexpectedExit;
-        if (unexpectedExit.Start())
-            Log.Warning("The previous VoiceWink session ended unexpectedly");
+        if (unexpectedExit.Start() is { } previousStartUtc)
+            _ = Task.Run(() => unexpectedExit.CheckForCrash(previousStartUtc, Helpers.WindowsCrashLog.Find));
         AppDomain.CurrentDomain.ProcessExit += (_, _) => unexpectedExit.ClearRunning();
         // REL-67: off the UI thread and after the sleep/wake block's 3 s SystemEvents deferral, but not behind the legal gate.
-        // shortcut: a sign-out in the first 3 s leaves a false notice, upgrade if the SystemEvents start-up stall is re-measured away.
         _ = Task.Run(async () =>
         {
             await Task.Delay(3000);
@@ -774,7 +777,7 @@ public partial class App : Application, Services.IAppLifetime
         // IMaintenanceStatusSource contract.
         MaintenanceSourcesWiring.Register(
             services,
-            audioTranscribeProbe: () => Views.Pages.AudioTranscribePage.IsTranscribing,
+            audioTranscribeProbe: () => Views.Pages.AudioTranscribePage.IsTranscribing || FileTranscriptEnhancer.IsRunning,
             recorderProbe: () =>
             {
                 IServiceProvider? sp = Services;
@@ -1168,6 +1171,8 @@ public partial class App : Application, Services.IAppLifetime
                 Helpers.RetainedWavDisposal.DisposeInBackground(
                     path, ledger, settings.GetBool(AppDefaults.KeepRecordingsForDebug, false), reason));
         });
+        // REL-68: the one failed or unconfirmed take kept until it is resolved.
+        services.AddSingleton<Helpers.UnresolvedTakeKeeper>();
 
         // ViewModels
         services.AddSingleton<global::VoiceWink.Services.AIEnhancement.LocalEngine.FirstUseEnhancementFollowUp>();
@@ -1177,6 +1182,7 @@ public partial class App : Application, Services.IAppLifetime
         services.AddSingleton<HistoryViewModel>();
         services.AddSingleton<EnhancementViewModel>();
         services.AddSingleton<Views.Dialogs.RetiredModelSwitchDialog>();
+        services.AddSingleton<Views.Dialogs.LeftoverMuteDialog>();
         services.AddSingleton<DictionaryViewModel>();
         // Composes an App-Mode add with its default-enhancement resolve/add (AppModeManager +
         // EnhancementViewModel, both singletons above); used by the App-Mode page.
@@ -1184,6 +1190,12 @@ public partial class App : Application, Services.IAppLifetime
         // LicenseViewModel is transient: each page navigation re-queries CheckAsync and
         // rebuilds local state on construction, so a fresh instance is the right scope.
         services.AddTransient<LicenseViewModel>();
+        services.AddTransient<Views.Dialogs.EnhancementTry>(); // ENH-51: one per opened form
+        services.AddSingleton<FileTranscriptEnhancer>(); // TRN-115
+        // ENH-50b: one of each per opened "Another version" form.
+        services.AddTransient<SpokenRequestRecorder>();
+        services.AddTransient<SpokenRequestTranscriber>();
+        services.AddTransient<Views.Dialogs.AnotherVersion>();
     }
 
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
@@ -1331,20 +1343,35 @@ public partial class App : Application, Services.IAppLifetime
             // UI-53: resolved after the settings migrations above, since it builds the model, licence and hotkey services.
             var readiness = Services.GetRequiredService<Services.DictationReadinessService>();
             _trayHideNotice = new Helpers.TrayHideNotice(settingsSvc, readiness);
+            var license = Services.GetRequiredService<Services.Licensing.LicenseService>();
+            _trialReminder = new Helpers.TrialReminder(settingsSvc, license.GetCachedSnapshot);
             // TRN-64 / HKY-21: resolved ONCE, for the restart-offer host below and Home's Restart (no new App.Services lookups).
             var restartService = Services.GetRequiredService<global::VoiceWink.Services.System.AppRestartService>();
+            var clipboard = Services.GetRequiredService<ClipboardService>();
+            _copyText = clipboard.SetClipboardAsync;
 
             // Create and show main window. LGL-1: legal route is deferred so the
             // license-route + runtime services can't fire before acceptance.
             _mainWindow = new MainWindow(deferLicenseRoute: true, Services.GetRequiredService<LifetimeMetricsService>(),
-                Services.GetRequiredService<ClipboardService>(), Services.GetRequiredService<AIEnhancementService>(),
+                clipboard, Services.GetRequiredService<AIEnhancementService>(),
                 Services.GetRequiredService<Services.Audio.SpeechCutTracker>(),
                 Services.GetRequiredService<Func<Services.Audio.MicrophoneCheckRecorder>>(),
-                Services.GetRequiredService<Services.Licensing.LicenseService>(),
+                license,
                 Services.GetRequiredService<EnhancementViewModel>(),
-                readiness, restartService, _unexpectedExit!);
+                readiness, restartService, _unexpectedExit!,
+                Services.GetRequiredService<DictionaryViewModel>(),
+                Services.GetRequiredService<AppModeManager>(),
+                Services.GetRequiredService<TranscriptionHistoryWriter>(),
+                Services.GetRequiredService<FileTranscriptEnhancer>());
             MainWindow = _mainWindow;
             MainWindowInstance = _mainWindow;
+            // LIC-45: a second launch shows this window from its own process, so RestoreMainWindow never runs here.
+            // Queued: the restore that raised the event has then finished showing the window.
+            _mainWindow.Activated += (_, e) =>
+            {
+                if (e.WindowActivationState != WindowActivationState.Deactivated)
+                    _mainWindow?.DispatcherQueue.TryEnqueue(ShowLicensePageIfTrialEnded);
+            };
             // Wire OnboardingCompleted so the wizard's last step triggers gated
             // runtime startup. The handler is idempotent — guarded by the
             // Interlocked flag inside StartGatedRuntimeServices.
@@ -1378,6 +1405,7 @@ public partial class App : Application, Services.IAppLifetime
 
                 Log.Information("Main window closed (tray ready: {TrayReady}, quitting: {Quitting})",
                     TrayIconReady, _isQuitting);
+                Helpers.DialogLease.MainWindow.WindowClosed();
                 Cleanup();
                 Environment.Exit(0);
             };
@@ -1419,6 +1447,12 @@ public partial class App : Application, Services.IAppLifetime
             }
 
             var viewModel = Services.GetRequiredService<MainViewModel>();
+            // UI-64: the sidebar's Quit and Ctrl+Q take the tray Quit's path.
+            _mainWindow.QuitRequested += async () =>
+            {
+                try { await QuitFromUserAsync(viewModel, "main window"); }
+                catch (Exception ex) { Log.Error(ex, "Quit from the main window failed"); }
+            };
             InitializeMiniRecorder(viewModel);
             // Image options picker dialog — shown when an image generation prompt has AskImageSize.
             // Reuses the same rich dialog as the redo/regenerate flow: an editable input box
@@ -1520,6 +1554,14 @@ public partial class App : Application, Services.IAppLifetime
                     return Views.Dialogs.RedoChoiceDialog.ChoiceFor(await dialog.ShowAsync());
                 });
 
+            // REL-68: two failed recordings, room for one.
+            viewModel.ShowKeepRecordingRequested += (question, ct) =>
+                ShowPickerDialogAsync<Helpers.KeepChoice?>(viewModel, "Keep recording", ct, async xamlRoot =>
+                {
+                    var dialog = new Views.Dialogs.KeepRecordingDialog(question) { XamlRoot = xamlRoot };
+                    return Views.Dialogs.KeepRecordingDialog.ChoiceFor(await dialog.ShowAsync());
+                });
+
             // Model picker dialog for redo — shown on main window which has XamlRoot
             viewModel.ShowModelPickerRequested += async (isImageGeneration, capturedContext, ct) =>
             {
@@ -1566,10 +1608,9 @@ public partial class App : Application, Services.IAppLifetime
                                 // Image titles carry NO prompt-title suffix: the image description is in the
                                 // dialog body, and an image redo (esp. from History) can fall back to the
                                 // active TEXT prompt ("Improve Transcription"), misleading for an image.
-                                // Text re-enhance keeps the prompt name — there it's the real prompt.
                                 var title = isImageGeneration
                                     ? (capturedContext.IsNewGeneration ? "Generate Image" : "Regenerate Image")
-                                    : $"Re-enhance • {capturedContext.Prompt?.Title ?? "Default"}";
+                                    : "Run AI again";
 
                                 var primaryText = isImageGeneration && capturedContext.IsNewGeneration
                                     ? "Generate"
@@ -1608,6 +1649,8 @@ public partial class App : Application, Services.IAppLifetime
                     // the same way (DispatchImageRedo clamps + consumes it).
                     if (isImageGeneration)
                         ctx = ctx with { References = selection.References, PreviousImageCount = selection.Count };
+                    else if (selection.Prompt is { } chosen)
+                        ctx = ctx with { Prompt = chosen.Clone() };
 
                     // Apply selected aspect / size / quality — clone prompt to avoid mutating the cached original
                     if (isImageGeneration)
@@ -1725,6 +1768,7 @@ public partial class App : Application, Services.IAppLifetime
                 {
                     var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_mainWindow);
                     Helpers.NativeInterop.ShowWindow(hwnd, Helpers.NativeInterop.SW_HIDE);
+                    _trialReminder?.HiddenToTray();
                     Log.Information("Started minimized to tray (post-legal-gate)");
                 }
                 else if (startMinimized)
@@ -1851,10 +1895,14 @@ public partial class App : Application, Services.IAppLifetime
 
         viewModel.PropertyChanged += OnMiniRecorderViewModelPropertyChanged;
         viewModel.ShowMiniRecorderError += OnMiniRecorderErrorRequested;
-        viewModel.RecordingCancelled += OnRecordingCancelled;
+        viewModel.RecordingDiscarded += OnRecordingDiscarded;
         viewModel.DownloadProgressUpdated += OnMiniRecorderDownloadProgressUpdated;
+        viewModel.DecodeProgress.Changed += OnMiniRecorderDecodeProgress;
         viewModel.AffordanceArmed += OnAffordanceArmed;
+        viewModel.RetryRestored += OnRetryRestored;
+        viewModel.HeldRecordingDeleted += OnHeldRecordingDeleted;
         viewModel.OpenLicensePageRequested += OnOpenLicensePageRequested;
+        viewModel.CleanDictationDelivered += OnCleanDictationDelivered;
         viewModel.FirstUseCopyOfferRetired += () => _pillController?.ClearMessageWithAction(PillMessageAction.CopyEnhancedText);
 
         StartMiniRecorderDisplayChangeHandling();
@@ -1871,6 +1919,8 @@ public partial class App : Application, Services.IAppLifetime
         window.ActionRequested += _pillActionHandler;
         _pillStopHandler ??= OnPillStopRequested;
         window.StopRequested += _pillStopHandler;
+        window.KeepPlainTextRequested += OnPillKeepPlainTextRequested;
+        window.DoneRequested += OnPillDoneRequested;
         _pillHideHandler ??= OnPillHideRequested;
         window.HideRequested += _pillHideHandler;
         _pillMessageActionHandler ??= OnPillMessageActionRequested;
@@ -1887,6 +1937,8 @@ public partial class App : Application, Services.IAppLifetime
             window.ActionRequested -= _pillActionHandler;
         if (_pillStopHandler != null)
             window.StopRequested -= _pillStopHandler;
+        window.KeepPlainTextRequested -= OnPillKeepPlainTextRequested;
+        window.DoneRequested -= OnPillDoneRequested;
         if (_pillHideHandler != null)
             window.HideRequested -= _pillHideHandler;
         if (_pillMessageActionHandler != null)
@@ -2114,8 +2166,8 @@ public partial class App : Application, Services.IAppLifetime
                             vm.RecordingState == RecordingState.Recording ? vm.RecordingStartedAtUtc : null,
                             // Only the main pipeline installs the skip CTS (before flipping to
                             // Enhancing, so this reads true here); redo / image-options Enhancing is
-                            // non-skippable, so its stop fully cancels. The pill does not SAY which
-                            // it is (PILL-5) — this drives the controller's stop-class handle only.
+                            // non-skippable, so its stop fully cancels. This drives the stop-class
+                            // handle and whether the pill offers the plain text (PILL-12).
                             canSkipEnhancement: vm.CanSkipCurrentEnhancement,
                             waitingForImageOptions: vm.IsWaitingForImageOptions);
                     break;
@@ -2129,8 +2181,7 @@ public partial class App : Application, Services.IAppLifetime
                     // Skip capability BEGAN or ENDED mid-Enhancing (the CTS was installed / cleared).
                     // Re-publish so the controller rotates the stop handle (Skip↔Cancel class) — a stop
                     // press captured under the old semantics is then rejected, and Stop no longer means
-                    // "skip" once the CTS is gone (Codex r2 #2). Since PILL-5 the handle rotation is the
-                    // ONLY consumer: nothing on the pill changes visibly at this transition.
+                    // "skip" once the CTS is gone (Codex r2 #2). "Keep the plain text" goes with it (PILL-12).
                     if (vm.RecordingState == RecordingState.Enhancing)
                         c.PublishPipeline(vm.RecordingState, null, canSkipEnhancement: vm.CanSkipCurrentEnhancement,
                             waitingForImageOptions: vm.IsWaitingForImageOptions);
@@ -2171,15 +2222,32 @@ public partial class App : Application, Services.IAppLifetime
             switch (vm.ArmedAffordance)
             {
                 case Models.Enums.ArmedAffordance.Redo:
-                    c.ArmAffordance(AffordanceKind.Redo, vm.RedoStatusText ?? vm.StatusText, vm.RedoTone);
+                    c.ArmAffordance(AffordanceKind.Redo, vm.RedoStatusText ?? vm.StatusText, vm.RedoTone,
+                        vm.Takes.DoneTakeFor(Models.Enums.ArmedAffordance.Redo));
                     break;
                 case Models.Enums.ArmedAffordance.Retry:
-                    c.ArmAffordance(AffordanceKind.Retry, vm.RetryStatusText ?? vm.StatusText, vm.RetryTone);
+                    c.ArmAffordance(AffordanceKind.Retry, vm.RetryStatusText ?? vm.StatusText, vm.RetryTone,
+                        vm.Takes.DoneTakeFor(Models.Enums.ArmedAffordance.Retry));
                     break;
             }
             _prevRedoAvailable = vm.IsRedoAvailable;
             _prevRetryAvailable = vm.IsRetryAvailable;
         });
+
+    /// <summary>REL-68: a kept take is back after a later recording came to nothing; it never covers a message still showing.</summary>
+    private void OnRetryRestored()
+        => RunOnMiniRecorderDispatcher(() =>
+        {
+            if (_miniRecorderViewModel is not { IsRetryAvailable: true } vm || _pillController is not { } c) return;
+            c.RestoreAffordance(AffordanceKind.Retry, vm.RetryStatusText ?? vm.StatusText, vm.RetryTone,
+                vm.Takes.DoneTakeFor(Models.Enums.ArmedAffordance.Retry));
+            _prevRedoAvailable = vm.IsRedoAvailable;
+            _prevRetryAvailable = true;
+        });
+
+    // shortcut: not said while another pill is up, queue it when users report a lost recording they were not told about.
+    private void OnHeldRecordingDeleted()
+        => RunOnMiniRecorderDispatcher(() => _pillController?.TryPublishReminder("Earlier failed recording deleted"));
 
     /// <summary>
     /// Handle only the CLEAR direction of an affordance-availability change (true→false). Arming is
@@ -2202,13 +2270,23 @@ public partial class App : Application, Services.IAppLifetime
             fallback = (AffordanceKind.Retry, vm.RetryStatusText ?? vm.StatusText, vm.RetryTone);
         else if (kind == AffordanceKind.Retry && vm.IsRedoAvailable)
             fallback = (AffordanceKind.Redo, vm.RedoStatusText ?? vm.StatusText, vm.RedoTone);
-        c.RetireAffordance(kind, fallback);
+        c.RetireAffordance(kind, fallback, vm.Takes.DoneTakeFor(
+            kind == AffordanceKind.Redo ? Models.Enums.ArmedAffordance.Retry : Models.Enums.ArmedAffordance.Redo));
     }
 
-    /// <summary>HKY-11: a cancelled recording confirms itself briefly on the pill.</summary>
-    private void OnRecordingCancelled()
+    /// <summary>HKY-11, PILL-14: a discarded recording says so briefly on the pill.</summary>
+    private void OnRecordingDiscarded(string message, double seconds)
         => RunOnMiniRecorderDispatcher(() => _pillController?.PublishMessage(
-            "Cancelled", MiniRecorderTone.Warning, seconds: MiniRecorderTimings.CancelledSeconds));
+            message, MiniRecorderTone.Warning, seconds: seconds));
+
+    private void OnCleanDictationDelivered()
+        => RunOnMiniRecorderDispatcher(() =>
+        {
+            // REL-68: the pill is about to say an earlier recording is gone; the reminder waits for the next dictation.
+            if (_miniRecorderViewModel?.Takes.HoldsFailedTake == true) return;
+            if (_pillController is { } pill && _trialReminder?.TryShow(pill.TryPublishReminder) == true)
+                Log.Information("Free trial reminder shown");
+        });
 
     private void OnMiniRecorderErrorRequested(string message, MiniRecorderTone tone, PillMessageAction action)
         => RunOnMiniRecorderDispatcher(() => _pillController?.PublishMessage(message, tone, action));
@@ -2258,8 +2336,29 @@ public partial class App : Application, Services.IAppLifetime
             Log.Warning("Opening page {Page} ({Reason}) could not be queued — dispatcher shutting down", tag, reason);
     }
 
+    /// <summary>AUD-64: brings the main window forward and opens the microphone test on it.</summary>
+    private async Task OpenMicrophoneCheckInMainWindowAsync(Action afterOpened)
+    {
+        if (_mainWindow is not { } window || _isQuitting) return;
+        try
+        {
+            RestoreMainWindow();
+            await Task.Delay(100); // Let window activate before showing dialog
+            if (_isQuitting) return;
+            Log.Information("Microphone check requested from the pill");
+            await window.OpenMicrophoneCheckAsync(afterOpened);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Opening the microphone check from the pill failed");
+        }
+    }
+
     private void OnMiniRecorderDownloadProgressUpdated(double progress, string modelName)
         => RunOnMiniRecorderDispatcher(() => _pillController?.PublishDownload(progress, modelName));
+
+    private void OnMiniRecorderDecodeProgress(double fraction)
+        => RunOnMiniRecorderDispatcher(() => _pillController?.SetDecodeProgress(fraction));
 
     // ── Window (renderer) → controller/VM routing (handle-gated) ──────────────────
     // The window captures the rendered PillHandle at pointer-DOWN and carries it on the Tapped event,
@@ -2290,8 +2389,15 @@ public partial class App : Application, Services.IAppLifetime
                     break;
                 case PillMessageAction.OpenMicrophonePrivacySettings:
                     // AUD-59: the pill is cleared only once Windows' privacy page opened.
-                    if (Helpers.ShellLink.TryOpen(Helpers.MicrophoneCheckText.PrivacySettingsUri))
-                        controller.ClearByHandle(handle);
+                    _ = OpenThenClearAsync();
+                    async Task OpenThenClearAsync()
+                    {
+                        if (await Helpers.ShellLink.TryOpenAsync(Helpers.MicrophoneCheckText.PrivacySettingsUri))
+                            RunOnMiniRecorderDispatcher(() => controller.ClearByHandle(handle));
+                    }
+                    break;
+                case PillMessageAction.OpenMicrophoneCheck:
+                    _ = OpenMicrophoneCheckInMainWindowAsync(afterOpened: () => controller.ClearByHandle(handle));
                     break;
                 case PillMessageAction.CopyEnhancedText:
                     // LAI-32: Dismiss is a no-op on a timed pill, so the offer is cleared before the copy publishes its own line.
@@ -2392,6 +2498,24 @@ public partial class App : Application, Services.IAppLifetime
                     }
                     break;
             }
+        });
+
+    /// <summary>PILL-12: "Keep the plain text" ends the rewrite only; it never takes the stop route, which can cancel the dictation.</summary>
+    private void OnPillKeepPlainTextRequested(PillHandle handle)
+        => RunOnMiniRecorderDispatcher(() =>
+        {
+            if (_pillController?.IsInteractiveCurrent(handle) == true)
+                _miniRecorderViewModel?.SkipEnhancement();
+        });
+
+    /// <summary>REL-68: "Done" says the text arrived, so the kept recording goes.</summary>
+    private void OnPillDoneRequested(PillHandle handle)
+        => RunOnMiniRecorderDispatcher(() =>
+        {
+            if (_pillController is not { } c || !c.IsInteractiveCurrent(handle)
+                || c.Current?.Content is not PillContent.Affordance { DoneTake: { } id }) return;
+            c.ClearByHandle(handle);
+            _miniRecorderViewModel?.ClearTake(id);
         });
 
     /// <summary>IMG-BG: forward the background job's running state to the controller — it owns the
@@ -2546,10 +2670,14 @@ public partial class App : Application, Services.IAppLifetime
         {
             _miniRecorderViewModel.PropertyChanged -= OnMiniRecorderViewModelPropertyChanged;
             _miniRecorderViewModel.ShowMiniRecorderError -= OnMiniRecorderErrorRequested;
-            _miniRecorderViewModel.RecordingCancelled -= OnRecordingCancelled;
+            _miniRecorderViewModel.RecordingDiscarded -= OnRecordingDiscarded;
             _miniRecorderViewModel.DownloadProgressUpdated -= OnMiniRecorderDownloadProgressUpdated;
+            _miniRecorderViewModel.DecodeProgress.Changed -= OnMiniRecorderDecodeProgress;
             _miniRecorderViewModel.AffordanceArmed -= OnAffordanceArmed;
+            _miniRecorderViewModel.RetryRestored -= OnRetryRestored;
+            _miniRecorderViewModel.HeldRecordingDeleted -= OnHeldRecordingDeleted;
             _miniRecorderViewModel.OpenLicensePageRequested -= OnOpenLicensePageRequested;
+            _miniRecorderViewModel.CleanDictationDelivered -= OnCleanDictationDelivered;
         }
 
         if (_miniRecorderWindow != null)
@@ -2758,9 +2886,20 @@ public partial class App : Application, Services.IAppLifetime
         Log.Information("What's new deferred until the main window is opened");
     }
 
-    /// <summary>LAI-30: What's new first, so it has released the dialog slot; then the retired-model switch offer, which decides for itself.</summary>
+    /// <summary>One after the other, each releasing the dialog slot: the leftover mute (AUD-61), What's new, the retired-model switch offer (LAI-30).</summary>
     private async Task ShowStartDialogsAsync()
     {
+        await Services.GetRequiredService<Views.Dialogs.LeftoverMuteDialog>().MaybeShowAsync(() => _isQuitting, async () =>
+        {
+            // A tray start opens the window for this one: the PC has no sound until it is answered.
+            if (_mainWindow?.IsOnScreen() != true)
+            {
+                RestoreMainWindow();
+                await Task.Delay(200);
+            }
+            await WaitForXamlRootAsync();
+            return (_mainWindow?.Content as FrameworkElement)?.XamlRoot;
+        });
         await MaybeShowWhatsNewAsync();
         await Services.GetRequiredService<Views.Dialogs.RetiredModelSwitchDialog>().MaybeShowAsync(
             Helpers.AboutInfo.CurrentVersion, _startMinimizedIntentThisLaunch, () => _isQuitting, async () =>
@@ -3596,13 +3735,15 @@ public partial class App : Application, Services.IAppLifetime
     /// entry passes the PIPELINE token so a Stop tap during "Waiting for image options..."
     /// hides the open dialog (ShowAsync then returns None → callers cancel). The redo /
     /// text-first entries keep the default token — their dialogs have no pipeline to stop.</param>
+    /// <param name="trial">ENH-51: set by a card's Try, which runs inside the form; the form then always returns null.</param>
     private async Task<Models.EnhancementDialogSelection?> ShowEnhancementOptionsDialogAsync(
         FrameworkElement root,
         bool isImageGeneration,
         Models.RedoContext capturedContext,
         string title,
         string primaryButtonText,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Views.Dialogs.EnhancementTry? trial = null)
     {
         var enhancement = Services.GetRequiredService<AIEnhancementService>();
 
@@ -3762,9 +3903,11 @@ public partial class App : Application, Services.IAppLifetime
                 }
                 finally { suppressModelTracking = false; }
 
-                modelCombo.PlaceholderText = filtered.Count == 0
-                    ? "No models available"
-                    : "Select a model...";
+                modelCombo.PlaceholderText = filtered.Count > 0 ? "Select a model..."
+                    : enhancement.IsBlockedByLocalOnly(selProvider) ? LocalOnlyMode.Reason
+                    : enhancement.RequiresApiKey(selProvider) && !Services.GetRequiredService<global::VoiceWink.Services.System.ApiKeyManager>()
+                        .HasApiKey(ApiKeySlots.For(selProvider, isImageGeneration)) ? AIEnhancementService.NoKeyMessage
+                    : "No models available";
                 modelCombo.IsEnabled = true;
                 modelsAvailable = filtered.Count > 0;
                 // AFTER items + pre-selection are final, so button state is computed from
@@ -3782,6 +3925,13 @@ public partial class App : Application, Services.IAppLifetime
 
             try
             {
+                // PRV-7: a cached list would offer models the switch refuses.
+                if (enhancement.IsBlockedByLocalOnly(selProvider))
+                {
+                    BindModels([]);
+                    return;
+                }
+
                 // IMG-10b stale-while-revalidate: a list this session already fetched for this
                 // exact (provider, modality) binds INSTANTLY — no spinner, no disabled combo —
                 // and the fetch still runs in the BACKGROUND so IMG-5 capability discovery stays
@@ -3940,13 +4090,25 @@ public partial class App : Application, Services.IAppLifetime
         var panel = new StackPanel();
         panel.Children.Add(inputLabel);
         panel.Children.Add(scrollViewer);
+        ComboBox? enhancementCombo = null;
+        if (!isImageGeneration)
+        {
+            enhancementCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, Margin = AppDialog.FieldGap };
+            var (rows, selectedRow) = EnhancementChoice.For(capturedContext.Prompt, enhancement.GetPrompts());
+            foreach (var prompt in rows)
+                enhancementCombo.Items.Add(new ComboBoxItem { Content = prompt.Title, Tag = prompt });
+            enhancementCombo.SelectedIndex = selectedRow;
+            panel.Children.Add(AppDialog.LabelFor(enhancementCombo, "Enhancement"));
+            panel.Children.Add(enhancementCombo);
+        }
         providerCombo.Margin = AppDialog.FieldGap;
         // On the text redo the model is the last field, with nothing below it.
-        if (isImageGeneration) modelCombo.Margin = AppDialog.FieldGap;
+        if (isImageGeneration || trial is not null) modelCombo.Margin = AppDialog.FieldGap;
         panel.Children.Add(AppDialog.LabelFor(providerCombo, "Provider"));
         panel.Children.Add(providerCombo);
         panel.Children.Add(AppDialog.LabelFor(modelCombo, isImageGeneration ? "Image model" : "Model"));
         panel.Children.Add(modelCombo);
+        if (trial is not null) panel.Children.Add(trial.CreateResultArea());
         // Aspect / Size / Quality labels — kept as references so we can toggle visibility
         // dynamically when the user changes provider or model in the dropdowns above.
         TextBlock? aspectLabel = null;
@@ -4800,18 +4962,36 @@ public partial class App : Application, Services.IAppLifetime
             };
         }
 
-        var result = await dialog.ShowAsync();
-        if (result != ContentDialogResult.Primary)
-            return null; // user cancelled
+        (AIProvider? Provider, string? Model) ChosenModel()
+        {
+            AIProvider? provider = AIProviderDisplay.TryParse(providerCombo.SelectedItem as string ?? "", out var sp) ? sp : null;
+            var label = modelCombo.SelectedItem as string;
+            return (provider, string.IsNullOrWhiteSpace(label) ? null : EngineModelLabel.Id(provider, label));
+        }
+        string EditedText() => inputBox.Text is { } boxText
+            ? TextBoxLineEndings.ToLf(boxText).Trim()
+            : capturedContext.RawText;
+        Models.CustomPrompt? ChosenEnhancement() => (enhancementCombo?.SelectedItem as ComboBoxItem)?.Tag as Models.CustomPrompt;
 
-        var selectedModel = modelCombo.SelectedItem as string;
-        if (string.IsNullOrWhiteSpace(selectedModel))
+        if (trial is not null)
+        {
+            dialog.CloseButtonText = AppDialog.CloseText;
+            dialog.PrimaryButtonClick += async (_, args) =>
+            {
+                args.Cancel = true; // ENH-51: the form stays open and shows the result
+                if (ChosenModel() is ({ } provider, { } model) && ChosenEnhancement() is { } chosen)
+                    await trial.RunAndShowAsync(EditedText(), chosen, provider, model);
+            };
+        }
+
+        var result = await dialog.ShowAsync();
+        if (result != ContentDialogResult.Primary || trial is not null)
+            return null; // user cancelled, or a try: nothing below may run (it stores the model)
+
+        var (selectedProvider, selectedModel) = ChosenModel();
+        if (selectedModel is null)
             return null; // no usable model (combo cleared / none loaded) — treat as cancel so
                          // callers never proceed with a provider/model mismatch
-
-        var providerStr = providerCombo.SelectedItem as string ?? "";
-        AIProvider? selectedProvider = AIProviderDisplay.TryParse(providerStr, out var sp) ? sp : null;
-        selectedModel = EngineModelLabel.Id(selectedProvider, selectedModel);
 
         // UX-1: remember the confirmed model per provider so the next dialog (and the AI
         // Enhancement page / main pipeline, which share this memory) restore it. Gated on
@@ -4825,9 +5005,7 @@ public partial class App : Application, Services.IAppLifetime
             enhancement.RememberModelFor(chosenProvider, selectedModel, isImageGeneration);
         }
 
-        var editedText = inputBox.Text is { } boxText
-            ? TextBoxLineEndings.ToLf(boxText).Trim()
-            : capturedContext.RawText;
+        var editedText = EditedText();
         var selectedAspect = AppTheme.SelectedIndicatorTag(aspectCombo);
         var selectedSizeTier = AppTheme.SelectedIndicatorTag(sizeCombo);
         // IMG-12: the standing REQUEST, not the combo's tag — a hidden row still holds whatever an
@@ -4849,8 +5027,41 @@ public partial class App : Application, Services.IAppLifetime
             pendingReferences.Count == 0 ? null : pendingReferences.ToArray(),
             selectedCount,
             selectedThinking,
-            selectedFormat);
+            selectedFormat,
+            ChosenEnhancement());
     }
+
+    /// <summary>ENH-51: the "Run AI again" form for one card's enhancement, with a sample sentence; the run stays inside it.</summary>
+    internal async Task ShowTryEnhancementAsync(Models.CustomPrompt prompt)
+    {
+        try
+        {
+            if (App.MainWindow?.Content is not FrameworkElement root) return;
+            using var slot = Helpers.DialogLease.MainWindow.TryAcquire("Try enhancement");
+            if (slot is null) return;
+            var trial = Services.GetRequiredService<Views.Dialogs.EnhancementTry>();
+            try
+            {
+                await ShowEnhancementOptionsDialogAsync(root, isImageGeneration: false, trial.ContextFor(prompt),
+                    "Try an enhancement", "Run", trial: trial);
+            }
+            finally { trial.Close(); }
+        }
+        catch (Exception ex) { Log.Error(ex, "Failed to show the Try form"); }
+    }
+
+    /// <summary>ENH-50b: the form that rewrites the last dictation as the user asks aloud; the original stays.</summary>
+    private Task ShowAnotherVersionAsync(MainViewModel viewModel) =>
+        ShowPickerDialogAsync<object?>(viewModel, "Another version", CancellationToken.None, async xamlRoot =>
+        {
+            // Read here: the wait for the dialog slot can outlast a new dictation or a History delete.
+            if (viewModel.LastDictation?.Shown is not { } original) return null;
+            var version = Services.GetRequiredService<Views.Dialogs.AnotherVersion>();
+            version.Original = original;
+            try { await new Views.Dialogs.AnotherVersionDialog(version) { XamlRoot = xamlRoot }.ShowAsync(); }
+            finally { version.Close(); }
+            return null;
+        });
 
     /// <summary>UI-7: the window a picker dialog took the foreground from, so the dialog can give it
     /// back. Owned by App because App is the only consumer — the recording path deliberately does
@@ -4971,10 +5182,36 @@ public partial class App : Application, Services.IAppLifetime
             Helpers.NativeInterop.ShowWindow(hwnd, Helpers.NativeInterop.SW_SHOW);
 
         ForceWindowToForeground(hwnd);
+        ShowLicensePageIfTrialEnded();
 
         // UPD-18: the tray menu's right-click already activated the hidden window, so this show may raise no Activated.
         if (_deferredWhatsNew is { IsArmed: true } deferred)
             _mainWindow.DispatcherQueue.TryEnqueue(() => _ = deferred.OnActivatedAsync());
+    }
+
+    /// <summary>LIC-54: shows the main window for a dialog the tray asked for; null while quitting.</summary>
+    private async Task<XamlRoot?> BringMainWindowForwardAsync()
+    {
+        if (_isQuitting) return null;
+        RestoreMainWindow();
+        await Task.Delay(100); // Let window activate before showing dialog
+        return _isQuitting ? null : _mainWindow?.Content?.XamlRoot;
+    }
+
+    /// <summary>LIC-45: once the trial has ended, opening VoiceWink from the tray lands on the License page.</summary>
+    private void ShowLicensePageIfTrialEnded()
+    {
+        // The tray's right-click activates the window while it is still hidden; that is not opening it.
+        if (_isQuitting) return;
+        try
+        {
+            if (_mainWindow?.IsOnScreen() == true && _trialReminder?.OpensOnLicensePage() == true)
+                _mainWindow.NavigateToPage("license");
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Opening the License page after the trial ended failed");
+        }
     }
 
     /// <summary>
@@ -5175,6 +5412,20 @@ public partial class App : Application, Services.IAppLifetime
         return true;
     }
 
+    /// <summary>The user's Quit (tray menu, sidebar, Ctrl+Q): one path, so every entry gets the same waits and second-click skips (UI-64).</summary>
+    private async Task QuitFromUserAsync(MainViewModel viewModel, string source)
+    {
+        if (_isQuitting) return;
+        Log.Information("Quit requested via {Source}", source);
+        // IMG-BG: latch + cancel + drain the background image job FIRST. A second Quit is the
+        // explicit skip signal; the FIRST flow then owns the Close.
+        if (!await DrainImageJobBeforeQuitAsync())
+            return;
+        await WaitForTranscriptionBeforeQuitAsync(viewModel);
+        _isQuitting = true;
+        _mainWindow?.Close();
+    }
+
     private async Task WaitForTranscriptionBeforeQuitAsync(MainViewModel viewModel)
     {
         if (_quitWaitInProgress)
@@ -5207,6 +5458,7 @@ public partial class App : Application, Services.IAppLifetime
     // shortcut: the tooltip refreshes only at setup and on each hide, so a hotkey changed in Settings shows there after the next hide; add a settings-change hook if that matters.
     private void OnUserHidToTray()
     {
+        _trialReminder?.HiddenToTray();
         var icon = _trayIcon;
         if (icon is null || _trayHideNotice is null) return;
         try
@@ -5252,6 +5504,9 @@ public partial class App : Application, Services.IAppLifetime
             const nuint ID_GENERATE_IMAGE = 4;
             const nuint ID_CANCEL_IMAGE = 5;
             const nuint ID_SHOW_PILL = 6;
+            const nuint ID_BUY = 7;
+            const nuint ID_HELP = 8;
+            const nuint ID_ANOTHER_VERSION = 9;
 
             // Right-click shows a native Win32 popup menu at the cursor.
             // This avoids WinUI flyout issues with multi-monitor setups — the native menu
@@ -5275,11 +5530,27 @@ public partial class App : Application, Services.IAppLifetime
                         VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_STRING, ID_CANCEL_IMAGE, "Cancel image");
                     else
                         VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_STRING, ID_GENERATE_IMAGE, "New image");
+                    VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu,
+                        Helpers.NativeInterop.MF_STRING | (viewModel.LastDictation is null ? Helpers.NativeInterop.MF_GRAYED : 0),
+                        ID_ANOTHER_VERSION, "Another version of the last dictation");
                     // Right-click hide (2026-07-30): the restore path for a pill the user hid while a
                     // long generation/enhancement finishes. Same rebuilt-per-click liveness as above.
                     if (_pillController?.IsUserHidden == true)
                         VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_STRING, ID_SHOW_PILL, "Show mini recorder");
+                    if (_trialReminder?.MenuLine() is { IsVisible: true } trial)
+                    {
+                        VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_SEPARATOR, 0, null);
+                        VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_STRING | Helpers.NativeInterop.MF_GRAYED, 0, trial.Text.TrimEnd('.'));
+                        VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_STRING, ID_BUY, "Buy VoiceWink");
+                    }
+                    if (_miniRecorderViewModel?.LastTake is { } lastTake)
+                    {
+                        VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_SEPARATOR, 0, null);
+                        foreach (var line in lastTake.Lines)
+                            VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_STRING | Helpers.NativeInterop.MF_GRAYED, 0, line);
+                    }
                     VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_SEPARATOR, 0, null);
+                    VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_STRING, ID_HELP, "Help");
                     VoiceWink.Helpers.NativeInterop.AppendMenu(hMenu, Helpers.NativeInterop.MF_STRING, ID_QUIT, "Quit");
 
                     // SetForegroundWindow is required for TrackPopupMenuEx to dismiss on click-away
@@ -5310,6 +5581,9 @@ public partial class App : Application, Services.IAppLifetime
                                         // IMG-1: text-first image generation from the tray
                                         viewModel.RequestNewImageGeneration();
                                         break;
+                                    case ID_ANOTHER_VERSION:
+                                        await ShowAnotherVersionAsync(viewModel);
+                                        break;
                                     case ID_CANCEL_IMAGE:
                                         viewModel.CancelImageJob();
                                         break;
@@ -5317,16 +5591,16 @@ public partial class App : Application, Services.IAppLifetime
                                         if (_pillController?.ShowHidden() == true)
                                             Log.Information("MiniRecorder pill restored from tray");
                                         break;
+                                    case ID_BUY:
+                                        await Views.Dialogs.BlockedLinkDialog.OpenLinkAsync(
+                                            Helpers.VoiceWinkUrls.Buy, BringMainWindowForwardAsync, _copyText!);
+                                        break;
+                                    case ID_HELP:
+                                        await Views.Dialogs.BlockedLinkDialog.OpenLinkAsync(
+                                            Helpers.VoiceWinkUrls.Help, BringMainWindowForwardAsync, _copyText!);
+                                        break;
                                     case ID_QUIT:
-                                        Log.Information("Quit requested via tray");
-                                        // IMG-BG: latch + cancel + drain the background image
-                                        // job FIRST. A second Quit click is the explicit skip
-                                        // signal; the FIRST flow then owns the Close.
-                                        if (!await DrainImageJobBeforeQuitAsync())
-                                            break;
-                                        await WaitForTranscriptionBeforeQuitAsync(viewModel);
-                                        _isQuitting = true;
-                                        _mainWindow?.Close();
+                                        await QuitFromUserAsync(viewModel, "tray");
                                         break;
                                 }
                             }

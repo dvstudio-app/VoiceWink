@@ -1,5 +1,6 @@
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 
 namespace VoiceWink.Helpers;
@@ -212,6 +213,11 @@ internal static class AppDialog
 
     /// <summary>A note under the content: 12 px, the contrast-checked grey.</summary>
     internal static TextBlock Note(string text) => Text(text, NoteFontSize, AppTheme.SubtleText);
+
+    /// <summary>Has Narrator read a status line that changed; LiveSetting alone announces nothing in WinUI 3.</summary>
+    internal static void AnnounceLiveRegion(TextBlock target) =>
+        (FrameworkElementAutomationPeer.FromElement(target) ?? FrameworkElementAutomationPeer.CreatePeerForElement(target))
+            ?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
 
     private static ScrollViewer Wrap(FrameworkElement content)
     {

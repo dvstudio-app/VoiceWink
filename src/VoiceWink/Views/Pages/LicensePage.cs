@@ -92,6 +92,7 @@ public sealed class LicensePage : Page
         RequestedTheme = AppTheme.ElementTheme;
         Background = AppTheme.Brush(AppTheme.ContentBg);
         _vm = App.Services.GetRequiredService<LicenseViewModel>();
+        _vm.LinkBlocked += url => _ = BlockedLinkDialog.ShowAddressAsync(XamlRoot, url, _vm.CopyTextAsync);
         BuildUI();
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
@@ -369,7 +370,7 @@ public sealed class LicensePage : Page
         _statePanelHost.Content = plan.Kind switch
         {
             LicensePanelKind.KeyEntry          => BuildKeyEntryPanel(plan, feedback),
-            LicensePanelKind.Tryout            => BuildFirstRunGracePanel(),
+            LicensePanelKind.Tryout            => BuildFirstRunGracePanel(plan),
             LicensePanelKind.Activated         => BuildActivatedPanel(feedback),
             LicensePanelKind.OfflineGrace      => BuildOfflineGracePanel(),
             LicensePanelKind.NeedsRevalidation => BuildNeedsRevalidationPanel(),
@@ -460,7 +461,14 @@ public sealed class LicensePage : Page
             }
         }
 
-        var panel = new StackPanel { Spacing = 10, Children = { intro, keyBox } };
+        var panel = new StackPanel { Spacing = 10, Children = { intro } };
+        // LIC-46: the user's own count and the purchase facts, only once the free trial has ended.
+        if (plan.TrialEndedKeyBox)
+        {
+            if (_vm.TrialUsageLine is { } usage) panel.Children.Add(BodyText(usage));
+            panel.Children.Add(BodyText(TrialEndedLines.PurchaseFacts));
+        }
+        panel.Children.Add(keyBox);
         AppendErrorBannerIfAny(panel);
         panel.Children.Add(buttonRow);
         if (freePathExplanation != null) panel.Children.Add(freePathExplanation);
@@ -555,20 +563,20 @@ public sealed class LicensePage : Page
         TextWrapping = TextWrapping.Wrap,
     };
 
-    private UIElement BuildFirstRunGracePanel()
+    private UIElement BuildFirstRunGracePanel(LicensePanelPlan plan)
     {
         var intro = BodyText(_vm.TrialTimeRemainingDisplay, bold: true);
-        var note = BodyText("All features are unlocked during your free trial. Activate a license key before it ends to keep recording.");
+        var note = BodyText("All features are unlocked during your free trial. Buy a license or activate a key before it ends to keep recording.");
 
-        var activateBtn = AppTheme.CreateAccentButton("Activate now", (_, _) => OpenActivateForm());
-        var buyBtn = CreateBuyButton();
+        var buyBtn = CreateBuyButton(primary: plan.BuyIsPrimary);
+        var keyBtn = AppTheme.CreateSecondaryButton("I have a key", (_, _) => OpenActivateForm());
 
-        var buttonRow = ButtonRow(activateBtn, buyBtn);
+        var buttonRow = ButtonRow(buyBtn, keyBtn);
 
         var forgotLink = CreateForgotKeyLink();
 
         var panel = new StackPanel { Spacing = 10, Children = { intro, note } };
-        // Reachable: an activation attempted from this panel's "Activate now" override can end
+        // Reachable: an activation attempted from this panel's "I have a key" override can end
         // ambiguously, and the resulting seat warning must be visible HERE too — a warning the
         // user cannot see is no warning (Codex round 15).
         AppendErrorBannerIfAny(panel);
@@ -743,9 +751,8 @@ public sealed class LicensePage : Page
         // The support instruction names no key in prose since LIC-28 (owner UAT 181.13, 2026-09-09):
         // the key box's PLACEHOLDER is the stored key, masked (CreateKeyEntryTextBox), so the sentence
         // points at the box. LIC-13 had rendered the masked key as a sentence above an EMPTY box, which
-        // reads as that box's label. Still guarded on a key actually being stored: after a failed
-        // activation from Unlicensed this status is adopted with no key on file, and "shown below"
-        // would then point at the format hint. Appended to the chosen BODY, after the branch, so the
+        // reads as that box's label. Still guarded on a key actually being stored: without
+        // one, "shown below" would point at the format hint. Appended to the chosen BODY, after the branch, so the
         // expired and the generic wording cannot drift apart on it.
         var supportClause = _vm.MaskedKey is { Length: > 0 }
             ? $" If it should be valid, contact {VoiceWinkUrls.SupportEmail} and quote the key shown below."
@@ -758,11 +765,11 @@ public sealed class LicensePage : Page
             // is — a fingerprint mismatch after a hardware or OS change (LicenseService step 2) —
             // and drops "activated on another machine", which never produces this status by itself
             // (a consumed seat surfaces through its own activation-limit message).
-            : "This can happen if the key was revoked, if this machine's hardware no longer matches the one it was activated on, or if the key was mistyped. Enter it again below to re-activate on this machine.";
+            : "This can happen if the key was revoked or if this machine's hardware no longer matches the one it was activated on. Enter it again below to re-activate on this machine.";
         var detail = BodyText(body + supportClause);
         var keyBox = CreateKeyEntryTextBox();
-        // An EXPIRED key is one of the two screens where Buy is the primary (onboarding License step
-        // v2, 2026-09-03; the used-up free trial's key box is the other since LIC-21): days of use
+        // An EXPIRED key is one of the three screens where Buy is the primary (onboarding License step
+        // v2, 2026-09-03; LicensePanelPlan names the other two): days of use
         // sit behind it, which the research basis names as the highest-intent moment. The generic
         // invalid-key branch keeps "Try this key" primary.
         var activateBtn = expired
@@ -925,10 +932,8 @@ public sealed class LicensePage : Page
 
     /// <summary>
     /// The Buy button, with its destination tooltip attached by construction. Four panels offer Buy
-    /// and two of them had been built without the tooltip — the same omission twice, in a file that
-    /// states the reason for it at the two sites that did remember: <c>OpenUrl</c> is fail-soft, so
-    /// the tooltip is the one place the destination survives a blocked browser launch. Making the
-    /// tooltip part of the constructor removes the chance of forgetting it a third time (LIC-13).
+    /// and two of them had been built without the tooltip. Making the tooltip part of the constructor
+    /// removes the chance of forgetting it a third time (LIC-13).
     /// </summary>
     private Button CreateBuyButton(bool primary = false)
     {
@@ -945,7 +950,7 @@ public sealed class LicensePage : Page
 
     private void OpenActivateForm()
     {
-        // Tryout users who click "Activate now" haven't entered a key yet — ask the VM for the key
+        // Tryout users who click "I have a key" haven't entered a key yet — ask the VM for the key
         // form. The request is a panel-plan input the VM owns (LIC-19): the VM clears it on any status
         // transition so a service-driven change wins, and its ReturnToTryout command is the way back.
         // The PropertyChanged rebuild renders the form; the direct rebuild below is idempotent and

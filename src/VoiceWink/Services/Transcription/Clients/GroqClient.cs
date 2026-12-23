@@ -17,6 +17,7 @@ public sealed class GroqClient : ITranscriptionService
     private readonly HttpClient _http;
     private readonly string _apiKey;
     private readonly string _model;
+    private readonly VoiceActivityDetectionService? _vad;
 
     public bool IsReady => !string.IsNullOrEmpty(_apiKey);
 
@@ -36,22 +37,26 @@ public sealed class GroqClient : ITranscriptionService
     // and this repository goes public.
     public HintTransportKind HintTransport => HintTransportKind.None;
 
-    public GroqClient(HttpClient http, string apiKey, string model = "whisper-large-v3-turbo")
+    public GroqClient(HttpClient http, string apiKey, string model = "whisper-large-v3-turbo",
+        VoiceActivityDetectionService? vad = null)
     {
         _http = http;
         _apiKey = apiKey;
         _model = model;
+        _vad = vad;
     }
 
     public async Task<string> TranscribeAsync(string audioFilePath, string? language = null, Models.TranscriptionHints? hints = null, bool diarize = false, CancellationToken ct = default)
     {
         Logger.Information("Groq transcription: {Model}", _model);
 
-        using var fileStream = new FileStream(audioFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        // TRN-123: Whisper writes words nobody said ("Thank you.") over a long silent end.
+        var keepBytes = _vad is null
+            ? null
+            : await Task.Run(() => SilentTail.FindKeepBytesAsync(audioFilePath, _vad.HearsNothingAsync, ct), ct).ConfigureAwait(false);
+        var (audio, fileName) = await CloudUploadAudio.OpenAsync(audioFilePath, ct, keepBytes).ConfigureAwait(false);
         using var content = new MultipartFormDataContent();
-        var fileContent = new StreamContent(fileStream);
-        fileContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
-        content.Add(fileContent, "file", Path.GetFileName(audioFilePath));
+        content.Add(audio, "file", fileName);
         content.Add(new StringContent(_model), "model");
         content.Add(new StringContent("json"), "response_format");
         if (!string.IsNullOrEmpty(language) && language != "auto")

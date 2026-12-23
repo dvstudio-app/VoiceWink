@@ -113,8 +113,9 @@ public sealed class ClipboardService
         // A42 D4: the captured formats that are clipboard-history markers (an earlier VoiceWink paste).
         private readonly IReadOnlyCollection<uint> _markers;
 
-        private ClipboardSnapshot(List<(uint format, byte[] data)>? formats, bool isEmpty, IReadOnlyCollection<uint>? markers = null)
+        private ClipboardSnapshot(List<(uint format, byte[] data)>? formats, bool isEmpty, IReadOnlyCollection<uint>? markers = null, bool asksNotToBeKept = false)
         {
+            AsksNotToBeKept = asksNotToBeKept;
             _formats = formats;
             IsEmpty = isEmpty;
             _markers = markers ?? Array.Empty<uint>();
@@ -122,10 +123,13 @@ public sealed class ClipboardService
 
         public bool IsEmpty { get; }
 
+        /// <summary>PST-25: never put back after a paste (<see cref="PendingClipboardRestore.AsksNotToBeKept"/>).</summary>
+        public bool AsksNotToBeKept { get; }
+
         public static ClipboardSnapshot Empty { get; } = new(null, isEmpty: true);
 
-        public static ClipboardSnapshot FromFormats(List<(uint format, byte[] data)> formats, IReadOnlyCollection<uint>? markers = null)
-            => new(formats, isEmpty: false, markers);
+        public static ClipboardSnapshot FromFormats(List<(uint format, byte[] data)> formats, IReadOnlyCollection<uint>? markers = null, bool asksNotToBeKept = false)
+            => new(formats, isEmpty: false, markers, asksNotToBeKept);
 
         public bool Restore()
         {
@@ -824,7 +828,7 @@ public sealed class ClipboardService
 
     /// <summary>
     /// Paste text at cursor.
-    /// Saves clipboard → sets text → sends Ctrl+V → restores original clipboard after delay.
+    /// Saves clipboard → sets text → sends Ctrl+V → restores the original clipboard after a delay, once delivery is proven (PST-25).
     /// A generated image is never pasted — it is only copied to the clipboard, and never restored over.
     /// </summary>
     /// <param name="focusedElement">
@@ -896,8 +900,9 @@ public sealed class ClipboardService
         if (shouldRestore)
         {
             // PST-19: keep a pending restore's original (shared safely: ClipboardSnapshot.Dispose is a no-op).
+            var sequenceBeforeCapture = SafeClipboardSequence();
             fresh = await CaptureSnapshotAsync().ConfigureAwait(false);
-            savedClipboard = _pendingRestore.ChooseOriginal(fresh);
+            savedClipboard = _pendingRestore.ChooseOriginal(fresh, sequenceBeforeCapture);
             if (savedClipboard != null && !ReferenceEquals(savedClipboard, fresh))
                 Logger.Debug("Clipboard restore: keeping the original from the pending restore (fresh capture {Captured})",
                     fresh != null ? "matched the earlier paste" : "failed");
@@ -916,7 +921,8 @@ public sealed class ClipboardService
             Logger.Write(global::VoiceWink.Helpers.SessionErrorBudget.LevelFor("clipboard-set"),
                 "Failed to set clipboard for paste");
             // PST-19: roll back only a clipboard this write emptied; one it never opened still holds what it held.
-            if (savedClipboard != null && clipboardEmptied)
+            // PST-25: nor one that asks not to be kept, since putting it back can drop that request.
+            if (savedClipboard is { AsksNotToBeKept: false } && clipboardEmptied)
             {
                 try
                 {
@@ -935,6 +941,9 @@ public sealed class ClipboardService
             // the copy-only path, where no paste was ever intended).
             return PasteResult.Fail(PasteAttemptOutcome.ClipboardSetFailed, PasteResultPresentation.ClipboardFailedMessage);
         }
+
+        // PST-25: a copy made after this write moves the number, so the restore leaves it alone.
+        var writtenSequence = SafeClipboardSequence();
 
         // REL-16: the after-set endpoint — its seq also best-effort-tags our own text write.
         // Bounded managed collection + open-free syscalls only; NO logging or process
@@ -1253,6 +1262,7 @@ public sealed class ClipboardService
             // duplicated the user's text. When verification is off (non-Chromium target,
             // unreadable baseline) the check is skipped and this stays today's unconditional
             // success.
+            var deliveryProven = false;
             if (deliveryBaseline is not null)
             {
                 var report = await _deliveryVerifier.VerifyAsync(
@@ -1269,18 +1279,25 @@ public sealed class ClipboardService
                         : PasteAttemptOutcome.ClipboardSetFailed;
                     return PasteResult.Fail(outcome, DeliveryDeclineMessage(report));
                 }
+                deliveryProven = report.Proven;
             }
 
-            // Paste succeeded — schedule deferred clipboard restore and transfer ownership
+            // PST-25: without proof the clipboard may hold the dictation's only copy, so it stays.
+            if (shouldRestore && !deliveryProven)
+                Logger.Information("Clipboard restore skipped: the text was not seen arriving, so it stays on the clipboard");
+            else if (savedClipboard is { AsksNotToBeKept: true })
+                Logger.Information("Clipboard restore skipped: the earlier copy asks not to be kept");
+
+            // Paste proven — schedule deferred clipboard restore and transfer ownership
             // of the snapshot to RestoreSnapshotAfterDelayAsync (it calls RestoreSnapshotAsync
             // which disposes inside its own finally block).
-            if (shouldRestore && savedClipboard != null)
+            if (deliveryProven && savedClipboard is { AsksNotToBeKept: false })
             {
                 var restoreDelay = _settings.GetDouble(AppDefaults.ClipboardRestoreDelay, 2.0);
                 restoreDelay = Math.Max(restoreDelay, 0.25);
 
-                var restoreId = _pendingRestore.Park(savedClipboard, text);
-                _ = RestoreSnapshotAfterDelayAsync(restoreId, savedClipboard, TimeSpan.FromSeconds(restoreDelay), text);
+                var restoreId = _pendingRestore.Park(savedClipboard, text, writtenSequence);
+                _ = RestoreSnapshotAfterDelayAsync(restoreId, savedClipboard, TimeSpan.FromSeconds(restoreDelay), text, writtenSequence);
                 savedClipboard = null; // transfer ownership — do not dispose in finally
             }
 
@@ -1297,7 +1314,7 @@ public sealed class ClipboardService
         {
             // On failure paths, do NOT restore the original clipboard — the transcription
             // text is on the clipboard and the user can manually Ctrl+V it.
-            // On success, savedClipboard is null (ownership transferred to deferred restore).
+            // On a proven paste, savedClipboard is null (ownership transferred to deferred restore).
             // Just dispose the snapshot to release the COM object.
             savedClipboard?.Dispose();
 
@@ -2149,7 +2166,9 @@ public sealed class ClipboardService
                 // earlier VoiceWink paste. A snapshot that failed to capture one is refused below.
                 // Formats that cannot be registered cannot be checked: no snapshot (fail closed).
                 var markers = RegisterHistoryExclusionFormats(NativeInterop.RegisterClipboardFormat);
-                if (markers is null) return null;
+                var exclusion = NativeInterop.RegisterClipboardFormat(PendingClipboardRestore.MonitorExclusionFormat);
+                if (markers is null || exclusion == 0) return null;
+                var hiddenFromMonitors = NativeInterop.IsClipboardFormatAvailable(exclusion);
                 var presentMarkers = markers.Where(NativeInterop.IsClipboardFormatAvailable).ToArray();
                 var textAdvertised = NativeInterop.IsClipboardFormatAvailable(NativeInterop.CF_UNICODETEXT);
 
@@ -2165,9 +2184,11 @@ public sealed class ClipboardService
                 const uint CF_DSPENHMETAFILE = 0x008E;
 
                 var formats = new List<(uint format, byte[] data)>();
+                var offered = 0;
                 uint fmt = 0;
                 while ((fmt = NativeInterop.EnumClipboardFormats(fmt)) != 0)
                 {
+                    offered++;
                     if (fmt is CF_BITMAP or CF_METAFILEPICT or CF_PALETTE or CF_ENHMETAFILE
                             or CF_OWNERDISPLAY or CF_DSPBITMAP or CF_DSPENHMETAFILE)
                         continue;
@@ -2203,8 +2224,10 @@ public sealed class ClipboardService
 
                 if (formats.Count == 0)
                 {
-                    Logger.Debug("Clipboard snapshot: no formats captured (all had zero-size handles)");
-                    return ClipboardSnapshot.Empty;
+                    // PST-25: restoring Empty clears the clipboard, so content we could not copy is no snapshot.
+                    if (offered == 0) return ClipboardSnapshot.Empty;
+                    Logger.Warning("Clipboard snapshot: none of the {Offered} formats could be captured; no snapshot", offered);
+                    return null;
                 }
 
                 if (!SnapshotKeepsMarkers(presentMarkers, formats.Select(f => f.format)))
@@ -2213,8 +2236,9 @@ public sealed class ClipboardService
                     return null;
                 }
 
-                Logger.Debug("Clipboard snapshot captured: {Count} format(s)", formats.Count);
-                return ClipboardSnapshot.FromFormats(formats, presentMarkers);
+                Logger.Debug("Clipboard snapshot captured: {Count} of {Offered} format(s)", formats.Count, offered);
+                return ClipboardSnapshot.FromFormats(formats, presentMarkers,
+                    PendingClipboardRestore.AsksNotToBeKept(hiddenFromMonitors, presentMarkers, formats));
             }
             finally
             {
@@ -2247,7 +2271,7 @@ public sealed class ClipboardService
         }
     }
 
-    private async Task RestoreSnapshotAfterDelayAsync(long restoreId, ClipboardSnapshot snapshot, TimeSpan delay, string pastedText)
+    private async Task RestoreSnapshotAfterDelayAsync(long restoreId, ClipboardSnapshot snapshot, TimeSpan delay, string pastedText, uint writtenSequence)
     {
         global::System.Threading.Interlocked.Increment(ref _pendingRestores);
         try
@@ -2270,7 +2294,7 @@ public sealed class ClipboardService
                     return;
                 }
 
-                restored = await RunOnMainDispatcherAsync(() => CompareAndRestoreCoreUnderLease(snapshot, pastedText))
+                restored = await RunOnMainDispatcherAsync(() => CompareAndRestoreCoreUnderLease(snapshot, pastedText, writtenSequence))
                     .ConfigureAwait(false);
             }
             finally
@@ -2303,13 +2327,17 @@ public sealed class ClipboardService
     /// completion replaced the text — skips the restore), and restore the snapshot on a match.
     /// Returns null when skipped, else the restore result. Lock-free w.r.t. the write lease.
     /// </summary>
-    private static bool? CompareAndRestoreCoreUnderLease(ClipboardSnapshot snapshot, string pastedText)
+    private static bool? CompareAndRestoreCoreUnderLease(ClipboardSnapshot snapshot, string pastedText, uint writtenSequence)
     {
         if (!ClipboardAccess.TryOpen())
             return false;
 
         try
         {
+            // PST-25: the number also catches a user who copied the same text again.
+            if (!PendingClipboardRestore.IsUnchanged(writtenSequence, SafeClipboardSequence()))
+                return null;
+
             var current = ReadUnicodeTextUnderOpenClipboard();
             if (current != pastedText)
                 return null;

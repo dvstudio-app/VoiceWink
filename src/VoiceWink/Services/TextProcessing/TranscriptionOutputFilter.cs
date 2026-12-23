@@ -64,7 +64,8 @@ public sealed class TranscriptionOutputFilter
     /// <param name="wavPath">Path to 16kHz mono 16-bit WAV file.</param>
     /// <param name="rmsThresholdDb">RMS threshold in dB. Default -60 dB sits well
     /// below normal speech (~-45 dB) but above true silence (~-78 dB).</param>
-    public static bool IsSilentWav(string wavPath, double rmsThresholdDb = -60)
+    /// <param name="logPrefix">Put before its lines when the audio is not a dictation's (ENH-50b).</param>
+    public static bool IsSilentWav(string wavPath, double rmsThresholdDb = -60, string logPrefix = "")
     {
         try
         {
@@ -96,9 +97,9 @@ public sealed class TranscriptionOutputFilter
 
             var isSilent = rmsDb < rmsThresholdDb;
             if (isSilent)
-                Logger.Information("Silent recording detected: RMS={Rms:F1} dB (threshold={Threshold} dB)", rmsDb, rmsThresholdDb);
+                Logger.Information(logPrefix + "Silent recording detected: RMS={Rms:F1} dB (threshold={Threshold} dB)", rmsDb, rmsThresholdDb);
             else
-                Logger.Debug("Audio level: RMS={Rms:F1} dB", rmsDb);
+                Logger.Debug(logPrefix + "Audio level: RMS={Rms:F1} dB", rmsDb);
 
             return isSilent;
         }

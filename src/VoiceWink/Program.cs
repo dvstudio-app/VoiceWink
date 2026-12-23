@@ -3,6 +3,7 @@ namespace VoiceWink;
 using Velopack;
 using global::Microsoft.Windows.ApplicationModel.DynamicDependency;
 using VoiceWink.Helpers;
+using VoiceWink.Services.Http;
 using VoiceWink.Services.System;
 
 /// <summary>
@@ -182,6 +183,8 @@ public static class Program
         // class is first touched. By here, Bootstrap.TryInitialize has
         // guaranteed runtime presence + activation.
         // ─────────────────────────────────────────────────────────────────────
+        // NET-15: before the first request; crash reporting starts inside WinUIBootstrap.Run.
+        VoiceWinkHttpClients.AnswerProxyWithWindowsLogin(PrereqInstaller.LogPublic);
         WinUIBootstrap.Run();
     }
 }

@@ -765,6 +765,10 @@ internal static class ModelRatings
 
     internal static string Stars(int filled) => new string('★', filled) + new string('☆', 5 - filled);
 
+    /// <summary>A11Y-5: a rating line as a screen reader should say it, "4 of 5" for each run of stars.</summary>
+    internal static string Spoken(string visible) => global::System.Text.RegularExpressions.Regex.Replace(
+        visible, "[★☆]{5}", stars => $"{stars.Value.Count(star => star == '★')} of 5");
+
     /// <summary>The Models-page row subtitle. Format is unchanged from the hand-written version
     /// — TRN-3 moved where the stars come from, not how they look.
     ///

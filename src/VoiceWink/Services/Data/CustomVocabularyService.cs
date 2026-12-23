@@ -67,6 +67,16 @@ public sealed class CustomVocabularyService
         }
     }
 
+    /// <summary>HIS-26: puts a deleted word back under its own Id, which keeps its place in the hint order; nothing when it was added again meanwhile.</summary>
+    public async Task RestoreAsync(VocabularyWord word, CancellationToken ct = default)
+    {
+        using var db = _dbFactory.CreateDbContext();
+        var present = await db.VocabularyWords.Select(w => w.Word).ToListAsync(ct).ConfigureAwait(false);
+        if (present.Contains(word.Word, StringComparer.OrdinalIgnoreCase)) return;
+        db.VocabularyWords.Add(word);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Returns the vocabulary terms for a transcription pass from a single DB query,
     /// in INSERTION ORDER (<c>OrderBy(Id)</c> — deterministic, so provider budget

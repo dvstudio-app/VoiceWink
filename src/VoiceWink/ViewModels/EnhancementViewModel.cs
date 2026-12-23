@@ -24,6 +24,7 @@ public partial class EnhancementViewModel : ObservableObject
     private readonly ApiKeyManager _apiKeys;
     private readonly Services.System.SettingsService _settings;
     private readonly Services.AIEnhancement.LocalEngine.BuiltInModelAdoption? _adoption;
+    private readonly Services.AppMode.AppModeManager? _appModes;
 
     [ObservableProperty] private bool _isEnabled;
     [ObservableProperty] private AIProvider _selectedProvider;
@@ -141,8 +142,10 @@ public partial class EnhancementViewModel : ObservableObject
         Services.AIEnhancement.LocalEngine.LocalModelStore? localModels = null,
         Services.AIEnhancement.LocalEngine.OnThisPcEngine? onThisPc = null,
         Services.System.AppRestartService? appRestart = null,
-        Services.AIEnhancement.LocalEngine.BuiltInModelAdoption? adoption = null)
+        Services.AIEnhancement.LocalEngine.BuiltInModelAdoption? adoption = null,
+        Services.AppMode.AppModeManager? appModes = null)
     {
+        _appModes = appModes;
         LocalModels = localModels;
         OnThisPc = onThisPc;
         AppRestart = appRestart;
@@ -316,13 +319,37 @@ public partial class EnhancementViewModel : ObservableObject
             Services.AIEnhancement.LocalEngine.OnThisPcAvailability.IsOffered,
             id => LocalModels?.IsInstalled(id) == true, out model);
 
-    /// <summary>UI-58: whether a dictation runs AI and where its text goes, from the stored switch and provider, never this view model's cached copies.</summary>
+    /// <summary>PRV-7: the switch, for the Models page's data route tag.</summary>
+    internal bool LocalOnly => LocalOnlyMode.IsOn(_settings);
+
+    /// <summary>UI-58: whether a dictation runs AI (switch on, a prompt active) and where its text goes, from the stored switch and provider, never this view model's cached copies.</summary>
     internal (bool AiOn, DataRouteTag.Route? Text) StoredTextRoute()
     {
-        if (!_enhancement.IsEnabled)
+        if (!_enhancement.IsEnabled || _enhancement.GetActivePrompt() is null)
             return (false, null);
         var route = PromptThatWillRun.Route(_enhancement, _settings, viewModelIsEnabled: true);
+        if (_enhancement.IsBlockedByLocalOnly(route)) // PRV-7: nothing is sent, so no destination is named.
+            return (true, null);
         return (true, DataRouteTag.Text(route, ReadinessOf(route, out _), _enhancement.SelectedProvider, LocalServerRemoteHost));
+    }
+
+    /// <summary>ENH-49: whether AI enhancement, once turned on, would clean dictations with a built-in model, from the stored provider.</summary>
+    /// <param name="recommendedModel">The built-in model recommended for this PC, or null when none is.</param>
+    internal bool WouldRunOnThisPc(string? recommendedModel)
+    {
+        var route = PromptThatWillRun.Route(_enhancement, _settings, IsEnabled);
+        return recommendedModel is not null
+               && Services.AIEnhancement.LocalEngine.OnThisPcAvailability.IsOffered
+               && _enhancement.SelectedProvider == AIProvider.OnThisPc
+               && !route.IsImage && !route.HasTextOverride;
+    }
+
+    /// <summary>APM-5: whether the text enhancement with this Id can run now: it exists, its model is ready and Local only allows it.</summary>
+    internal bool CanRunText(string promptId)
+    {
+        if (_enhancement.GetPrompts().FirstOrDefault(p => p.Id == promptId) is not { } prompt) return false;
+        var route = PromptThatWillRun.Route(prompt, [], "", viewModelIsEnabled: true);
+        return !route.IsImage && !_enhancement.IsBlockedByLocalOnly(route) && ReadinessOf(route, out _) == TextReadiness.Ready;
     }
 
     /// <summary>ENH-48: the switch, once turned on, restores <paramref name="prompt"/>.</summary>
@@ -1319,17 +1346,19 @@ public partial class EnhancementViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Get templates that haven't been added yet. Shows all templates (including translations)
-    /// minus any prompts the user already has with a matching title OR SeedKey (so a renamed
+    /// Get templates that haven't been added yet: no prompt has a matching title OR SeedKey (so a renamed
     /// seeded default doesn't re-offer its template and create a duplicate SeedKey — UPD-4).
+    /// Translation is always there: a user can have one per language (ENH-14).
     /// </summary>
     public TemplatePrompt[] GetAvailableTemplates()
     {
         var allTitles = Prompts.Select(p => p.Title).ToHashSet();
         var allSeedKeys = Prompts.Where(p => !string.IsNullOrEmpty(p.SeedKey)).Select(p => p.SeedKey!).ToHashSet();
-        return PromptTemplates.Extended
-            .Where(t => !allTitles.Contains(t.Title) && !allSeedKeys.Contains(t.Key))
-            .ToArray();
+        return
+        [
+            .. PromptTemplates.All.Where(t => !allTitles.Contains(t.Title) && !allSeedKeys.Contains(t.Key)),
+            PromptTemplates.Translation,
+        ];
     }
 
     [RelayCommand]
@@ -1376,6 +1405,34 @@ public partial class EnhancementViewModel : ObservableObject
         prompt.Title = title;
         prompt.PromptText = promptText;
         SavePrompts();
+    }
+
+    /// <summary>Adds a personal copy of a built-in; with <paramref name="takeOver"/> the hotkey, active state and app modes move to it (PRM-11).</summary>
+    public CustomPrompt CopyBuiltIn(CustomPrompt original, bool takeOver)
+    {
+        // A form left open over a page change holds an instance the list has since replaced.
+        original = Prompts.FirstOrDefault(p => p.Id == original.Id) ?? original;
+        var copy = BuiltInEnhancement.AddCopy(Prompts, original, takeOver);
+        SavePrompts();
+        if (takeOver)
+        {
+            // Links move after the prompts are stored, so an interruption leaves them on the original.
+            _appModes?.RelinkEnhancement(original.Id, copy.Id);
+            if (_settings.GetString(AppDefaults.LastActivePromptId, "") == original.Id)
+                _settings.SetString(AppDefaults.LastActivePromptId, copy.Id);
+            if (!string.IsNullOrEmpty(copy.Hotkey))
+                ((App)App.Current).RegisterPromptHotkeys();
+        }
+        Logger.Information("Personal copy made of built-in {SeedKey}, takeOver={TakeOver}", original.SeedKey, takeOver);
+        return copy;
+    }
+
+    /// <summary>Puts a built-in back to its shipped content, which also lets updates change it again (PRM-11).</summary>
+    public void ResetToDefault(CustomPrompt prompt)
+    {
+        BuiltInEnhancement.Reset(prompt);
+        SavePrompts();
+        Logger.Information("Built-in {SeedKey} reset to default", prompt.SeedKey);
     }
 
     /// <summary>

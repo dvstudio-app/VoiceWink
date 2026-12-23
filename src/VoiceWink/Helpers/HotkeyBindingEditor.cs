@@ -159,6 +159,9 @@ internal sealed class HotkeyBindingEditor
         // owner's first live look read "No modifie" (2026-08-30).
         _modifierCombo = new ComboBox { Width = ModifierComboWidth, VerticalAlignment = VerticalAlignment.Center };
         _keyCombo = new ComboBox { Width = KeyComboWidth, VerticalAlignment = VerticalAlignment.Center };
+        // Two pickers share one title, so each says which half it is (A11Y-4).
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_modifierCombo, $"{title}, modifier");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_keyCombo, $"{title}, key");
         AppTheme.AllowParentScroll(_modifierCombo);
         AppTheme.AllowParentScroll(_keyCombo);
 

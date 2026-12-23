@@ -37,7 +37,9 @@ public sealed record TranscriptionRetryContext(
                                           // for the failed attempt", and overloading it would
                                           // rewrite that meaning on every re-arm. NEVER written
                                           // back to settings — this is per-run only (owner rule)
-    string? UserLanguagePick = null)      // ditto for the recognition language
+    string? UserLanguagePick = null,      // ditto for the recognition language
+    uint TargetPid = 0,                   // PST-27: TargetWindow's process, so a recycled handle never reads as the original
+    bool KeepText = false)                // PST-27: this run neither pastes nor copies; never carried by Build
 {
     /// <summary>
     /// The ONLY pipeline construction point for <see cref="TranscriptionRetryContext"/> —
@@ -55,11 +57,14 @@ public sealed record TranscriptionRetryContext(
         string? linkedEnhancementId,
         CustomPrompt? hotkeyPromptOverride,
         IntPtr targetWindow,
+        uint targetPid,
         bool wasPushToTalk,
         TranscriptionRetryContext? consumedRetry,
         bool armFromNoSpeechBlock = false)
         => new(wavPath, modelOverride, languageOverride, linkedEnhancementId,
-            hotkeyPromptOverride, targetWindow, wasPushToTalk,
+            hotkeyPromptOverride,
+            // PST-27: a second failure still compares with the dictation's own window, not the last retry's.
+            consumedRetry?.TargetWindow ?? targetWindow, wasPushToTalk,
             SkipEchoGate: consumedRetry?.SkipEchoGate ?? false,
             SkipNoSpeechGate: armFromNoSpeechBlock || (consumedRetry?.SkipNoSpeechGate ?? false),
             // TRN-17: the picks carry too, and for a reason the Skip flags do not share. They do not
@@ -67,5 +72,6 @@ public sealed record TranscriptionRetryContext(
             // pick — they are what that dialog PRE-SELECTS. Without the carry, a second failure
             // re-opens defaulted back to the global setting the user just chose against.
             UserModelPick: consumedRetry?.UserModelPick,
-            UserLanguagePick: consumedRetry?.UserLanguagePick);
+            UserLanguagePick: consumedRetry?.UserLanguagePick,
+            TargetPid: consumedRetry?.TargetPid ?? targetPid);
 }

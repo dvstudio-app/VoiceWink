@@ -1,6 +1,8 @@
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Input;
@@ -84,6 +86,7 @@ public static class AppTheme
     public static Windows.UI.Color TextPrimary => Current.TextPrimary;
     public static Windows.UI.Color TextSecondary => Current.TextSecondary;
     public static Windows.UI.Color SubtleText => Current.SubtleText;
+    /// <summary>For decorative icons, dots and disabled entries only: too pale to read as text, which uses <see cref="SubtleText"/> (A11Y-6).</summary>
     public static Windows.UI.Color DimText => Current.DimText;
     public static Windows.UI.Color ActivePillBg => Current.ActivePillBg;
     public static Windows.UI.Color HoverBg => Current.HoverBg;
@@ -269,6 +272,13 @@ public static class AppTheme
 
     // ── Factory methods ────────────────────────────────────────────
 
+    /// <summary>A11Y-5: marks a title as a heading, so a screen reader can jump to it.</summary>
+    internal static TextBlock AsHeading(this TextBlock title, int level)
+    {
+        AutomationProperties.SetHeadingLevel(title, (AutomationHeadingLevel)level);
+        return title;
+    }
+
     /// <summary>Large title + dim subtitle for page header.</summary>
     public static StackPanel CreatePageHeader(string title, string? subtitle = null, bool centered = false)
     {
@@ -284,7 +294,7 @@ public static class AppTheme
             Foreground = Brush(TextPrimary),
             HorizontalAlignment = align,
             TextAlignment = textAlign
-        });
+        }.AsHeading(1));
 
         if (subtitle != null)
         {
@@ -376,7 +386,7 @@ public static class AppTheme
             FontWeight = FontWeights.SemiBold,
             Foreground = Brush(TextPrimary),
             VerticalAlignment = VerticalAlignment.Center,
-        });
+        }.AsHeading(2));
         Grid.SetColumn(marker, 1);
         grid.Children.Add(marker);
         return grid;
@@ -408,7 +418,7 @@ public static class AppTheme
             FontWeight = FontWeights.SemiBold,
             Foreground = Brush(TextPrimary),
             Margin = new Thickness(0, SectionSpacing, 0, 12)
-        };
+        }.AsHeading(2);
     }
 
     /// <summary>
@@ -438,6 +448,16 @@ public static class AppTheme
     /// </summary>
     public static (TextBlock block, Action<string?, string> applyLink) CreateInlineLink(double fontSize)
         => BuildLinkedText(labelText: null, fontSize, labelForeground: null, fontSize, labelWeight: null);
+
+    internal const string KeyGuideText = "API key setup guide";
+
+    /// <summary>The key setup guide's link, for the places that ask for a cloud API key (UI-56).</summary>
+    public static TextBlock CreateKeyGuideLink(double fontSize)
+    {
+        var (block, applyLink) = CreateInlineLink(fontSize);
+        applyLink(VoiceWinkUrls.ByokSetup, KeyGuideText);
+        return block;
+    }
 
     private static (TextBlock block, Action<string?, string> applyLink) BuildLinkedText(
         string? labelText,
@@ -592,6 +612,7 @@ public static class AppTheme
             FontWeight = FontWeights.SemiBold,
             Foreground = Brush(TextPrimary)
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(toggle, titleBlock); // Narrator reads the title (A11Y-4)
 
         var leftPanel = new StackPanel
         {
@@ -681,13 +702,18 @@ public static class AppTheme
 
     /// <summary>A heading inside a combo's list: a disabled item, so it is never selected, and the
     /// selection readers (which read a string <c>SelectedItem</c>) never see it.</summary>
-    public static void AddComboGroupHeader(ComboBox combo, string label) => combo.Items.Add(new ComboBoxItem
+    public static void AddComboGroupHeader(ComboBox combo, string label)
     {
-        Content = $"\u2500\u2500\u2500 {label} \u2500\u2500\u2500",
-        IsEnabled = false,
-        Foreground = Brush(DimText),
-        FontSize = 11
-    });
+        var header = new ComboBoxItem
+        {
+            Content = $"\u2500\u2500\u2500 {label} \u2500\u2500\u2500",
+            IsEnabled = false,
+            FontSize = 11
+        };
+        // The disabled state paints over the item's own Foreground with this resource (A11Y-6).
+        header.Resources["ComboBoxItemForegroundDisabled"] = Brush(SubtleText);
+        combo.Items.Add(header);
+    }
 
     /// <summary>Adds provider display labels in <see cref="ProviderListLayout"/> order, with its
     /// "Local" / "Cloud" headings. Items stay the plain label strings every reader parses back
@@ -1062,6 +1088,7 @@ public static class AppTheme
             Foreground = Brush(TextPrimary),
             VerticalAlignment = VerticalAlignment.Center
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(combo, titleBlock); // Narrator reads the title (A11Y-4)
 
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1387,6 +1414,15 @@ public static class AppTheme
         return button;
     }
 
+    /// <summary>A11Y-8: a button with no face of its own; a caller that needs one sets it with <see cref="SetButtonPalette"/>.</summary>
+    public static Button CreatePlainButton(UIElement content, Thickness padding, double cornerRadius, RoutedEventHandler onClick)
+    {
+        var button = NewThemedButton(content, Colors.Transparent, Colors.Transparent, Colors.Transparent,
+            border: null, padding, cornerRadius);
+        button.Click += onClick;
+        return button;
+    }
+
     /// <summary>Blue filled accent button.</summary>
     public static Button CreateAccentButton(string text, RoutedEventHandler? onClick = null)
     {
@@ -1517,6 +1553,17 @@ public static class AppTheme
         },
     };
 
+    /// <summary>The green "Best for this PC" tag after a model's name and size, on the Models and AI Enhancement pages.</summary>
+    public static Microsoft.UI.Xaml.Documents.Run CreateBestForThisPcTag() => new()
+    {
+        // Non-breaking spaces: on a narrow page the tag moves to the next line whole
+        // instead of splitting after "this" (owner, 2026-10-09).
+        Text = "  Best\u00A0for\u00A0this\u00A0PC",
+        FontSize = 12,
+        FontWeight = FontWeights.SemiBold,
+        Foreground = Brush(AccentGreenText),
+    };
+
     /// <summary>Subtle secondary button with border.</summary>
     public static Button CreateSecondaryButton(string text, RoutedEventHandler? onClick = null)
     {
@@ -1529,11 +1576,10 @@ public static class AppTheme
     /// <summary>
     /// A glyph-only button — a 24×24 <see cref="Button"/> around a <see cref="Viewbox"/> holding a
     /// <see cref="FontIcon"/> — for an action that belongs BESIDE a line of text rather than in a
-    /// button row (LIC-25: the License page's refresh beside the status chip). History's per-row
-    /// copy/redo controls are the same shape, built inline before this existed and left as they are:
-    /// their hover colours carry meaning of their own. Neutral hover (<see cref="HoverBg"/>), never a
-    /// tinted one — green means success in this app. The accessible name doubles as the tooltip: a
-    /// glyph names nothing, to a pointer user or to Narrator.
+    /// button row (LIC-25: the License page's refresh beside the status chip). Neutral hover
+    /// (<see cref="HoverBg"/>) unless the caller's hover colour carries a meaning, as History's green
+    /// redo and blue "new image" do (A11Y-8). The accessible name doubles as the tooltip: a glyph
+    /// names nothing, to a pointer user or to Narrator.
     ///
     /// <para><paramref name="glyphSize"/> tunes the GLYPH only; the 24 DIP border is fixed and is the
     /// pointer target (LIC-26, Codex plan round). The two were separated rather than scaled together
@@ -1552,7 +1598,8 @@ public static class AppTheme
     /// rounding cannot place anything at 0.75, so the License page passes 1.</para>
     /// </summary>
     public static Button CreateIconButton(string glyph, string accessibleName, RoutedEventHandler onClick,
-                                          double glyphSize = 12, double glyphOffsetY = 0)
+                                          double glyphSize = 12, double glyphOffsetY = 0,
+                                          Windows.UI.Color? hoverBackground = null, Windows.UI.Color? hoverForeground = null)
     {
         var icon = new FontIcon
         {
@@ -1569,14 +1616,15 @@ public static class AppTheme
             Margin = new Thickness(0, glyphOffsetY, 0, -glyphOffsetY),
             Child = icon,
         };
-        var button = NewThemedButton(glyphBox, Colors.Transparent, HoverBg, HoverBg, border: null,
+        var hoverFace = hoverBackground ?? HoverBg;
+        var button = NewThemedButton(glyphBox, Colors.Transparent, hoverFace, hoverFace, border: null,
             new Thickness(0), cornerRadius: 4);
         button.Width = 24;
         button.Height = 24;
         button.VerticalAlignment = VerticalAlignment.Center;
 
         OnPointerHover(button,
-            () => icon.Foreground = Brush(TextSecondary),
+            () => icon.Foreground = Brush(hoverForeground ?? TextSecondary),
             () => icon.Foreground = Brush(SubtleText));
         button.Click += onClick;
 
@@ -1842,5 +1890,37 @@ public static class AppTheme
             pageHost.Child = content;
         else
             page.Content = CreatePageScrollWrapper(content);
+    }
+
+    /// <summary>Opens a page scrolled so <paramref name="target"/> sits one page padding below the top, then runs <paramref name="then"/>.</summary>
+    internal static void ScrollToOnLoad(Page page, Func<FrameworkElement> target, Action? then = null)
+    {
+        page.Loaded += OnLoaded;
+
+        void OnLoaded(object sender, RoutedEventArgs e)
+        {
+            page.Loaded -= OnLoaded; // once: a revisit never moves the page
+            // Low priority, so the first layout pass has placed the target.
+            page.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (page.Content is not ScrollViewer scroller || target() is not { IsLoaded: true } element) return;
+                scroller.UpdateLayout(); // a list the page filled on load has to count
+                var top = element.TransformToVisual(scroller)
+                    .TransformPoint(new global::Windows.Foundation.Point(0, 0)).Y + scroller.VerticalOffset;
+                scroller.ChangeView(null, Math.Max(0, top - PagePadding), null, disableAnimation: true);
+                scroller.UpdateLayout();
+                // One turn later, so a drop-down opens where the scrolled picker is.
+                if (then is not null)
+                    page.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => then());
+            });
+        }
+    }
+
+    /// <summary>Focuses a picker and opens its list.</summary>
+    internal static void OpenPicker(ComboBox combo)
+    {
+        if (!combo.IsLoaded) return;
+        combo.Focus(FocusState.Programmatic);
+        combo.IsDropDownOpen = true;
     }
 }

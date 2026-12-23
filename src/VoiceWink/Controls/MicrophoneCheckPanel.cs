@@ -316,5 +316,5 @@ internal sealed class MicrophoneCheckPanel : StackPanel
     }
 
     private static TextBlock SettingsLink(string text, string uri, string? tooltip = null) =>
-        AppTheme.CreateActionLink(text, () => ShellLink.TryOpen(uri), tooltip);
+        AppTheme.CreateActionLink(text, () => _ = ShellLink.TryOpenAsync(uri), tooltip);
 }

@@ -106,7 +106,7 @@ public sealed class EnhancementPage : Page
     /// they sit on a common baseline — see that method's remarks for why a HyperlinkButton beside
     /// the label could not be made to align.</para>
     /// </summary>
-    private TextBlock BuildApiKeyLabelRow(
+    private FlowPanel BuildApiKeyLabelRow(
         string labelText,
         Func<AIProvider> currentProvider,
         string providerPropertyName,
@@ -115,11 +115,15 @@ public sealed class EnhancementPage : Page
     {
         var (block, applyLink) = AppTheme.CreateLabelWithLink(
             labelText, 13, AppTheme.Brush(AppTheme.SubtleText), linkFontSize: 13);
-        block.Margin = new Thickness(0, 12, 0, 6);
+        var guide = AppTheme.CreateKeyGuideLink(13);
 
-        void ApplyState() => applyLink(
-            ProviderConsoleUrls.ForProvider(currentProvider()),
-            hasStoredKey() ? "Manage API key" : "Get API key");
+        void ApplyState()
+        {
+            var consoleUrl = ProviderConsoleUrls.ForProvider(currentProvider());
+            applyLink(consoleUrl, hasStoredKey() ? "Manage API key" : "Get API key");
+            // UI-56: the guide covers cloud keys only, so it hides with the console link.
+            guide.Visibility = consoleUrl is null ? Visibility.Collapsed : Visibility.Visible;
+        }
         ApplyState();
 
         PropertyChangedEventHandler stateChangedHandler = (_, e) =>
@@ -129,7 +133,12 @@ public sealed class EnhancementPage : Page
         };
         RegisterViewModelSubscription(stateChangedHandler);
 
-        return block;
+        return new FlowPanel
+        {
+            HorizontalSpacing = 12,
+            Margin = new Thickness(0, 12, 0, 6),
+            Children = { block, guide },
+        };
     }
 
     private void AttachHandlers()
@@ -216,7 +225,7 @@ public sealed class EnhancementPage : Page
         ToggleSwitch? enableSwitchRef = null;
         var enableToggle = AppTheme.CreateToggleSetting(
             "Enable AI Enhancement",
-            "Turn on AI-powered enhancement features",
+            "When off, an enhancement hotkey, a trigger word or an App Mode rule can still run AI.",
             _viewModel.IsEnabled,
             isOn =>
             {
@@ -392,20 +401,6 @@ public sealed class EnhancementPage : Page
 
             var refreshIcon = new FontIcon { Glyph = "\uE72C", FontSize = 14, Foreground = AppTheme.Brush(AppTheme.SubtleText) };
             var loadingRing = new ProgressRing { Width = 14, Height = 14, IsActive = false, Foreground = AppTheme.Brush(AppTheme.AccentBlueText) };
-            var refreshBtn = new Border
-            {
-                Width = 34, Height = 34,
-                CornerRadius = new CornerRadius(8),
-                Background = AppTheme.Brush(AppTheme.CardBg),
-                BorderBrush = AppTheme.Brush(AppTheme.CardBorderColor),
-                BorderThickness = new Thickness(1),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = refreshIcon
-            };
-            var normalBg = AppTheme.Brush(AppTheme.CardBg);
-            var hoverBg = AppTheme.Brush(AppTheme.HoverBg);
-            refreshBtn.PointerEntered += (_, _) => refreshBtn.Background = hoverBg;
-            refreshBtn.PointerExited += (_, _) => refreshBtn.Background = normalBg;
             // ENH-1: single error line per provider row, fed by the VM's fetch-error
             // observable (the fetch commands swallow their exceptions, so a throw-only
             // inline error would stay permanently dark — the observable carries WHY,
@@ -434,9 +429,12 @@ public sealed class EnhancementPage : Page
             };
             RegisterViewModelSubscription(fetchErrorChangedHandler);
 
-            refreshBtn.Tapped += async (_, _) =>
+            Button refreshBtn = null!;
+            refreshBtn = AppTheme.CreateCardButton(refreshIcon, async (_, _) =>
             {
-                refreshBtn.Child = loadingRing;
+                // The button keeps its focus during a fetch, so a second press must not start another.
+                if (loadingRing.IsActive) return;
+                refreshBtn.Content = loadingRing;
                 loadingRing.IsActive = true;
                 try
                 {
@@ -456,10 +454,16 @@ public sealed class EnhancementPage : Page
                 finally
                 {
                     loadingRing.IsActive = false;
-                    refreshBtn.Child = refreshIcon;
+                    refreshBtn.Content = refreshIcon;
                 }
-            };
-            ToolTipService.SetToolTip(refreshBtn, $"Fetch available models");
+            });
+            refreshBtn.Width = 34;
+            refreshBtn.Height = 34;
+            refreshBtn.Padding = new Thickness(0);
+            refreshBtn.CornerRadius = new CornerRadius(8);
+            refreshBtn.HorizontalContentAlignment = HorizontalAlignment.Center;
+            refreshBtn.VerticalAlignment = VerticalAlignment.Center;
+            AppTheme.SetIconLabel(refreshBtn, "Fetch available models");
 
             var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             row.Children.Add(combo);
@@ -721,7 +725,7 @@ public sealed class EnhancementPage : Page
         {
             Text = "Used by image generation enhancements (e.g. Generate Image).",
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             Margin = new Thickness(0, 4, 0, 0)
         };
 
@@ -1232,7 +1236,7 @@ public sealed class EnhancementPage : Page
             {
                 Text = "Add an enhancement or pick one from the templates.",
                 FontSize = 13,
-                Foreground = AppTheme.Brush(AppTheme.DimText),
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
                 Margin = new Thickness(0, 4, 0, 0)
@@ -1319,24 +1323,31 @@ public sealed class EnhancementPage : Page
         {
             Text = prompt.PromptText,
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 4, 0, 0),
             MaxLines = prompt.IsActive ? 0 : 3,
             TextTrimming = prompt.IsActive ? TextTrimming.None : TextTrimming.CharacterEllipsis
         };
 
-        // For inactive prompts, allow click to expand/collapse
+        // For inactive prompts, the text is a button that expands and collapses it
+        FrameworkElement promptPreview = previewBlock;
         if (!prompt.IsActive)
         {
             var isExpanded = false;
-            previewBlock.Tapped += (_, _) =>
+            Button expandBtn = null!;
+            expandBtn = AppTheme.CreatePlainButton(previewBlock, new Thickness(0), 4, (_, _) =>
             {
                 isExpanded = !isExpanded;
                 previewBlock.MaxLines = isExpanded ? 0 : 3;
                 previewBlock.TextTrimming = isExpanded ? TextTrimming.None : TextTrimming.CharacterEllipsis;
-            };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(expandBtn, isExpanded ? "Show less" : "Show all text");
+            });
+            expandBtn.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            // Help text, not the name: a name would replace the prompt text Narrator reads.
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(expandBtn, "Show all text");
+            promptPreview = expandBtn;
         }
+        promptPreview.Margin = new Thickness(0, 4, 0, 0);
 
         // Type badge: "Image" or "Text"
         var typeBadgeColor = prompt.IsImageGeneration
@@ -1353,7 +1364,7 @@ public sealed class EnhancementPage : Page
             Padding = new Thickness(8, 2, 8, 2),
             Child = new TextBlock
             {
-                Text = prompt.IsImageGeneration ? "Image" : "Text",
+                Text = prompt.IsImageGeneration ? "Image" : TranslationPrompt.LanguageOf(prompt) != null ? "Translation" : "Text",
                 FontSize = 11,
                 Foreground = AppTheme.Brush(typeBadgeColor)
             }
@@ -1409,8 +1420,9 @@ public sealed class EnhancementPage : Page
             triggerPanel.Children.Add(new Border { Padding = new Thickness(0, 2, 0, 2), Child = micContent });
             foreach (var word in prompt.TriggerWords)
             {
-                var conflicting = FindConflictingPrompt(word, prompt);
-                var isConflict = conflicting != null;
+                // Only the prompt that loses is marked.
+                var winner = BuiltInEnhancement.RunsFor(word, prompt, _viewModel.Prompts);
+                var isConflict = winner.Id != prompt.Id;
                 var pillBg = isConflict
                     ? ColorHelper.FromArgb(30, 255, 149, 0) // amber tint
                     : ColorHelper.FromArgb(30, 0, 122, 255);
@@ -1445,7 +1457,7 @@ public sealed class EnhancementPage : Page
                 if (isConflict)
                 {
                     ToolTipService.SetToolTip(pill,
-                        $"Also used by \"{conflicting!.Title}\" — only the first match in the list will trigger");
+                        $"This trigger word runs \"{winner.Title}\" instead");
                 }
 
                 triggerPanel.Children.Add(pill);
@@ -1502,7 +1514,7 @@ public sealed class EnhancementPage : Page
         var textPanel = new StackPanel();
         textPanel.Children.Add(titleBlock);
         if (descriptionBlock != null) textPanel.Children.Add(descriptionBlock);
-        textPanel.Children.Add(previewBlock);
+        textPanel.Children.Add(promptPreview);
         textPanel.Children.Add(badgeRow);
         if (triggerWordsDisplay != null) textPanel.Children.Add(triggerWordsDisplay);
         if (hotkeyDisplay != null) textPanel.Children.Add(hotkeyDisplay);
@@ -1555,6 +1567,23 @@ public sealed class EnhancementPage : Page
             : "Makes this the enhancement dictations use by default");
         buttonsRow.Children.Add(setActiveBtn);
 
+        var tryBtn = AppTheme.CreateSecondaryButton("Try", async (s, e) =>
+        {
+            try
+            {
+                // ENH-51: an image has no free sample run, so Try sends nothing for it.
+                if (prompt.IsImageGeneration)
+                    await DialogLease.MainWindow.ShowAsync(AppDialog.Message("Try works with text enhancements",
+                        "Your provider can charge for an image. To make one, use New image on the History page.",
+                        this.XamlRoot), "Try enhancement");
+                else
+                    await ((App)App.Current).ShowTryEnhancementAsync(prompt);
+            }
+            catch (Exception ex) { Logger.Error(ex, "Try enhancement failed"); }
+        });
+        ToolTipService.SetToolTip(tryBtn, "Runs this enhancement on a sample sentence");
+        buttonsRow.Children.Add(tryBtn);
+
         var editBtn = AppTheme.CreateSecondaryButton("Edit", (s, e) =>
         {
             ShowEditPromptDialog(prompt);
@@ -1585,6 +1614,20 @@ public sealed class EnhancementPage : Page
         });
         ToolTipService.SetToolTip(configBtn, "Type, provider, model and language for this enhancement");
         buttonsRow.Children.Add(configBtn);
+
+        if (BuiltInEnhancement.CanReset(prompt))
+        {
+            buttonsRow.Children.Add(AppTheme.CreateSecondaryButton("Reset to default", async (s, e) =>
+            {
+                var dialog = AppDialog.Confirm($"Reset \"{prompt.Title}\" to default?",
+                    "Its name, text, trigger words and type go back to the shipped version.",
+                    "Reset", destructive: true, this.XamlRoot);
+                if (await DialogLease.MainWindow.ShowAsync(dialog, "Reset enhancement") != ContentDialogResult.Primary)
+                    return;
+                _viewModel.ResetToDefault(prompt);
+                RefreshPromptList();
+            }));
+        }
 
         var deleteBtn = AppTheme.CreateDangerButton("Delete", async (s, e) =>
         {
@@ -1656,14 +1699,18 @@ public sealed class EnhancementPage : Page
     /// </summary>
     private CustomPrompt? FindConflictingPrompt(string triggerWord, CustomPrompt current)
     {
-        static string Canonical(string w) =>
-            string.Join(' ', Helpers.TriggerEchoGate.TokenizeSpans(w).Select(t => t.Token));
-
-        var canonical = Canonical(triggerWord);
+        var canonical = BuiltInEnhancement.CanonicalTrigger(triggerWord);
         return _viewModel.Prompts.FirstOrDefault(p =>
-            p.Id != current.Id &&
-            p.TriggerWords.Any(w => Canonical(w) == canonical));
+            p.Id != current.Id && p.TriggerWords.Any(w => BuiltInEnhancement.CanonicalTrigger(w) == canonical));
     }
+
+    // PRM-11: offered before the first edit only; an edited built-in is already the user's.
+    private static PersonalCopyOffer? OfferCopyOf(CustomPrompt prompt) =>
+        BuiltInEnhancement.IsUntouched(prompt) ? new PersonalCopyOffer() : null;
+
+    // The prompt a save writes to: the personal copy when the user wants one and the save changes something an update would.
+    private CustomPrompt SaveTarget(CustomPrompt prompt, PersonalCopyOffer? offer, bool contentChanged) =>
+        offer is { Wanted: true } && contentChanged ? _viewModel.CopyBuiltIn(prompt, offer.TakeOver) : prompt;
 
     private async void ShowEditPromptDialog(CustomPrompt prompt, bool isNew = false)
     {
@@ -1720,8 +1767,15 @@ public sealed class EnhancementPage : Page
             imageNote.Margin = new Thickness(0, 8, 0, 0);
             content.Children.Add(imageNote);
         }
+        else if (TranslationPrompt.LanguageOf(prompt) != null)
+        {
+            var translationNote = AppDialog.Note("Change the language in Configure. Any other edit here makes this an ordinary text enhancement.");
+            translationNote.Margin = new Thickness(0, 8, 0, 0);
+            content.Children.Add(translationNote);
+        }
 
-        AppDialog.SetContent(dialog, content);
+        var offer = isNew ? null : OfferCopyOf(prompt);
+        AppDialog.SetContent(dialog, content, offer?.Panel);
 
         var result = await DialogLease.MainWindow.ShowAsync(dialog, "Edit enhancement");
 
@@ -1735,7 +1789,12 @@ public sealed class EnhancementPage : Page
             if (isNew)
                 _viewModel.CommitNewPrompt(prompt, newTitle, newText);
             else
-                _viewModel.UpdatePrompt(prompt, newTitle, newText);
+            {
+                var renamed = newTitle != prompt.Title;
+                var target = SaveTarget(prompt, offer, renamed
+                    || LocalPromptClassifier.Normalize(newText) != LocalPromptClassifier.Normalize(prompt.PromptText));
+                _viewModel.UpdatePrompt(target, renamed ? newTitle : target.Title, newText);
+            }
             RefreshPromptList();
         }
         // Cancelled or confirmed with an empty name/body: nothing to clean up — a new prompt's
@@ -1755,7 +1814,14 @@ public sealed class EnhancementPage : Page
             .ToList();
         var picked = await TemplatePickerDialog.PickAsync(this.XamlRoot, "All templates have already been added.",
             choices, char.ConvertFromUtf32(0xE945), "Enhancement templates");
-        if (picked != null)
+        if (picked == PromptTemplates.Translation)
+        {
+            // ENH-14: added on Save, once it has a language.
+            var draft = _viewModel.CreateDraftPrompt();
+            draft.Icon = picked.Icon;
+            ShowConfigureDialog(draft, isNewTranslation: true);
+        }
+        else if (picked != null)
         {
             _viewModel.AddFromTemplate(picked);
             RefreshPromptList();
@@ -1814,11 +1880,11 @@ public sealed class EnhancementPage : Page
             {
                 var other = FindConflictingPrompt(w, prompt);
                 if (other != null)
-                    conflicts.Add($"\"{w}\" is also used by \"{other.Title}\"");
+                    conflicts.Add($"\"{w}\" is also used by \"{other.Title}\" and runs \"{BuiltInEnhancement.RunsFor(w, prompt, _viewModel.Prompts).Title}\"");
             }
             if (conflicts.Count > 0)
             {
-                warningText.Text = string.Join("; ", conflicts) + " — only the first match in the list will trigger.";
+                warningText.Text = string.Join("; ", conflicts) + ".";
                 warningText.Visibility = Visibility.Visible;
             }
             else
@@ -1827,6 +1893,7 @@ public sealed class EnhancementPage : Page
             }
         };
 
+        // No copy offer here (PRM-11): the original keeps its trigger words, so one removed on a copy would still fire.
         AppDialog.SetContent(dialog, new StackPanel
         {
             Children = { infoText, exampleText, AppDialog.LabelFor(triggerBox, "Trigger words"), triggerBox, hintText, warningText }
@@ -1987,11 +2054,11 @@ public sealed class EnhancementPage : Page
         catch (Exception ex) { Logger.Error(ex, "ShowHotkeyDialog failed"); }
     }
 
-    private async void ShowConfigureDialog(CustomPrompt prompt)
+    private async void ShowConfigureDialog(CustomPrompt prompt, bool isNewTranslation = false)
     {
         try
         {
-            var dialog = AppDialog.Form($"Configure \"{prompt.Title}\"", "Save", this.XamlRoot);
+            var dialog = AppDialog.Form(isNewTranslation ? "New translation" : $"Configure \"{prompt.Title}\"", "Save", this.XamlRoot);
             // Lifecycle fence (PR C): RefreshModelOptions awaits a per-provider model
             // fetch; if the dialog is dismissed during it, the continuation must not
             // touch the combo. Set in Closed, checked after the await.
@@ -2013,6 +2080,40 @@ public sealed class EnhancementPage : Page
                 PlaceholderText = "Enhancement name",
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
+
+            // ── Translate to (ENH-14) ───────────────────────────────────
+            var translatesTo = TranslationPrompt.LanguageOf(prompt);
+            var isTranslation = isNewTranslation || translatesTo != null;
+            var otherTitles = _viewModel.Prompts.Where(p => p.Id != prompt.Id).Select(p => p.Title).ToList();
+            var targetLabel = new TextBlock
+            {
+                Text = "Translate to",
+                FontSize = 13,
+                Foreground = AppTheme.Brush(AppTheme.SubtleText),
+                Margin = new Thickness(0, 12, 0, 6)
+            };
+            var targetBox = new TextBox
+            {
+                Text = translatesTo ?? "",
+                PlaceholderText = "Language",
+                MaxLength = TranslationPrompt.MaxLanguageLength,
+                HorizontalAlignment = HorizontalAlignment.Stretch
+            };
+            if (isTranslation)
+            {
+                // The name follows the language until the user gives it one of their own.
+                var defaultName = isNewTranslation || TranslationCard.HasDefaultTitle(prompt) ? prompt.Title : null;
+                targetBox.TextChanged += (_, _) =>
+                {
+                    var language = TranslationPrompt.CleanLanguage(targetBox.Text);
+                    dialog.IsPrimaryButtonEnabled = language.Length > 0;
+                    if (nameBox.Text != defaultName) return;
+                    nameBox.Text = defaultName = language.Length == 0 ? ""
+                        : language == translatesTo ? prompt.Title
+                        : TranslationCard.TitleFor(language, otherTitles);
+                };
+                dialog.IsPrimaryButtonEnabled = !isNewTranslation;
+            }
 
             // ── Enhancement Type ────────────────────────────────────────
             var typeLabel = new TextBlock
@@ -2565,31 +2666,8 @@ public sealed class EnhancementPage : Page
             };
             var languageCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
             AppTheme.AllowParentScroll(languageCombo);
-            languageCombo.Items.Add(new ComboBoxItem { Content = "Use default", Tag = "" });
-            languageCombo.Items.Add(new ComboBoxItem { Content = "Auto-detect", Tag = "auto" });
-            foreach (var isoCode in ViewModels.ModelManagementViewModel.SupportedLanguages
-                         .Where(c => c != "auto")
-                         .OrderBy(c => ViewModels.ModelManagementViewModel.GetLanguageDisplayName(c),
-                                  StringComparer.OrdinalIgnoreCase))
-            {
-                languageCombo.Items.Add(new ComboBoxItem
-                {
-                    Content = ViewModels.ModelManagementViewModel.GetLanguageDisplayName(isoCode),
-                    Tag = isoCode,
-                });
-            }
-            languageCombo.SelectedIndex = 0;
-            if (!string.IsNullOrEmpty(prompt.LanguageOverride))
-            {
-                foreach (ComboBoxItem item in languageCombo.Items)
-                {
-                    if (item.Tag is string tag && tag == prompt.LanguageOverride)
-                    {
-                        languageCombo.SelectedItem = item;
-                        break;
-                    }
-                }
-            }
+            LanguagePickerRows.Fill(languageCombo,
+                LanguagePickerRows.ForOverride(prompt.LanguageOverride, _enhancement.MyLanguages), prompt.LanguageOverride);
             var languageHint = new TextBlock
             {
                 // PRM-7 (owner UAT 2026-08-17, §28.1): §28.1 passed but the owner asked for this to
@@ -2681,6 +2759,19 @@ public sealed class EnhancementPage : Page
                     languageLabel, languageCombo, languageHint
                 }
             };
+            if (isTranslation)
+            {
+                foreach (var typeRow in new UIElement[] { typeLabel, typeCombo, typeHint })
+                    contentPanel.Children.Remove(typeRow);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(targetBox, targetLabel);
+                // Both languages stand together, right under the name.
+                var row = contentPanel.Children.IndexOf(nameBox);
+                foreach (var element in new UIElement[] { targetLabel, targetBox, languageLabel, languageCombo, languageHint })
+                {
+                    contentPanel.Children.Remove(element);
+                    contentPanel.Children.Insert(++row, element);
+                }
+            }
 #if DEBUG
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(reasoningCombo, reasoningLabel);
             contentPanel.Children.Add(reasoningLabel);
@@ -2690,13 +2781,38 @@ public sealed class EnhancementPage : Page
             // PRM-5: the language row makes the RELEASE dialog as tall as Debug already was, so both
             // now wrap in the height-flexible scroller — a bare StackPanel in a ContentDialog clips
             // instead of scrolling (repo rule; Codex plan review asked for this explicitly).
-            AppDialog.SetContent(dialog, contentPanel);
+            var offer = OfferCopyOf(prompt);
+            bool Renamed() => nameBox.Text?.Trim() is { Length: > 0 } name && name != prompt.Title;
+            // An update never touches the other fields here, so changing those alone needs no copy.
+            bool ContentChanged() => Renamed()
+                || (typeCombo.SelectedIndex == 1) != prompt.IsImageGeneration
+                || (typeCombo.SelectedIndex == 1 && askSizeToggle.IsOn) != prompt.AskImageSize;
+            if (offer != null)
+            {
+                void ShowOffer() => offer.Show(ContentChanged());
+                nameBox.TextChanged += (_, _) => ShowOffer();
+                typeCombo.SelectionChanged += (_, _) => ShowOffer();
+                askSizeToggle.Toggled += (_, _) => ShowOffer();
+                ShowOffer();
+            }
+            AppDialog.SetContent(dialog, contentPanel, offer?.Panel);
 
             dialog.PrimaryButtonClick += (_, _) =>
             {
-                var newName = nameBox.Text?.Trim();
-                if (!string.IsNullOrEmpty(newName))
-                    prompt.Title = newName;
+                var renamed = Renamed();
+                var target = SaveTarget(prompt, offer, ContentChanged());
+                if (renamed)
+                    target.Title = nameBox.Text.Trim();
+                if (isTranslation)
+                {
+                    var language = TranslationPrompt.CleanLanguage(targetBox.Text);
+                    // A cleared name box gets the default name for the new language.
+                    if (!renamed && language != translatesTo && (isNewTranslation || TranslationCard.HasDefaultTitle(target)))
+                        target.Title = TranslationCard.TitleFor(language, otherTitles);
+                    TranslationCard.SetLanguage(target, language, _viewModel.Prompts);
+                    if (isNewTranslation)
+                        _viewModel.CommitNewPrompt(target, target.Title, target.PromptText);
+                }
                 var isImage = typeCombo.SelectedIndex == 1;
                 // Stored as the MEMBER name (what ParseProviderOverride reads), never the label.
                 var providerOverride = providerCombo.SelectedIndex != 0
@@ -2730,7 +2846,7 @@ public sealed class EnhancementPage : Page
                 // the prompt.Title pattern). Selection persists regardless of type — the
                 // runtime only applies it to text enhancement (image-options precedent:
                 // hidden values are preserved, not erased).
-                prompt.ReasoningOverride = reasoningCombo.SelectedIndex switch
+                target.ReasoningOverride = reasoningCombo.SelectedIndex switch
                 {
                     1 => Helpers.ReasoningEffortPolicy.MinimalValue,
                     2 => Helpers.ReasoningEffortPolicy.ThoroughValue,
@@ -2740,8 +2856,8 @@ public sealed class EnhancementPage : Page
                 // PRM-5: same mutate-then-save pattern as ReasoningOverride/Title. "" (Use default)
                 // normalizes to null so the property stays absent from the JSON.
                 var languageTag = (languageCombo.SelectedItem as ComboBoxItem)?.Tag as string;
-                prompt.LanguageOverride = string.IsNullOrWhiteSpace(languageTag) ? null : languageTag;
-                _viewModel.UpdatePromptConfig(prompt, isImage, providerOverride, modelOverride,
+                target.LanguageOverride = string.IsNullOrWhiteSpace(languageTag) ? null : languageTag;
+                _viewModel.UpdatePromptConfig(target, isImage, providerOverride, modelOverride,
                     imageAspect, imageSizeTier, askImageSize, imageQuality, imageThinking, imageFormat);
                 RefreshPromptList();
             };

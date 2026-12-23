@@ -108,6 +108,8 @@ public sealed class ImportExportService
     private static bool IsImportProtectedKey(string key) =>
         key.Equals(AppDefaults.HasCompletedOnboarding, StringComparison.OrdinalIgnoreCase) ||
         key.Equals(AppDefaults.CrashReportingOptIn, StringComparison.OrdinalIgnoreCase) ||
+        // PRV-7: an import must not re-allow cloud calls on this PC.
+        key.Equals(AppDefaults.LocalOnly, StringComparison.OrdinalIgnoreCase) ||
         // Legal acceptance is consent state — only the in-app acceptance flow may set it; an import
         // must NEVER mark the EULA / privacy policy accepted on this device (Codex diff r3).
         key.Equals(AppDefaults.AcceptedEulaVersion, StringComparison.OrdinalIgnoreCase) ||

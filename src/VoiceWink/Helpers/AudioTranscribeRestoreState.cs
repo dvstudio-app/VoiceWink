@@ -11,7 +11,6 @@ public readonly record struct AudioTranscribeRestorePlan(
     bool CancelVisible,
     string? StatusText,
     bool? ResultCardVisible,
-    bool? CopyVisible,
     string? ResultText);
 
 /// <summary>
@@ -19,16 +18,12 @@ public readonly record struct AudioTranscribeRestorePlan(
 /// process-wide transcription snapshot (F27) — extracted from the page so the matrix
 /// (fresh / in-progress / non-empty success / empty success / failure / cancel) is
 /// unit-testable. The load-bearing rule (Codex PR-3 R1+R2): the result card is visible
-/// IFF the completed run produced non-empty text — failure and cancel paths store an
-/// empty string, and rendering their blank card read as a success.
+/// IFF a transcript is kept (TRN-104b: possibly the saved one from before a failed run, named
+/// on the card), because a blank card read as a success.
 /// </summary>
 public static class AudioTranscribeRestoreState
 {
-    /// <summary>
-    /// Returns null when nothing should change (fresh state — no run has happened
-    /// in this process).
-    /// </summary>
-    public static AudioTranscribeRestorePlan? Decide(bool isTranscribing, string? lastResult, string? lastStatus)
+    public static AudioTranscribeRestorePlan Decide(bool isTranscribing, string? lastResult, string? lastStatus)
     {
         if (isTranscribing)
         {
@@ -37,12 +32,8 @@ public static class AudioTranscribeRestoreState
                 CancelVisible: true,
                 StatusText: "Transcription in progress...",
                 ResultCardVisible: null,
-                CopyVisible: null,
                 ResultText: null);
         }
-
-        if (lastResult == null && lastStatus == null)
-            return null; // fresh — leave the page in its default state
 
         var hasResult = !string.IsNullOrEmpty(lastResult);
         return new AudioTranscribeRestorePlan(
@@ -50,7 +41,6 @@ public static class AudioTranscribeRestoreState
             CancelVisible: false,
             StatusText: lastStatus,
             ResultCardVisible: hasResult,
-            CopyVisible: hasResult,
             ResultText: hasResult ? lastResult : null);
     }
 }

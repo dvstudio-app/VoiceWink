@@ -25,13 +25,15 @@ public sealed class SettingsPage : Page
 
     /// <param name="scrollToShortcuts">Open scrolled to the Keyboard shortcuts card — the target of
     /// Home's hotkey link (<c>MainWindow.NavigateToHotkeySettings</c>).</param>
-    public SettingsPage(bool scrollToShortcuts = false)
+    /// <param name="openMicrophones">Open at the Microphone drop-down with its list open (UI-55).</param>
+    public SettingsPage(bool scrollToShortcuts = false, bool openMicrophones = false)
     {
         RequestedTheme = AppTheme.ElementTheme;
         Background = AppTheme.Brush(AppTheme.ContentBg);
         _viewModel = App.Services.GetRequiredService<SettingsViewModel>();
         BuildUI();
-        if (scrollToShortcuts) Loaded += ScrollToShortcutsOnce;
+        if (scrollToShortcuts) AppTheme.ScrollToOnLoad(this, () => _shortcutsCard);
+        if (openMicrophones) AppTheme.ScrollToOnLoad(this, () => _microphoneRow, () => _ = OpenMicrophonesAsync());
         Loaded += (_, _) => StartDeviceWatcher();
         Unloaded += (_, _) => StopDeviceWatcher();
     }
@@ -70,21 +72,17 @@ public sealed class SettingsPage : Page
         _deviceChangeDebounce.Start();
     }
 
-    /// <summary>
-    /// Scrolls the page so the Keyboard shortcuts card sits where a page's content starts (one page
-    /// padding below the top). Queued at Low priority after Loaded, so the first layout pass has
-    /// placed the card; once only, so a later Loaded (a revisit) never yanks the page.
-    /// </summary>
-    private void ScrollToShortcutsOnce(object sender, RoutedEventArgs e)
+    private FrameworkElement _microphoneRow = null!;
+    private ComboBox _microphoneCombo = null!;
+    private Task _microphonesListed = Task.CompletedTask;
+    private static readonly TimeSpan MicrophoneListWait = TimeSpan.FromSeconds(1);
+
+    /// <summary>UI-55: opened before the devices are listed, the drop-down would show only the stored choice until it closed.</summary>
+    private async Task OpenMicrophonesAsync()
     {
-        Loaded -= ScrollToShortcutsOnce;
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-        {
-            if (Content is not ScrollViewer scroller || !_shortcutsCard.IsLoaded) return;
-            var top = _shortcutsCard.TransformToVisual(scroller)
-                .TransformPoint(new global::Windows.Foundation.Point(0, 0)).Y + scroller.VerticalOffset;
-            scroller.ChangeView(null, Math.Max(0, top - AppTheme.PagePadding), null, disableAnimation: true);
-        });
+        var listed = _microphonesListed;
+        await Task.WhenAny(listed, Task.Delay(MicrophoneListWait));
+        if (!_pageUnloaded && listed.IsCompleted) AppTheme.OpenPicker(_microphoneCombo);
     }
 
     private void BuildUI()
@@ -102,7 +100,7 @@ public sealed class SettingsPage : Page
 
         // ── Keyboard Shortcuts card ───────────────────────────────────
         var shortcutsCard = BuildKeyboardShortcutsCard();
-        _shortcutsCard = shortcutsCard; // Home's hotkey link scrolls here (ScrollToShortcutsOnce)
+        _shortcutsCard = shortcutsCard; // Home's hotkey link scrolls here (AppTheme.ScrollToOnLoad)
 
         // ── Audio card ────────────────────────────────────────────────
         var audioCard = BuildAudioCard();
@@ -166,7 +164,7 @@ public sealed class SettingsPage : Page
                 "It keeps your license, API keys, " +
                 "the AI Enhancement switch and its provider and model choices, " +
                 "enhancements, App Modes, dictionary words and replacements, history entries, " +
-                "the selected speech model and language, and your crash-report choice. " +
+                "the selected speech model and language, the Local only switch, and your crash-report choice. " +
                 "Enhancement hotkeys that conflict with the default recording hotkey are cleared.",
                 "Reset", destructive: true, this.XamlRoot);
 
@@ -194,11 +192,10 @@ public sealed class SettingsPage : Page
         var versionLabel = new TextBlock
         {
             Text = $"VoiceWink v{version?.ToString(3) ?? "0.0.0"}",
-            Foreground = AppTheme.Brush(AppTheme.TextSecondary),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             FontSize = 12,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 24, 0, 8),
-            Opacity = 0.6
+            Margin = new Thickness(0, 24, 0, 8)
         };
 
         // ── Assemble page ─────────────────────────────────────────────
@@ -450,6 +447,7 @@ public sealed class SettingsPage : Page
         sectionHeader.Margin = new Thickness(0, 0, 0, 12);
 
         var microphoneRow = BuildMicrophoneRow();
+        _microphoneRow = microphoneRow;
 
         // AUD-6: the standing warm capture toggle. The copy is deliberately honest about the
         // mic-in-use indicator — the feature's real cost — and names the one workload it can
@@ -494,6 +492,8 @@ public sealed class SettingsPage : Page
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Margin = new Thickness(4, 0, 4, 0)
         };
+        // Not LabeledBy: the label carries the value, which Narrator already reads from the slider (A11Y-4).
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(resumptionSlider, "Unmute delay after recording, in seconds");
         resumptionSlider.ValueChanged += (_, e) =>
         {
             _viewModel.AudioResumptionDelay = Math.Round(e.NewValue, 1);
@@ -607,6 +607,7 @@ public sealed class SettingsPage : Page
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Margin = new Thickness(0, 8, 0, 0)
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(combo, titleBlock);
         AppTheme.AllowParentScroll(combo);
 
         combo.SelectionChanged += (_, _) =>
@@ -646,7 +647,8 @@ public sealed class SettingsPage : Page
         ComboDropDownGate.For(combo);
         combo.DropDownOpened += async (_, _) => await RefreshMicrophoneComboAsync(combo, resolvedBlock);
         Unloaded += (_, _) => _pageUnloaded = true;
-        _ = RefreshMicrophoneComboAsync(combo, resolvedBlock);
+        _microphoneCombo = combo;
+        _microphonesListed = RefreshMicrophoneComboAsync(combo, resolvedBlock);
         _refreshMicrophoneRow = () => _ = RefreshMicrophoneComboAsync(combo, resolvedBlock, fresh: true);
 
         // STACKED, not the label-left/control-right shape the sibling toggle rows use, and the
@@ -833,7 +835,7 @@ public sealed class SettingsPage : Page
     }
 
     /// <summary>
-    /// Text processing — formatting, trailing space, and filler-word removal WITH its word list.
+    /// Text processing — formatting, spoken line breaks, trailing space, and filler-word removal WITH its word list.
     ///
     /// <para>The list was its own "Filler Words" card until the 2026-08-04 grouping pass. One topic
     /// in two cards meant the <i>Remove filler words</i> toggle sat in one card and the list it
@@ -855,6 +857,13 @@ public sealed class SettingsPage : Page
             v => _viewModel.IsTextFormattingEnabled = v);
         StripCardBorder(textFormatting);
 
+        var spokenLineBreaks = AppTheme.CreateToggleSetting(
+            "Spoken line breaks",
+            "Without AI enhancement, say \"new line\" or \"new paragraph\" to add a break, or \"literal new line\" to type the words.",
+            _viewModel.SpokenLineBreaksEnabled,
+            v => _viewModel.SpokenLineBreaksEnabled = v);
+        StripCardBorder(spokenLineBreaks);
+
         var trailingSpace = AppTheme.CreateToggleSetting(
             "Trailing space",
             "Append a space after pasted text",
@@ -864,7 +873,7 @@ public sealed class SettingsPage : Page
 
         var removeFillers = AppTheme.CreateToggleSetting(
             "Remove filler words",
-            "Remove uh, um, like, etc.",
+            "Remove uh, um and similar sounds.",
             _viewModel.RemoveFillerWords,
             v => _viewModel.RemoveFillerWords = v);
         StripCardBorder(removeFillers);
@@ -885,6 +894,7 @@ public sealed class SettingsPage : Page
             MinHeight = 80,
             PlaceholderText = "uh, um, like, you know..."
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(fillerBox, fillerLabel);
         fillerBox.TextChanged += (s, e) => _viewModel.FillerWords = fillerBox.Text;
 
         // Reset repopulates the box from the ViewModel — the command mutates the property, and the
@@ -902,7 +912,7 @@ public sealed class SettingsPage : Page
             Spacing = 4,
             Children =
             {
-                sectionHeader, textFormatting, trailingSpace, removeFillers,
+                sectionHeader, textFormatting, spokenLineBreaks, trailingSpace, removeFillers,
                 fillerLabel, fillerBox, resetFillersButton,
             }
         };
@@ -918,7 +928,7 @@ public sealed class SettingsPage : Page
 
         var restoreClipboard = AppTheme.CreateToggleSetting(
             "Restore clipboard",
-            "Restore previous clipboard content after text paste (images stay on clipboard for re-use)",
+            "Puts back what you had copied once VoiceWink sees your text arrive. In programs where it can't check, your text stays on the clipboard. Some formats, and copies marked as private, are not put back.",
             _viewModel.RestoreClipboardAfterPaste,
             v => _viewModel.RestoreClipboardAfterPaste = v);
         StripCardBorder(restoreClipboard);
@@ -947,6 +957,7 @@ public sealed class SettingsPage : Page
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Margin = new Thickness(4, 0, 4, 0)
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(restoreDelaySlider, "Clipboard restore delay, in seconds");
         restoreDelaySlider.ValueChanged += (_, e) =>
         {
             _viewModel.ClipboardRestoreDelay = Math.Round(e.NewValue, 1);
@@ -1058,6 +1069,7 @@ public sealed class SettingsPage : Page
             TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(includeMediaCheck, includeMediaLabel);
         includeMediaLabel.Tapped += (_, _) => includeMediaCheck.IsChecked = !(includeMediaCheck.IsChecked ?? false);
         var includeMediaRow = new StackPanel
         {
@@ -1089,10 +1101,26 @@ public sealed class SettingsPage : Page
             Children = { exportButton, openImagesButton, deleteHistoryButton, deleteAllButton },
         };
 
+        var localOnlyNotSaved = new TextBlock
+        {
+            Text = "Couldn't save. The setting lasts until VoiceWink closes.",
+            Foreground = AppTheme.Brush(AppTheme.WarningText),
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+        var localOnly = AppTheme.CreateToggleSetting("Local only",
+            "Blocks cloud speech, cloud AI, image generation and a Local server on another computer. "
+            + "A server on this PC may still forward what it receives. "
+            + "License checks, updates, downloads and other connections continue.",
+            _viewModel.LocalOnly,
+            on => localOnlyNotSaved.Visibility = _viewModel.SetLocalOnly(on) ? Visibility.Collapsed : Visibility.Visible);
+        AppTheme.StripCardBorder(localOnly);
+
         var content = new StackPanel
         {
             Spacing = 4,
-            Children = { privacyHeader, privacyBlurb, includeMediaRow, dataButtons },
+            Children = { privacyHeader, localOnly, localOnlyNotSaved, privacyBlurb, includeMediaRow, dataButtons },
         };
         return AppTheme.CreateCard(content);
     }

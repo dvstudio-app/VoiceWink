@@ -121,7 +121,7 @@ internal sealed class MiniRecorderPresentationController : IDisposable
     // pending click on the same instance stays valid. Supersession clears are applied inline.
 
     /// <param name="seconds">A timed message's lifetime; null = <see cref="MiniRecorderTimings.AttentionSeconds"/>. An Error ignores it.</param>
-    public void PublishMessage(string text, MiniRecorderTone tone, PillMessageAction action = PillMessageAction.None, int? seconds = null)
+    public void PublishMessage(string text, MiniRecorderTone tone, PillMessageAction action = PillMessageAction.None, double? seconds = null)
     {
         var lifetime = tone == MiniRecorderTone.Error
             ? (PillLifetime)new PillLifetime.UntilDismissed()
@@ -136,11 +136,22 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         Reconcile();
     }
 
+    /// <summary>LIC-45: shows a timed line only when it covers nothing but a finished dictation's Redo, which then gets its full time: the one exception to the single finished surface of <see cref="MiniRecorderTimings"/>. False = not shown, nothing changed.</summary>
+    public bool TryPublishReminder(string text)
+    {
+        if (!CanRender || _isUserHidden
+            || _message != null || _pipeline != null || _download != null || _imageJob != null
+            || _affordance is { Content: not PillContent.Affordance { Kind: AffordanceKind.Redo, Tone: MiniRecorderTone.Success } })
+            return false;
+        PublishMessage(text, MiniRecorderTone.Warning);
+        return true;
+    }
+
     /// <summary>
     /// LNC-11: what a click on the message body captured under <paramref name="handle"/> should do.
     /// <see cref="PillMessageAction.None"/> unless the handle is the current, VISIBLE presentation
     /// (<see cref="IsInteractiveCurrent"/> — the same ABA/hidden gate every other pill press takes)
-    /// AND that presentation is a message carrying an action. The window raises the click for every
+    /// AND that presentation carries an action. The window raises the click for every
     /// non-drag release on the background, so this is the ONE place a plain message, a stale handle
     /// or a hidden pill is turned away.
     /// </summary>
@@ -160,7 +171,7 @@ internal sealed class MiniRecorderPresentationController : IDisposable
             ClearMessage();
     }
 
-    /// <summary>PILL-11: clears the message or affordance slot only while it still holds <paramref name="handle"/>, timed or persistent alike.</summary>
+    /// <summary>PILL-11: clears the message or affordance slot only while it still holds <paramref name="handle"/>, timed or persistent alike; on a pipeline pill only its notice goes (AUD-64).</summary>
     public void ClearByHandle(PillHandle handle)
     {
         if (_message is { } slot && slot.Handle == handle)
@@ -173,6 +184,13 @@ internal sealed class MiniRecorderPresentationController : IDisposable
             // Tombstoned like a dismiss; the retained Retry/Redo context stays, so the hotkey still works.
             _affordance = null;
             SetEligible(aff.Kind, false);
+            Reconcile();
+            return;
+        }
+        if (_pipeline is { Content: PillContent.Pipeline { Notice: not null } p } pipelineSlot && pipelineSlot.Handle == handle)
+        {
+            pipelineSlot.Content = p with { Notice = null };
+            _pipelineNoticeUntil = null;
             Reconcile();
         }
     }
@@ -215,6 +233,17 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         // it is time-scoped, not state-scoped); expiry alone clears it (Reconcile).
         if (prevPipeline?.Notice != null && _pipelineNoticeUntil != null)
             content = content with { Notice = prevPipeline.Notice };
+        // PILL-12: the clock counts one stage, so a republish of that stage keeps it and a new stage restarts it.
+        if (state is RecordingState.Transcribing or RecordingState.Enhancing)
+            content = prevPipeline != null && prevPipeline.State == state
+                      && prevPipeline.WaitingForImageOptions == content.WaitingForImageOptions
+                ? content with
+                {
+                    StartedAtUtc = prevPipeline.StartedAtUtc,
+                    LongWait = prevPipeline.LongWait,
+                    DecodedFraction = prevPipeline.DecodedFraction,
+                }
+                : content with { StartedAtUtc = _scheduler.UtcNow.UtcDateTime };
         if (prevPipeline != null && StopClass(prevPipeline) == StopClass(content))
             _pipeline!.Content = content;
         else
@@ -265,6 +294,21 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         Reconcile();
         return true;
     }
+
+    /// <summary>PILL-12: the share of the audio decoded so far (in-instance update, handle preserved). No-op outside Transcribing.</summary>
+    public void SetDecodeProgress(double fraction)
+    {
+        if (_pipeline is not { Content: PillContent.Pipeline { State: RecordingState.Transcribing } p })
+            return;
+        _pipeline.Content = p with { DecodedFraction = fraction };
+        Reconcile();
+    }
+
+    /// <summary>PILL-12: when the running stage has lasted long enough to show its clock; null when it already does or has none.</summary>
+    private static DateTimeOffset? LongWaitDue(PillContent? content)
+        => content is PillContent.Pipeline { IsWorking: true, LongWait: false, StartedAtUtc: { } started }
+            ? new DateTimeOffset(started, TimeSpan.Zero) + TimeSpan.FromSeconds(Helpers.MiniRecorderTimings.LongWaitSeconds)
+            : null;
 
     /// <summary>Hide the pipeline PILL (pre-paste focus/occlusion, cancel/abort) WITHOUT withdrawing the
     /// pipeline as the busy owner: it keeps masking the image-job + affordance slots until the real Idle
@@ -428,18 +472,12 @@ internal sealed class MiniRecorderPresentationController : IDisposable
     /// instance (new handle, full TimedVisible budget: a genuine arm is a new event). The retained
     /// CONTEXT lives in RedoCoordinator/VM; this is only the surface. Supersession: arming clears
     /// message + download. A persistent (Error) arm invalidates any stale timed bank for the kind.</summary>
-    public void ArmAffordance(AffordanceKind kind, string text, MiniRecorderTone tone)
+    /// <param name="doneTake">REL-68: the unconfirmed take this pill's Done button resolves.</param>
+    public void ArmAffordance(AffordanceKind kind, string text, MiniRecorderTone tone, string? doneTake = null)
     {
-        CaptureOutgoingBank(kind);
         // REL-22: a genuine arm is NEWS, so by definition it is newer than any live job and must show
         // over it. Cleared here rather than in SetAffordanceSlot, which also serves fallback exposures.
-        _affordancePredatesImageJob = false;
-        // DeadlineFor is THE tone→lifetime seam: Success and Warning both 10 s, Error → null (no
-        // timer → UntilDismissed). A null budget doubles as "clear any stale timed bank".
-        var budget = MiniRecorderTimings.DeadlineFor(tone);
-        SetBank(kind, budget);
-        SetEligible(kind, true); // a genuine arm is what makes this kind exposable as a fallback
-        SetAffordanceSlot(kind, text, tone, fromFallback: false, timedBudget: budget);
+        ReplaceAffordance(kind, text, tone, doneTake, predatesImageJob: false);
         // A genuine arm supersedes a message/download (the user acted; the terminal outcome is what
         // matters). NOTE: this clearing is what a fallback exposure must NOT do — see RetireAffordance.
         _message = null;
@@ -447,12 +485,31 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         Reconcile();
     }
 
+    /// <summary>REL-68: shows an earlier take's pill again with its full time. Unlike an arm it is old news: a message, a download and a running image job stay in front.</summary>
+    public void RestoreAffordance(AffordanceKind kind, string text, MiniRecorderTone tone, string? doneTake)
+    {
+        ReplaceAffordance(kind, text, tone, doneTake, predatesImageJob: _imageJob != null);
+        Reconcile();
+    }
+
+    private void ReplaceAffordance(AffordanceKind kind, string text, MiniRecorderTone tone, string? doneTake, bool predatesImageJob)
+    {
+        CaptureOutgoingBank(kind);
+        _affordancePredatesImageJob = predatesImageJob;
+        // DeadlineFor is THE tone→lifetime seam: Success and Warning both 10 s, Error → null (no
+        // timer → UntilDismissed). A null budget doubles as "clear any stale timed bank".
+        var budget = MiniRecorderTimings.DeadlineFor(tone);
+        SetBank(kind, budget);
+        SetEligible(kind, true); // a genuine arm is what makes this kind exposable as a fallback
+        SetAffordanceSlot(kind, text, tone, fromFallback: false, timedBudget: budget, doneTake);
+    }
+
     /// <summary>Build the affordance UI slot (fresh handle). A null <paramref name="timedBudget"/>
     /// (= <see cref="MiniRecorderTimings.DeadlineFor"/> for an Error tone) means UntilDismissed;
     /// otherwise TimedVisible carries the budget in BOTH Duration and Remaining so the lifetime
     /// record always states the real budget. Does NOT apply the genuine-arm supersession, so it can
     /// serve both a real arm and a fallback exposure.</summary>
-    private void SetAffordanceSlot(AffordanceKind kind, string text, MiniRecorderTone tone, bool fromFallback, TimeSpan? timedBudget)
+    private void SetAffordanceSlot(AffordanceKind kind, string text, MiniRecorderTone tone, bool fromFallback, TimeSpan? timedBudget, string? doneTake)
     {
         var lifetime = timedBudget is null
             ? (PillLifetime)new PillLifetime.UntilDismissed()
@@ -461,7 +518,7 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         {
             Handle = NextHandle(),
             // PILL-11: a key error arrives as a Retry/Redo pill, so its page link is read here too.
-            Content = new PillContent.Affordance(kind, text, tone, PillPageLink.ActionFor(text)),
+            Content = new PillContent.Affordance(kind, text, tone, PillPageLink.ActionFor(text), doneTake),
             Lifetime = lifetime,
             Remaining = timedBudget ?? TimeSpan.Zero,
             Counting = false,
@@ -480,7 +537,7 @@ internal sealed class MiniRecorderPresentationController : IDisposable
     /// Exposing goes through <see cref="SetAffordanceSlot"/>,
     /// NOT ArmAffordance — a routine redo↔retry retirement must not clear an unrelated live
     /// message/download the way a genuine new arm does (Codex finding 3).</summary>
-    public void RetireAffordance(AffordanceKind kind, (AffordanceKind Kind, string Text, MiniRecorderTone Tone)? fallback)
+    public void RetireAffordance(AffordanceKind kind, (AffordanceKind Kind, string Text, MiniRecorderTone Tone)? fallback, string? fallbackDoneTake = null)
     {
         SetBank(kind, null);
         SetEligible(kind, false); // the retiring context is gone — tombstoned until a genuine re-arm
@@ -492,9 +549,9 @@ internal sealed class MiniRecorderPresentationController : IDisposable
             // needs a live banked budget — withheld once spent, never restarted.
             var persistent = MiniRecorderTimings.DeadlineFor(f.Tone) is null;
             if (persistent)
-                SetAffordanceSlot(f.Kind, f.Text, f.Tone, fromFallback: true, timedBudget: null);
+                SetAffordanceSlot(f.Kind, f.Text, f.Tone, fromFallback: true, timedBudget: null, fallbackDoneTake);
             else if (GetBank(f.Kind) is { } banked && banked > TimeSpan.Zero)
-                SetAffordanceSlot(f.Kind, f.Text, f.Tone, fromFallback: true, timedBudget: banked);
+                SetAffordanceSlot(f.Kind, f.Text, f.Tone, fromFallback: true, timedBudget: banked, fallbackDoneTake);
             else
                 _affordance = null;
         }
@@ -629,6 +686,8 @@ internal sealed class MiniRecorderPresentationController : IDisposable
             if (_pipeline.Content is PillContent.Pipeline { Notice: not null } expiredPipeNotice)
                 _pipeline.Content = expiredPipeNotice with { Notice = null };
         }
+        if (_pipeline?.Content is PillContent.Pipeline waited && LongWaitDue(waited) is { } longWaitDue && now >= longWaitDue)
+            _pipeline.Content = waited with { LongWait = true };
 
         // 2) Select the current presentation by precedence. A GENUINE message or affordance shows OVER a
         //    running background image job, TIMED or PERSISTENT alike — the owner wants to SEE the
@@ -755,8 +814,10 @@ internal sealed class MiniRecorderPresentationController : IDisposable
                 break;
             case PillContent.Pipeline:
                 if (_pipelineNoticeUntil is { } pipeNoticeDue)
-                    // AUD-1: the pipeline notice's revert — the pipeline pill's only deadline.
+                    // AUD-1: the pipeline notice's revert.
                     Consider(pipeNoticeDue - now);
+                if (LongWaitDue(current.Content) is { } longWaitDue)
+                    Consider(longWaitDue - now); // PILL-12: the clock appears
                 break;
             case PillContent.ImageJob when _imageJobNoticeUntil is { } nu:
                 Consider(nu - now);

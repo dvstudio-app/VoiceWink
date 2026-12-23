@@ -7,7 +7,7 @@ namespace VoiceWink.Services.Audio;
 /// <summary>
 /// Mutes/unmutes system audio during recording, so speaker output cannot bleed into the capture.
 ///
-/// <para><b>The state is OWNERSHIP claims, in two places.</b>
+/// <para><b>The state is OWNERSHIP claims, in two places</b> (a third set, below, is another run's).
 /// <see cref="_mutedEndpointId"/> is the ACTIVE claim: non-null exactly while this service holds a
 /// mute it has not restored on an endpoint it can still reach, and it names the endpoint to restore.
 /// <see cref="_parkedEndpointIds"/> holds mutes on endpoints that went AWAY before they could be
@@ -30,6 +30,8 @@ namespace VoiceWink.Services.Audio;
 /// release path whatever the setting says. The toggle itself does not release anything: a held claim
 /// may belong to a recording still in progress, and unmuting on the switch would open the speakers
 /// into a live capture. Idle claims wait for the next stop or for Dispose.</para>
+///
+/// <para>AUD-61: claims are saved in settings; one an earlier run left is released only by the user's answer at start, who may have muted that output on purpose since.</para>
 /// </summary>
 public sealed class SystemAudioMuteService : IDisposable
 {
@@ -47,12 +49,94 @@ public sealed class SystemAudioMuteService : IDisposable
     /// restore them. Retried at every stop and at Dispose; they block nothing.</summary>
     private readonly HashSet<string> _parkedEndpointIds = new(StringComparer.Ordinal);
 
+    /// <summary>AUD-61: outputs an EARLIER run muted and never restored, until the user answers for them.</summary>
+    private readonly HashSet<string> _leftoverEndpointIds;
+
+    /// <summary>AUD-61: a recording wants the output muted, claim or not, so an "Unmute" answer waits for its stop; never evidence of ownership.</summary>
+    private bool _mutedForRecording;
+
     private CancellationTokenSource? _unmuteCts;
 
     public SystemAudioMuteService(SettingsService settings, IRenderEndpointController? endpoints = null)
     {
         _settings = settings;
         _endpoints = endpoints ?? new NAudioRenderEndpointController();
+        _leftoverEndpointIds = settings.Get<string?[]>(AppDefaults.MutedOutputIds, [])
+            .OfType<string>().Where(id => id.Length > 0).ToHashSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>AUD-61: true when an earlier run left a mute behind; reads no device.</summary>
+    public bool HasLeftoverMutes
+    {
+        get { lock (_lock) return _leftoverEndpointIds.Count > 0; }
+    }
+
+    /// <summary>AUD-61: the leftover outputs that are still muted, for the question at start. Reads devices: call it off the UI thread.</summary>
+    public IReadOnlyList<string> FindLeftoverMutes()
+    {
+        string[] candidates;
+        lock (_lock) candidates = _leftoverEndpointIds.ToArray();
+
+        var stillMuted = new List<string>();
+        foreach (var endpointId in candidates)
+        {
+            try
+            {
+                // Outside the lock: an endpoint call can stall for seconds (AUD-11) and a recording's Mute() needs it.
+                switch (_endpoints.ReadMute(endpointId))
+                {
+                    case true:
+                        stillMuted.Add(endpointId);
+                        break;
+                    case false:
+                        // The user already unmuted it, so there is nothing to ask.
+                        SettleLeftoverMutes([endpointId], unmute: false);
+                        break;
+                    default:
+                        Logger.Information("Output muted by an earlier run is not present; asking at a later start (dev={DeviceTag})",
+                            CaptureDeviceTag.For(endpointId));
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning("Could not read the mute of an output an earlier run muted: {ErrorType} (dev={DeviceTag})",
+                    ex.GetType().Name, CaptureDeviceTag.For(endpointId));
+            }
+        }
+        return stillMuted;
+    }
+
+    /// <summary>AUD-61: the user's answer for leftover outputs: unmute them, or let go of them for good.</summary>
+    public void SettleLeftoverMutes(IReadOnlyList<string> endpointIds, bool unmute)
+    {
+        lock (_lock)
+        {
+            foreach (var endpointId in endpointIds)
+            {
+                // An id a recording has claimed since is no longer a leftover, and its stop restores it.
+                if (_leftoverEndpointIds.Remove(endpointId) && unmute)
+                    _parkedEndpointIds.Add(endpointId);
+            }
+
+            // Not into a live capture: that recording's stop retries the parked claims.
+            if (unmute && !_mutedForRecording)
+                RetryParkedClaims();
+            SaveClaims();
+        }
+    }
+
+    /// <summary>AUD-61: call under the lock after any claim changed.</summary>
+    private void SaveClaims()
+    {
+        var claims = _leftoverEndpointIds.Concat(_parkedEndpointIds).Append(_mutedEndpointId)
+            .OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+
+        // shortcut: a crash inside the 250 ms save debounce is not remembered, flush here if one is reported (a flush is disk I/O on the recording start).
+        if (claims.Length > 0)
+            _settings.Set(AppDefaults.MutedOutputIds, claims);
+        else
+            _settings.Remove(AppDefaults.MutedOutputIds);
     }
 
     /// <summary>
@@ -66,6 +150,8 @@ public sealed class SystemAudioMuteService : IDisposable
 
         lock (_lock)
         {
+            _mutedForRecording = true;
+
             // Cancel any pending delayed unmute
             _unmuteCts?.Cancel();
             _unmuteCts?.Dispose();
@@ -104,9 +190,11 @@ public sealed class SystemAudioMuteService : IDisposable
                 }
                 else if (attempt.MutedByUs)
                 {
-                    // A fresh claim supersedes a parked one on the same endpoint.
+                    // A fresh claim supersedes a parked or leftover one on the same endpoint.
                     _parkedEndpointIds.Remove(attempt.EndpointId);
+                    _leftoverEndpointIds.Remove(attempt.EndpointId);
                     _mutedEndpointId = attempt.EndpointId;
+                    SaveClaims();
                     Logger.Information("System audio muted (dev={DeviceTag})",
                         CaptureDeviceTag.For(attempt.EndpointId));
                 }
@@ -149,6 +237,7 @@ public sealed class SystemAudioMuteService : IDisposable
         {
             if (_mutedEndpointId is null && _parkedEndpointIds.Count == 0)
             {
+                _mutedForRecording = false;
                 Logger.Debug("Did not mute audio, skipping unmute");
                 return;
             }
@@ -186,8 +275,10 @@ public sealed class SystemAudioMuteService : IDisposable
     {
         lock (_lock)
         {
+            _mutedForRecording = false;
             UnmuteActiveClaim();
             RetryParkedClaims();
+            SaveClaims();
         }
     }
 

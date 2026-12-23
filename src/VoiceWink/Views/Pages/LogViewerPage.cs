@@ -33,8 +33,12 @@ public sealed class LogViewerPage : Page
     private int _searchUnreadable;
     private CancellationTokenSource? _searchCts;
 
-    public LogViewerPage()
+    private readonly Func<string, Task<bool>> _copy;
+
+    /// <param name="copy">Puts text on the clipboard, for the problem report (REL-69).</param>
+    public LogViewerPage(Func<string, Task<bool>> copy)
     {
+        _copy = copy;
         RequestedTheme = AppTheme.ElementTheme;
         Background = AppTheme.Brush(AppTheme.ContentBg);
         BuildUI();
@@ -148,7 +152,7 @@ public sealed class LogViewerPage : Page
             if (slot is null) return;
             try
             {
-                var dialog = new Dialogs.ReportProblemDialog { XamlRoot = this.XamlRoot };
+                var dialog = new Dialogs.ReportProblemDialog(_copy) { XamlRoot = this.XamlRoot };
                 await dialog.ShowAsync();
             }
             catch (Exception ex)
@@ -392,7 +396,7 @@ public sealed class LogViewerPage : Page
         else if (line.Contains("[WRN]"))
             color = AppTheme.WarningText;
         else if (line.Contains("[DBG]"))
-            color = AppTheme.DimText;
+            color = AppTheme.SubtleText;
 
         if (_query == null)
         {

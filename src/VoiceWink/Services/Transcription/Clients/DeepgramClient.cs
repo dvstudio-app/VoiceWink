@@ -55,7 +55,10 @@ public sealed class DeepgramClient : ITranscriptionService
         Logger.Information("Deepgram transcription: {Model}, diarize={Diarize}", _model, diarize);
 
         var queryParams = $"?model={Uri.EscapeDataString(_model)}&smart_format=true";
-        if (!string.IsNullOrEmpty(language) && language != "auto")
+        // LNG-1: a list limits detection to its codes; one code alone is not a list and stays a pin.
+        if (Helpers.LanguageSet.IsSet(language) && Helpers.LanguageSet.Codes(language) is { Count: > 1 } codes)
+            queryParams += string.Concat(codes.Select(c => $"&detect_language={Uri.EscapeDataString(c)}"));
+        else if (!string.IsNullOrEmpty(language) && language != "auto" && !Helpers.LanguageSet.IsSet(language))
             queryParams += $"&language={Uri.EscapeDataString(language)}";
         else
             queryParams += "&detect_language=true";
@@ -80,9 +83,8 @@ public sealed class DeepgramClient : ITranscriptionService
             ("query", queryParams),
             ("keyterms enabled", keytermsEnabled ? "yes" : "no"));
 
-        using var fileStream = new FileStream(audioFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
-        using var content = new StreamContent(fileStream);
-        content.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
+        var (audio, _) = await CloudUploadAudio.OpenAsync(audioFilePath, ct).ConfigureAwait(false);
+        using var content = audio;
 
         using var request = new HttpRequestMessage(HttpMethod.Post, BaseUrl + queryParams);
         request.Headers.Authorization = new AuthenticationHeaderValue("Token", _apiKey);

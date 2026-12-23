@@ -32,9 +32,8 @@ public static class AIPrompts
     /// ignore it, so Assistant is deliberately outside it (a blanket anti-invention rule would
     /// contradict a prompt whose job is to ADD content). Do not restate this as "every prompt
     /// inherits the baseline" — two review rounds caught that exact over-claim. (2) Safety:
-    /// predefined prompt TEXT is reseeded on upgrade, and <c>DefaultsManifest.Decide</c>
-    /// compares the last-shipped hash to the current shipped hash — never to what the user has
-    /// — so changing a prompt's text silently overwrites a user's edit of it. The envelope is
+    /// predefined prompt TEXT is reseeded on upgrade, but an edited built-in is kept as it is
+    /// (PRM-11), so a rule added to a prompt's text never reaches it. The envelope is
     /// neither user-editable nor reseeded, so the baseline reaches every EDITING prompt uniformly
     /// — Chat, E-mail and the translations previously carried partial restatements or none — AND
     /// touches no
@@ -52,8 +51,8 @@ public static class AIPrompts
     /// retracts nothing, and treating it as a command deletes real content.</para>
     ///
     /// <para><b>Spoken punctuation, number form, and worked examples</b> (2026-08-01). The
-    /// punctuation bullet exists because NOTHING else in the pipeline converts spoken cues —
-    /// <c>TranscriptionTextFormatter</c> only chunks paragraphs — so "comma" reached the user as
+    /// punctuation bullet exists because NOTHING else in the pipeline converts spoken punctuation —
+    /// <c>TranscriptionTextFormatter</c> only makes breaks — so "comma" reached the user as
     /// the word. It carries a lexical guard ("leave the word as text when it is plainly being
     /// spoken about") so text ABOUT punctuation survives. The number bullet is deliberately
     /// locale-bound and conversion-free: "usual written form" alone invited unit and currency

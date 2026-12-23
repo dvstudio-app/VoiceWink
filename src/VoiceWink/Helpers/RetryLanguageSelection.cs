@@ -89,6 +89,10 @@ internal sealed class RetryLanguageSelection
         {
             new(EffectiveTranscriptionLanguage.Auto, "Auto-detect"),
         };
+        // LNG-1: the captured list, where this model can use one; elsewhere the row shown is Auto and the ask is kept.
+        requested = LanguageSet.Normalize(requested);
+        if (LanguageSet.IsSet(requested) && LanguageSet.IsSet(EffectiveTranscriptionLanguage.For(model, requested).Language))
+            rows.Add(new(requested, ModelManagementViewModel.GetLanguageDisplayName(requested)));
         rows.AddRange(codes.Select(c => new LanguageRow(c, ModelManagementViewModel.GetLanguageDisplayName(c))));
 
         // Case-insensitive, because the ask can arrive as "EN" or "Auto" from an imported or

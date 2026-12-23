@@ -179,26 +179,17 @@ internal static class LocalModelsSection
             FontWeight = FontWeights.Normal,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
         });
-        if (isRecommended)
-        {
-            title.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
-            {
-                // Non-breaking spaces: on a narrow page the tag moves to the next line whole
-                // instead of splitting after "this" (owner, 2026-10-09).
-                Text = "  Best\u00A0for\u00A0this\u00A0PC",
-                FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.AccentGreenText),
-            });
-        }
+        if (isRecommended) title.Inlines.Add(AppTheme.CreateBestForThisPcTag());
 
         var speed = LocalModelRecommendation.MeasuredSpeedStars(tierSpeed.Ms);
         var ratings = new TextBlock
         {
             Text = $"Accuracy {ModelRatings.Stars(entry.Accuracy)} · Speed {ModelRatings.Stars(speed)}",
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             Margin = new Thickness(0, 2, 0, 0),
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ratings, ModelRatings.Spoken(ratings.Text));
         ToolTipService.SetToolTip(ratings, ModelRatings.SpeedTooltip(
             tierSpeed.Measured ? ModelRatings.SpeedBasis.Measured : ModelRatings.SpeedBasis.Estimated));
 

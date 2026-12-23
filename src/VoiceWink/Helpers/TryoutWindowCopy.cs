@@ -74,4 +74,13 @@ public static class TryoutWindowCopy
         }
         return $"Free trial — {r.Hours}h {r.Minutes:D2}m remaining.";
     }
+
+    /// <summary>LIC-45: the pill's reminder: days rounded to the nearest from 24 hours up, whole hours below.</summary>
+    public static string FormatLeft(TimeSpan remaining)
+    {
+        var quoted = remaining.TotalDays >= 1
+            ? TimeSpan.FromDays(Math.Round(remaining.TotalDays, MidpointRounding.AwayFromZero))
+            : remaining;
+        return $"{Describe(quoted) ?? "Less than an hour"} left in your free trial";
+    }
 }

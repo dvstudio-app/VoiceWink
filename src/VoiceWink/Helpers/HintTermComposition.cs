@@ -22,23 +22,28 @@ public static class HintTermComposition
     /// exists for never reached the recognizer). Triggers are ACTION phrases — a
     /// missed trigger silently changes behavior, a missed Dictionary word is a
     /// spelling error — and there are few of them, so Dictionary loses little.
+    /// The shipped phrases that yield (ENH-50) come last, so they push no Dictionary word out;
+    /// <paramref name="withYielding"/> false leaves them out, for the image gate: their everyday words ("a chat message") would refuse real descriptions.
     /// Null/whitespace entries are dropped by
     /// <see cref="TranscriptionHints.FromTerms"/> downstream.
     /// </summary>
     public static IReadOnlyList<string> Compose(
         IReadOnlyList<string> dictionaryTerms,
-        IEnumerable<CustomPrompt> prompts)
+        IEnumerable<CustomPrompt> prompts,
+        bool withYielding = true)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var result = new List<string>(dictionaryTerms.Count);
+        var yielding = new List<string>();
 
         foreach (var prompt in prompts)
         {
             foreach (var trigger in prompt.TriggerWords)
             {
                 var trimmed = trigger?.Trim();
-                if (!string.IsNullOrEmpty(trimmed) && seen.Add(trimmed))
-                    result.Add(trimmed);
+                if (string.IsNullOrEmpty(trimmed)) continue;
+                if (BuiltInEnhancement.Yields(prompt, trimmed)) yielding.Add(trimmed);
+                else if (seen.Add(trimmed)) result.Add(trimmed);
             }
         }
 
@@ -48,6 +53,8 @@ public static class HintTermComposition
             if (!string.IsNullOrEmpty(trimmed) && seen.Add(trimmed))
                 result.Add(trimmed);
         }
+
+        if (withYielding) result.AddRange(yielding.Where(seen.Add));
 
         return result;
     }

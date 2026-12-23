@@ -187,7 +187,7 @@ public sealed class ImageGenerationClient
     /// completes, so the caller's URL fallback can never retain a capped envelope
     /// across its download (diff r3 — on .NET 8 disposal does not free HttpContent's
     /// buffered backing array; unreachability does). The batch gate serializes the
-    /// alloc-heavy phase (≈4× the body transiently, the HttpClient's buffer included); requests stay concurrent; the
+    /// alloc-heavy phase (≈1.75× the body with the body itself); requests stay concurrent; the
     /// JsonDocument disposes inside the gated body, before the gate releases. Null
     /// gate = today's single-image path.
     /// </summary>
@@ -227,7 +227,7 @@ public sealed class ImageGenerationClient
                 var data = dataArray[0];
 
                 // Try b64_json first (inline), then fall back to URL
-                if (data.TryGetProperty("b64_json", out var b64) && ImageReplyJson.Base64OrNull(b64) is byte[] bytes)
+                if (data.TryGetProperty("b64_json", out var b64) && reply.Base64OrNull(b64) is byte[] bytes)
                 {
                     Logger.Information("Image received as base64 ({Bytes} bytes)", bytes.Length);
                     if (bytes.Length == 0)
@@ -447,7 +447,7 @@ public sealed class ImageGenerationClient
                 throw new InvalidOperationException($"{providerLabel} API returned empty data array");
             }
 
-            if (dataArray[0].TryGetProperty("b64_json", out var b64) && ImageReplyJson.Base64OrNull(b64) is byte[] bytes)
+            if (dataArray[0].TryGetProperty("b64_json", out var b64) && reply.Base64OrNull(b64) is byte[] bytes)
             {
                 Logger.Information("Image received as base64 ({Bytes} bytes)", bytes.Length);
                 if (bytes.Length == 0)

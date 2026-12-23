@@ -56,6 +56,8 @@ public sealed class SettingsService : IDisposable, ISettingsAccess
     internal Action _afterSaveCommitted = static () => { };
     /// <summary>Test seam (SET-1): a save is about to wait for the IO lock; a no-op in production.</summary>
     internal Action _beforeSaveIoLock = static () => { };
+    /// <summary>Test seam (UPD-6): the wait before each retry of a start-up read or a replace that another program briefly refused.</summary>
+    internal Action<int> _retryBackoff = TransientFileRetry.DefaultBackoff;
 
     /// <summary>The file path backing this settings instance.</summary>
     public string FilePath => _settingsFilePath;
@@ -563,7 +565,8 @@ public sealed class SettingsService : IDisposable, ISettingsAccess
         string json;
         try
         {
-            json = _readFile(_settingsFilePath);
+            // UPD-6: unretried, one short lock at launch switched saving off for the whole session.
+            json = TransientFileRetry.Run(() => _readFile(_settingsFilePath), _retryBackoff);
         }
         catch (Exception ex) when (ex is global::System.IO.FileNotFoundException
                                       or global::System.IO.DirectoryNotFoundException)
@@ -654,7 +657,8 @@ public sealed class SettingsService : IDisposable, ISettingsAccess
         {
             var json = JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
             _writeFile(tmpPath, json);
-            File.Move(tmpPath, _settingsFilePath, overwrite: true);
+            // UPD-6: only the replace is retried; the temp file is new, so its write meets no lock, and a full disk must fail at once.
+            TransientFileRetry.Run(() => { File.Move(tmpPath, _settingsFilePath, overwrite: true); return true; }, _retryBackoff);
 
             // Refresh the backup FROM the just-written known-good file (after the move, not
             // before). The old copy-before-move copied whatever was on disk — which could be

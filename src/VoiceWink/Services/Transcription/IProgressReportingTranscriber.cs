@@ -9,6 +9,7 @@ public interface IProgressReportingTranscriber : ITranscriptionService
 {
     /// <summary>Same contract as <see cref="ITranscriptionService.TranscribeAsync"/>, plus
     /// <paramref name="progress"/>: the share of the audio decoded so far, 0..1, rising — back to 0 when the engine restarts the decode.</summary>
+    /// <param name="modelName">TRN-118: the model the caller prepared; an engine holding another one refuses with <see cref="SpeechModelNotReadyReason.ModelChanged"/>. Null decodes on the loaded model, as the ordinary entry does (PILL-12).</param>
     Task<string> TranscribeAsync(string audioFilePath, string? language, Models.TranscriptionHints? hints,
-        bool diarize, IProgress<double> progress, CancellationToken ct);
+        bool diarize, string? modelName, IProgress<double> progress, CancellationToken ct);
 }

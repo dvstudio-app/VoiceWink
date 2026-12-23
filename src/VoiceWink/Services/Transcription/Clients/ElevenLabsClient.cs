@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using System.Text.Json;
 using Serilog;
 using VoiceWink.Helpers;
@@ -57,11 +56,9 @@ public sealed class ElevenLabsClient : ITranscriptionService
     {
         Logger.Information("ElevenLabs transcription: {Model}, diarize={Diarize}", _model, diarize);
 
-        using var fileStream = new FileStream(audioFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+        var (audio, fileName) = await CloudUploadAudio.OpenAsync(audioFilePath, ct).ConfigureAwait(false);
         using var content = new MultipartFormDataContent();
-        var fileContent = new StreamContent(fileStream);
-        fileContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
-        content.Add(fileContent, "file", Path.GetFileName(audioFilePath));
+        content.Add(audio, "file", fileName);
         content.Add(new StringContent(_model), "model_id");
         if (!string.IsNullOrEmpty(language) && language != "auto")
             content.Add(new StringContent(language), "language_code");

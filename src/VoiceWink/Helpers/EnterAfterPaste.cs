@@ -24,7 +24,7 @@ public static class EnterAfterPaste
             : enhancementFailed ? EnterHold.RewriteFailed
             : EnterHold.None;
 
-    /// <summary>A shipped translation prompt that failed pastes nothing: the original language in the target is wrong output. A user's skip pastes as asked.</summary>
+    /// <summary>A translation enhancement that failed pastes nothing: the original language in the target is wrong output. A user's skip pastes as asked.</summary>
     internal static bool WithholdPaste(bool enhancementFailed, bool skippedByUser, Models.CustomPrompt? prompt)
-        => enhancementFailed && !skippedByUser && LocalPromptClassifier.TargetLanguage(prompt) != null;
+        => enhancementFailed && !skippedByUser && TranslationPrompt.LanguageOf(prompt) != null;
 }

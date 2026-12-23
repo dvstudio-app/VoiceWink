@@ -88,6 +88,7 @@ public sealed class AutoUpdateInstaller : IDisposable
     // the bound, and the in-apply preference poll would pollute that count.
     private readonly Func<TimeSpan, CancellationToken, Task> _pollDelay;
     private readonly Func<TimeSpan> _userIdle;
+    private readonly Func<bool> _unresolvedTake;
 
     private readonly object _retryLock = new();
     private CancellationTokenSource? _retryCts;
@@ -104,13 +105,14 @@ public sealed class AutoUpdateInstaller : IDisposable
     // continuation that the test host resumes off-thread (no dispatcher context there).
     private CancellationTokenSource? _activeApplyCts;
 
-    public AutoUpdateInstaller(IUpdateService updates, SettingsService settings)
+    public AutoUpdateInstaller(IUpdateService updates, SettingsService settings, UnresolvedTakeKeeper takes)
         : this(
             updates,
             settings,
             UpdateCheckFeature.IsEnabled,
             App.IsExclusiveMaintenanceActive,
-            new DispatcherSeam(CaptureDispatcher()))
+            new DispatcherSeam(CaptureDispatcher()),
+            () => takes.HasUnresolved || FileTranscript.HoldsUpdate(Environment.TickCount64))
     {
     }
 
@@ -126,7 +128,8 @@ public sealed class AutoUpdateInstaller : IDisposable
         Func<Action, bool>? postToUi = null,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
         Func<TimeSpan, CancellationToken, Task>? pollDelay = null,
-        Func<TimeSpan>? userIdle = null)
+        Func<TimeSpan>? userIdle = null,
+        Func<bool>? unresolvedTake = null)
     {
         _updates = updates;
         _settings = settings;
@@ -140,6 +143,7 @@ public sealed class AutoUpdateInstaller : IDisposable
         _pollDelay = pollDelay ?? ((d, ct) => Task.Delay(d, ct));
         // Tests that do not care about the idle gate see a user who has long gone.
         _userIdle = userIdle ?? (() => TimeSpan.MaxValue);
+        _unresolvedTake = unresolvedTake ?? (() => false);
     }
 
     /// <summary>
@@ -166,9 +170,10 @@ public sealed class AutoUpdateInstaller : IDisposable
         SettingsService settings,
         bool featureEnabled,
         Func<bool> exclusiveMaintenanceProbe,
-        DispatcherSeam seam)
+        DispatcherSeam seam,
+        Func<bool> unresolvedTake)
         : this(updates, settings, featureEnabled, exclusiveMaintenanceProbe, seam.IsOnUiThread, seam.Post,
-               userIdle: UserIdleTime.Read)
+               userIdle: UserIdleTime.Read, unresolvedTake: unresolvedTake)
     {
     }
 
@@ -281,15 +286,19 @@ public sealed class AutoUpdateInstaller : IDisposable
         }
 
         // UPD-18: restart only while nobody is at the keyboard.
+        // REL-68: nor while a failed or unconfirmed dictation still waits; a restart deletes its recording.
+        // TRN-104b: nor, for a day, while a file transcript is unsaved; it lives in memory only.
         var idle = _userIdle();
-        if (idle < RequiredIdle)
+        var unresolved = _unresolvedTake();
+        if (unresolved || idle < RequiredIdle)
         {
             if (string.IsNullOrEmpty(_updates.PendingUpdateVersion))
             {
                 DisarmRetry(); // withdrawn or applied: nothing left to wait for
                 return false;
             }
-            Logger.Debug("Automatic update install waiting for the user to be idle (idle {IdleSeconds} s)", (int)idle.TotalSeconds);
+            Logger.Debug("Automatic update install waiting for the user to be idle (idle {IdleSeconds} s, unresolved dictation or unsaved file transcript {Unresolved})",
+                (long)idle.TotalSeconds, unresolved);
             ArmRetry();
             return true;
         }

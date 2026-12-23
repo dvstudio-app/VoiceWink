@@ -582,7 +582,7 @@ public sealed class AudioRecorderService : IDisposable
                 constructMs = phaseSw.ElapsedMilliseconds;
 
                 _captureFormat = _capture.WaveFormat;
-                Logger.Information("Capture format: {Format}", _captureFormat);
+                Logger.Information(LogPrefix + "Capture format: {Format}", _captureFormat);
 
                 // AUD-8: one downsampler per attempt, so the filter's delay line and fractional
                 // read phase start clean and live exactly as long as this recording. Null when the
@@ -704,11 +704,11 @@ public sealed class AudioRecorderService : IDisposable
                 // The name is not relogged elsewhere: `deviceKind` is the more actionable signal,
                 // and `AudioDeviceManager`'s enumeration line already reports device COUNTS only
                 // because device names are user-identifying and ride into support bundles.
-                Logger.Information("Recording started: {Path} (device kind: {DeviceKind}, dev={DeviceTag})",
+                Logger.Information(LogPrefix + "Recording started: {Path} (device kind: {DeviceKind}, dev={DeviceTag})",
                     outputFilePath, deviceKind, tag);
                 // AUD-18: one effects line per recording, fire-and-forget off the start path —
                 // the reader owns the safety argument (no lock, no MMDevice, thread pool).
-                CaptureEffectsReader.Instance.LogAfterStart(endpointId, tag);
+                CaptureEffectsReader.Instance.LogAfterStart(endpointId, tag, LogPrefix);
                 tailMs = phaseSw.ElapsedMilliseconds;
             }
             catch (ObjectDisposedException ex)
@@ -751,7 +751,7 @@ public sealed class AudioRecorderService : IDisposable
                 // as one that succeeded slowly (Codex plan review). Numbers and an enum only —
                 // never the device's FriendlyName or the WAV path.
                 Logger.Information(
-                    "Capture start: construct={ConstructMs}ms writer={WriterMs}ms startCall={StartCallMs}ms tail={TailMs}ms device={DeviceKind} dev={DeviceTag} outcome={Outcome}",
+                    LogPrefix + "Capture start: construct={ConstructMs}ms writer={WriterMs}ms startCall={StartCallMs}ms tail={TailMs}ms device={DeviceKind} dev={DeviceTag} outcome={Outcome}",
                     constructMs, writerMs, startCallMs, tailMs, deviceKind, tag, startOutcome);
             }
 
@@ -968,7 +968,7 @@ public sealed class AudioRecorderService : IDisposable
     /// <summary>
     /// Warm-mode chunk sink: identical downstream semantics to the cold path's
     /// <see cref="OnDataAvailable"/> (writer, meters, stall timestamp), minus the
-    /// conversion — the standing capture already converted. Runs on the capture thread (replay:
+    /// conversion — the claim converted it on the way here. Runs on the capture thread (replay:
     /// on the attaching thread), session-guarded like every capture callback in this class.
     /// </summary>
     private void OnWarmChunk(long session, byte[] chunk)
@@ -1020,6 +1020,9 @@ public sealed class AudioRecorderService : IDisposable
     /// dictation — and prove the successor survives it.
     /// </remarks>
     internal Func<Task>? StartLockHeldHookForTests { get; set; }
+
+    /// <summary>Put before this recorder's log lines when its audio is not a dictation's; empty for a dictation (ENH-50b).</summary>
+    internal string LogPrefix { get; set; } = "";
 
     /// <summary>AUD-14 quiescence pin (see the dwell block). Synchronous; null in production.</summary>
     internal Action? GraceDwellEndedHookForTests { get; set; }
@@ -1162,7 +1165,7 @@ public sealed class AudioRecorderService : IDisposable
             GraceDwellEndedHookForTests?.Invoke();
         }
 
-        Logger.Information("Stopping recording");
+        Logger.Information(LogPrefix + "Stopping recording");
         if (_stopRequested)
         {
             // Snapshot, never two reads of the field (Kimi diff review — a defect AUD-12 itself
@@ -1511,7 +1514,7 @@ public sealed class AudioRecorderService : IDisposable
         }
         else
         {
-            Logger.Information("Recording stopped normally");
+            Logger.Information(LogPrefix + "Recording stopped normally");
         }
 
         StoppedCallbackPreGateHookForTests?.Invoke();

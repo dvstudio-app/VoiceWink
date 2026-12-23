@@ -160,10 +160,11 @@ public sealed class TellAFriendDialog : ContentDialog
         catch { return false; }
     }
 
-    private void Open(string? url, string failure)
+    private async void Open(string? url, string failure)
     {
         if (url is null) { Show(null, FeedbackLinks.ShareTooLong); return; }
-        Show(ShellLink.TryOpen(url) ? "" : null, failure);
+        Show("", failure); // before the launch, so a late success cannot hide a newer line; a refusal is always shown
+        if (!await ShellLink.TryOpenAsync(url)) Show(null, failure);
     }
 
     /// <summary>Shows <paramref name="success"/> (empty hides the line) or, when it is null, <paramref name="failure"/>.</summary>

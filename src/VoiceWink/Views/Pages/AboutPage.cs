@@ -9,7 +9,7 @@ using VoiceWink.Views.Dialogs;
 namespace VoiceWink.Views.Pages;
 
 /// <summary>
-/// About sidebar page — groups the **About** (LGL-4), **Legal** (LGL-1), and **Support** (REL-3)
+/// About sidebar page — groups the **About** (LGL-4), **Help** (UI-56), **Legal** (LGL-1), and **Support** (REL-3)
 /// cards, in that order. These previously lived as cards inside the Settings page; they were
 /// promoted to their own sidebar entry. All UI is built in code-behind per the WinUI 3 constraints.
 /// </summary>
@@ -17,8 +17,12 @@ public sealed class AboutPage : Page
 {
     private static ILogger Logger => Log.ForContext<AboutPage>();
 
-    public AboutPage()
+    private readonly Func<string, Task<bool>> _copy;
+
+    /// <param name="copy">Puts text on the clipboard, for the problem report (REL-69).</param>
+    public AboutPage(Func<string, Task<bool>> copy)
     {
+        _copy = copy;
         RequestedTheme = AppTheme.ElementTheme;
         Background = AppTheme.Brush(AppTheme.ContentBg);
         BuildUI();
@@ -26,7 +30,7 @@ public sealed class AboutPage : Page
 
     private void BuildUI()
     {
-        var header = AppTheme.CreatePageHeader("About", "Version, legal, and support for VoiceWink.");
+        var header = AppTheme.CreatePageHeader("About", "Version, help, legal, and support for VoiceWink.");
 
         var pageContent = new StackPanel
         {
@@ -34,6 +38,7 @@ public sealed class AboutPage : Page
             {
                 header,
                 BuildAboutCard(),
+                BuildHelpCard(),
                 BuildLegalCard(),
                 BuildSupportCard(),
             }
@@ -250,6 +255,26 @@ public sealed class AboutPage : Page
         return border;
     }
 
+    /// <summary>Help section (UI-56) — the website's FAQ and key setup guide.</summary>
+    private static Border BuildHelpCard()
+    {
+        var header = AppTheme.CreateSectionHeader("Help");
+        header.Margin = new Thickness(0, 0, 0, 12);
+
+        var links = new FlowPanel
+        {
+            HorizontalSpacing = 16,
+            VerticalSpacing = 4,
+            Children =
+            {
+                new HyperlinkButton { Content = "Frequently asked questions", NavigateUri = new Uri(VoiceWinkUrls.Help) },
+                new HyperlinkButton { Content = AppTheme.KeyGuideText, NavigateUri = new Uri(VoiceWinkUrls.ByokSetup) },
+            },
+        };
+
+        return AppTheme.CreateCard(new StackPanel { Children = { header, links } });
+    }
+
     /// <summary>
     /// Support section (REL-3) — "Report a problem" opens the report dialog (consent + optional
     /// bundle); "Suggest an improvement" opens the email app directly, since a suggestion carries
@@ -271,7 +296,7 @@ public sealed class AboutPage : Page
             if (slot is null) return;
             try
             {
-                var dialog = new ReportProblemDialog { XamlRoot = this.XamlRoot };
+                var dialog = new ReportProblemDialog(_copy) { XamlRoot = this.XamlRoot };
                 await dialog.ShowAsync();
             }
             catch (Exception ex)
@@ -293,8 +318,8 @@ public sealed class AboutPage : Page
             IsTextSelectionEnabled = true,
             Visibility = Visibility.Collapsed,
         };
-        var suggestButton = AppTheme.CreateSecondaryButton("Suggest an improvement", (_, _) =>
-            suggestStatus.Visibility = ShellLink.TryOpen(AboutInfo.BuildSuggestionMailto(AboutInfo.CurrentVersion))
+        var suggestButton = AppTheme.CreateSecondaryButton("Suggest an improvement", async (_, _) =>
+            suggestStatus.Visibility = await ShellLink.TryOpenAsync(AboutInfo.BuildSuggestionMailto(AboutInfo.CurrentVersion))
                 ? Visibility.Collapsed
                 : Visibility.Visible);
 

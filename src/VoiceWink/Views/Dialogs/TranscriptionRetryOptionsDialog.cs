@@ -90,6 +90,27 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
             Visibility = Visibility.Collapsed,
         };
 
+        // PST-27: with no window there is nothing to choose; the note says where the text goes instead.
+        ComboBox? destinationCombo = null;
+        TextBlock destinationLabel;
+        if (request.Destination is { } destination)
+        {
+            destinationCombo = new ComboBox
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                ItemsSource = destination.Rows,
+                SelectedIndex = destination.PreselectedRow,
+            };
+            AppTheme.AllowParentScroll(destinationCombo);
+            destinationLabel = AppDialog.LabelFor(destinationCombo, "Paste text into");
+        }
+        else
+        {
+            destinationLabel = AppDialog.Body("No window to paste into. The text goes to the clipboard.");
+        }
+        destinationLabel.Margin = new Thickness(
+            0, AppDialog.GroupSpacing, 0, destinationLabel.Margin.Bottom);
+
         var intro = AppDialog.Body("The recording was saved. Choose what to transcribe it with for this retry.");
         intro.Margin = new Thickness(0, 0, 0, AppDialog.GroupSpacing);
         var panel = new StackPanel
@@ -103,8 +124,10 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
                 AppDialog.LabelFor(_languageCombo, "Language"),
                 _languageCombo,
                 _languageNote,
+                destinationLabel,
             },
         };
+        if (destinationCombo != null) panel.Children.Add(destinationCombo);
 
         // UI-39: the shared width, scroller and blue main button.
         AppDialog.ApplyStandard(this, panel);
@@ -140,7 +163,8 @@ public sealed class TranscriptionRetryOptionsDialog : ContentDialog
             // RetryLanguageSelection exists to prevent. Committing the ask makes the carry restore
             // it, and costs nothing on the run itself: EffectiveTranscriptionLanguage clamps at
             // the wire, so the Parakeet attempt is identical either way.
-            Selection = new TranscriptionRetrySelection(model.Name, _language.Requested);
+            Selection = new TranscriptionRetrySelection(model.Name, _language.Requested,
+                KeepText: destinationCombo != null && RetryDestination.KeepsText(destinationCombo.SelectedIndex));
         };
     }
 

@@ -64,7 +64,8 @@ Write-Host ""
 # Hard-fail on any DRAFT marker or address placeholder in shipped legal assets.
 # The pattern is a real regex (no -SimpleMatch) so `|` works as alternation.
 $legalDir = Join-Path $RepoRoot "src/VoiceWink/Assets/Legal"
-$placeholderPattern = 'DRAFT|postal address to be added'
+# Any casing fails, except the privacy policy's own two phrases about an email draft.
+$placeholderPattern = '(?<!\bto that )DRAFT(?! in Gmail\b)|postal address to be added'
 
 Write-Host "[1/4] Legal-asset placeholder scan ($legalDir)" -ForegroundColor Yellow
 if (-not (Test-Path -LiteralPath $legalDir)) {

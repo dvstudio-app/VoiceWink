@@ -21,6 +21,8 @@ internal enum LanguageConstraint
     /// harmless case and the harmful one identically.</para>
     /// </summary>
     LanguageNotSupported,
+    /// <summary>LNG-1: the model cannot limit its detection to the whole list asked for.</summary>
+    ListNotHonoured,
 }
 
 /// <summary>
@@ -58,7 +60,7 @@ internal static class EffectiveTranscriptionLanguage
 
     internal static Result For(TranscriptionModelInfo? model, string? requested)
     {
-        var asked = string.IsNullOrWhiteSpace(requested) ? Auto : requested!;
+        var asked = LanguageSet.Normalize(requested);
 
         // Language tags are compared case-INSENSITIVELY throughout: the value is persisted settings
         // and can come back "EN" or "Auto" from an import or a hand edit. An ordinal comparison
@@ -66,9 +68,10 @@ internal static class EffectiveTranscriptionLanguage
         // a warning about nothing.
         bool Asked(string tag) => string.Equals(asked, tag, StringComparison.OrdinalIgnoreCase);
 
-        // No catalog row: cloud models, or a name no runtime serves. Nothing can be asserted about
+        // No catalog row: a name no runtime serves. Nothing can be asserted about
         // a model we cannot see, and inventing a constraint would be the guess this type replaces.
-        if (model is null) return new(asked, LanguageConstraint.None);
+        if (model is null)
+            return LanguageSet.IsSet(asked) ? new(Auto, LanguageConstraint.ListNotHonoured) : new(asked, LanguageConstraint.None);
 
         // The LANGUAGE is decided by the chain below; "can this model even recognise what was
         // asked" is then OVERLAID onto whatever that chain produced (change D, 2026-08-04).
@@ -122,15 +125,30 @@ internal static class EffectiveTranscriptionLanguage
                 : LanguageConstraint.EnglishOnlyModel);
         }
 
+        if (LanguageSet.IsSet(asked))
+        {
+            // LNG-1: auto, never the list's first language, which would mis-transcribe every other one.
+            if (ModelLanguageSupport.ListUseFor(model) == LanguageListUse.NotSupported)
+                return new(Auto, LanguageConstraint.ListNotHonoured);
+            var detectable = ModelLanguageSupport.DetectableOf(model, LanguageSet.Codes(asked));
+            var kept = string.Join(',', detectable);
+            return detectable.Count < 2 ? new(Auto, LanguageConstraint.ListNotHonoured)
+                : new(kept, kept == asked ? LanguageConstraint.None : LanguageConstraint.ListNotHonoured);
+        }
+
         return new(asked, LanguageConstraint.None);
     }
 
     /// <summary>Convenience for the call sites that hold a name rather than a descriptor.</summary>
     internal static Result ForModelName(string? modelName, string? requested)
-        => For(FindLocal(modelName), requested);
+        => For(Find(modelName), requested);
 
-    private static TranscriptionModelInfo? FindLocal(string? modelName)
+    /// <summary>The catalogue row a model name denotes, local or cloud, or null.</summary>
+    internal static TranscriptionModelInfo? Find(string? modelName)
     {
+        if (CloudModels.IsCloudModel(modelName)) // LNG-1: what a cloud model does with a list depends on its provider
+            return CloudModels.Models.First(m => m.Name == CloudModels.Canonicalize(modelName));
+
         // Either Parakeet bundle spelling resolves to the active catalog row (TRN-29 flip) —
         // an upgrader's un-rewritten selection must keep producing EngineAutoDetectsOnly
         // rather than silently passing a pin the engine never honours.

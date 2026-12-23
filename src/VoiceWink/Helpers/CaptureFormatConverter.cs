@@ -20,7 +20,7 @@ internal static class CaptureFormatConverter
     public const int TargetBitsPerSample = 16;
 
     /// <summary>Bytes of converted audio per millisecond (16 kHz mono 16-bit = 32 bytes/ms).
-    /// The ring buffer's cut-point math derives chunk spans from this.</summary>
+    /// The ring buffer's cut-point math starts from this until it is given a capture format.</summary>
     public const int TargetBytesPerMillisecond = TargetSampleRate * (TargetBitsPerSample / 8) * TargetChannels / 1000;
 
     /// <summary>
@@ -43,8 +43,8 @@ internal static class CaptureFormatConverter
     /// across buffers. When it is null (lever off) step 3 takes the pre-AUD-8 path verbatim,
     /// including <see cref="AudioResampler.ResampleInto"/>'s per-buffer restart — a kill switch has
     /// to restore today's bytes, not a variant of the new path. The parameter has no default: every
-    /// caller must decide (the recorder and the standing capture each bind ONE instance per capture
-    /// session into their subscription closures, so a straggler can never reach a newer session's
+    /// caller must decide (the recorder binds ONE instance per capture session and the standing
+    /// capture ONE per claim into their closures, so a straggler can never reach a newer one's
     /// filter state — the AUD-8 ∩ AUD-6 merge, 2026-08-05).</para>
     /// </summary>
     public static byte[] ConvertToTarget(byte[] buffer, int bytesRecorded, WaveFormat sourceFormat, CaptureDownsampler? downsampler)

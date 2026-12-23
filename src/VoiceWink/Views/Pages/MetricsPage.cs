@@ -105,7 +105,7 @@ public sealed class MetricsPage : Page
         {
             Glyph = "\uE946",  // Info icon
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             Margin = new Thickness(0, 1, 6, 0),
             VerticalAlignment = VerticalAlignment.Top
         };
@@ -116,7 +116,7 @@ public sealed class MetricsPage : Page
                    "end-to-end. Totals are lifetime stats and do not shrink when transcription " +
                    "history is cleared.",
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             TextWrapping = TextWrapping.Wrap
         };
 

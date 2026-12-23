@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Serilog;
 using VoiceWink.Helpers;
@@ -263,6 +264,8 @@ public sealed class AppModeManager
     public bool CanAddFromTemplate(AppModeTemplate template) =>
         !PatternsOverlap(template) && !SeedKeyPresent(template);
 
+    internal const string UnnamedAppMode = "an unnamed app mode";
+
     /// <summary>
     /// Display names of App-Mode configs (enabled OR disabled) whose enhancement links to the given
     /// prompt Id. Returns a materialized snapshot of STRINGS — no mutable config is exposed. A blank
@@ -273,8 +276,18 @@ public sealed class AppModeManager
         if (string.IsNullOrEmpty(promptId)) return [];
         return GetConfigs()
             .Where(c => c.LinkedEnhancementId == promptId)
-            .Select(c => string.IsNullOrWhiteSpace(c.Name) ? "an unnamed app mode" : c.Name)
+            .Select(c => string.IsNullOrWhiteSpace(c.Name) ? UnnamedAppMode : c.Name)
             .ToList();
+    }
+
+    /// <summary>Points every App Mode linked to one enhancement at another; writes nothing when none is (PRM-11).</summary>
+    public void RelinkEnhancement(string fromPromptId, string toPromptId)
+    {
+        var configs = new List<AppModeConfig>(GetConfigs());
+        var linked = configs.Where(c => c.LinkedEnhancementId == fromPromptId).ToList();
+        if (linked.Count == 0) return;
+        foreach (var config in linked) config.LinkedEnhancementId = toPromptId;
+        SaveConfigs(configs);
     }
 
     private bool PatternsOverlap(AppModeTemplate template)
@@ -350,8 +363,28 @@ public sealed class AppModeManager
     {
         if (targetPid is null) return new AppRuleDetection(null, Known: false);
         var processName = await LookUpProcessNameAsync(targetPid.Value, timeout, ct);
-        return DetectAppRule(processName, configs);
+        var detection = DetectAppRule(processName, configs);
+        if (detection.Mode is { } rule)
+        {
+            _lastApplied[rule.Id] = new AppRuleUse(processName!, DateTime.UtcNow);
+            RuleApplied?.Invoke(rule.Id);
+        }
+        return detection;
     }
+
+    // APM-6: in memory only, never saved: which app was in use when is personal data (SEC-3).
+    private readonly ConcurrentDictionary<string, AppRuleUse> _lastApplied = new();
+
+    /// <summary>APM-6: raised with the rule Id when a starting recording matched that rule, possibly off the UI thread.</summary>
+    internal event Action<string>? RuleApplied;
+
+    /// <summary>APM-6: where and when a starting recording last matched this rule since the app started; null when none did.</summary>
+    internal AppRuleUse? LastApplied(string ruleId) => _lastApplied.GetValueOrDefault(ruleId);
+
+    /// <summary>APM-6: the running apps to pick from; null when Windows did not answer in time.</summary>
+    internal Task<IReadOnlyList<RunningApp>?> ListRunningAppsAsync() =>
+        Helpers.BoundedComCall.RunBoundedAsync(
+            () => RunningAppList.List(_activeWindow), TimeSpan.FromSeconds(3), "appmode-ListRunningApps");
 
     private Task<string?> LookUpProcessNameAsync(int pid, TimeSpan timeout, CancellationToken ct) =>
         Helpers.BoundedComCall.RunBoundedAsync(
@@ -419,3 +452,6 @@ public sealed class AppModeManager
 
 /// <summary>TRN-118: the App Mode rule for the app at the press; Known is false when that app could not be checked.</summary>
 internal readonly record struct AppRuleDetection(AppModeConfig? Mode, bool Known);
+
+/// <summary>APM-6: the app a rule last matched, and when (UTC).</summary>
+internal sealed record AppRuleUse(string ProcessName, DateTime AppliedUtc);

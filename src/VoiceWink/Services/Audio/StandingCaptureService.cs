@@ -126,6 +126,8 @@ public sealed class StandingCaptureService : IDisposable
     private Exception? _deadException;
     private IWaveIn? _capture;
     private MMDevice? _device;
+    // The format of the bytes in _ring; written with its Reset, which B5 keeps from running under a claim.
+    private WaveFormat _streamFormat = null!;
     private bool _running;
     private StandingCaptureClaim? _claim;
     private long _lastDataTimestamp;
@@ -207,7 +209,7 @@ public sealed class StandingCaptureService : IDisposable
     /// field through the PUBLIC ctor, mirroring the recorder's identical seam.</summary>
     internal bool AntiAliasEnabledForTesting => _antiAliasEnabled;
 
-    /// <summary>The AUD-8 lever's decision for a standing session — the INSTANCE method the start
+    /// <summary>The AUD-8 lever's decision for a claimed recording — the INSTANCE method the attach
     /// path calls, mirroring <c>AudioRecorderService.CreateDownsamplerFor</c> and pinned the same
     /// way (a test-reassembled composition would not catch a hard-coded call site).</summary>
     internal CaptureDownsampler? CreateDownsamplerFor(int sourceRate) =>
@@ -283,26 +285,41 @@ public sealed class StandingCaptureService : IDisposable
         return null;
     }
 
+    /// <summary>AUD-62: raw ring audio is converted here, so the filter runs only for a recording.</summary>
     internal SinkAttachResult AttachClaimSink(StandingCaptureClaim claim, Action<byte[]> sink)
     {
+        var format = _streamFormat;
+        // Built before the locks because it takes 0.5-2 ms.
+        var downsampler = CreateDownsamplerFor(format.SampleRate);
+        long delivered = 0;
+
+        // Shares ReleaseClaim's lock, so a released claim cannot leave a sink nobody detaches.
         lock (_gate)
         {
             if (!ReferenceEquals(_claim, claim))
                 throw new InvalidOperationException("Claim is no longer current.");
+
+            // shortcut: a backlog over ~3 s at 48 kHz (~0.45 s at 176 kHz) converts longer than the driver buffers, move it outside the locks if drops are seen
+            var result = _ring.AttachSink(claim.CutTimestamp, raw =>
+            {
+                var converted = CaptureFormatConverter.ConvertToTarget(raw, raw.Length, format, downsampler);
+                if (converted.Length == 0) return;
+                delivered += converted.Length;
+                sink(converted);
+            });
+            return result with { DrainedBytes = delivered };
         }
-        return _ring.AttachSink(claim.CutTimestamp, sink);
     }
 
     internal void ReleaseClaim(StandingCaptureClaim claim)
     {
-        // Ring detach first: live delivery must stop before any deferred teardown disposes the
-        // capture. Safe on a disposed service — the ring outlives the COM objects.
-        _ring.DetachSink();
-
         string? teardown, rebuild;
         lock (_gate)
         {
             if (!ReferenceEquals(_claim, claim)) return;
+            // Live delivery must stop before any deferred teardown disposes the capture. Safe on a
+            // disposed service — the ring outlives the COM objects.
+            _ring.DetachSink();
             _claim = null;
             teardown = _latchedTeardownReason;
             rebuild = _latchedRebuildReason;
@@ -665,15 +682,14 @@ public sealed class StandingCaptureService : IDisposable
             }
 
             var session = Interlocked.Increment(ref _sessionSeq);
-            // AUD-8 parity: one downsampler per standing session, bound into the closure exactly
-            // like the recorder's per-attempt instance — a stale callback can never reach a newer
-            // session's filter state, and the ring receives the SAME filtered bytes a cold
-            // recording would write.
-            var downsampler = CreateDownsamplerFor(format.SampleRate);
-            capture.DataAvailable += (s, e) => OnDataAvailable(session, format, downsampler, e);
+            capture.DataAvailable += (s, e) => OnDataAvailable(session, format, e);
             capture.RecordingStopped += (s, e) => OnCaptureStopped(session, e);
 
-            _ring.Clear();
+            lock (_gate)
+            {
+                _streamFormat = format;
+                _ring.Reset(format.SampleRate * format.BlockAlign, format.BlockAlign);
+            }
             // Grace for the first buffers: a claim in the first second after start is allowed
             // even before DataAvailable fires (the drain then starts at the first live chunk,
             // at most one delivery period after the cut — same head as a cold start's best case).
@@ -856,11 +872,11 @@ public sealed class StandingCaptureService : IDisposable
         return true;
     }
 
-    private void OnDataAvailable(long session, WaveFormat format, CaptureDownsampler? downsampler, WaveInEventArgs e)
+    private void OnDataAvailable(long session, WaveFormat format, WaveInEventArgs e)
     {
         if (Interlocked.Read(ref _sessionSeq) != session) return;
 
-        // Stamp at ARRIVAL, before conversion (Codex diff r1): the stamp approximates when the
+        // Stamp at ARRIVAL, before any work (Codex diff r1): the stamp approximates when the
         // chunk's audio ENDED, and every µs of work before it skews the cut-point model late.
         // The model stays arrival-based — a delivery burst after a scheduler stall still stamps
         // old audio "now", which is why the pre-press bound is documented as typical-case, not
@@ -869,8 +885,9 @@ public sealed class StandingCaptureService : IDisposable
 
         try
         {
-            var converted = CaptureFormatConverter.ConvertToTarget(e.Buffer, e.BytesRecorded, format, downsampler);
-            if (converted.Length == 0) return;
+            if (e.BytesRecorded == 0) return;
+            // A copy, because NAudio reuses its buffer. No conversion here: this runs all day (AUD-62).
+            var raw = e.Buffer.AsSpan(0, e.BytesRecorded).ToArray();
 
             // AUD-21: the has-this-stream-ever-carried-audio decision lives INSIDE the gate below —
             // the whole test-and-set must be atomic with NotifyRecordingWasDigitallySilent's clear
@@ -878,29 +895,25 @@ public sealed class StandingCaptureService : IDisposable
             // then blocked on the gate while the notify cleared it would write 1 back on entry,
             // undoing the re-arm and letting one more silent warm recording through before the
             // rebuild lands. The flag check short-circuits the scan, so a stream that has carried
-            // audio pays a single int read per chunk; "before first sound" pays the vectorized
-            // IndexOfAnyExcept — ~320 B per driver period, no allocation (ConvertToTarget returns a
-            // fresh buffer this callback exclusively owns), negligible inside the hold. Scanned
-            // POST-conversion deliberately: these are the bytes that reach the ring and the WAV.
+            // audio pays a single int read per chunk; before first sound CarriesAudio answers.
 
             // Guard and mutation share ONE _gate hold (Codex diff r2 blocker): the top-of-method
-            // check races teardown across the conversion above — a stale callback passing it
+            // check races teardown — a stale callback passing it
             // could otherwise append OLD-device audio into the ring AFTER StopCoreLocked cleared
             // it, i.e. into the REPLACEMENT session. StopCoreLocked bumps the session and clears
             // the ring under this same lock, so here it is either before that (chunk dies with
             // the clear) or after (mismatch, discarded). Lock order gate→ring; nothing nests
-            // ring→gate (ReleaseClaim's detach-then-gate is sequential, not nested).
+            // ring→gate.
             lock (_gate)
             {
                 if (Interlocked.Read(ref _sessionSeq) != session) return;
-                _ring.Append(now, converted);
+                _ring.Append(now, raw);
                 Interlocked.Exchange(ref _lastDataTimestamp, now);
                 // AUD-21: read-scan-set as one atom under the gate (see the comment above the lock),
                 // after the same session re-check as the ring append — so a stale callback that
                 // loses the re-check can never stamp a replacement session's stream, and a
                 // digitally-silent-recording notice can never be un-done by an in-flight zero chunk.
-                if (Volatile.Read(ref _sawNonZeroData) == 0
-                    && converted.AsSpan().IndexOfAnyExcept((byte)0) >= 0)
+                if (Volatile.Read(ref _sawNonZeroData) == 0 && CarriesAudio(raw, format))
                     Volatile.Write(ref _sawNonZeroData, 1);
             }
         }
@@ -916,6 +929,12 @@ public sealed class StandingCaptureService : IDisposable
                 Logger.Error(ex, "Error processing standing capture audio data (occurrence {Count})", count);
         }
     }
+
+    // Judged on 16-bit samples: negative zero and sub-LSB float noise are non-zero bytes but record as silence.
+    private static bool CarriesAudio(byte[] raw, WaveFormat format) =>
+        raw.AsSpan().ContainsAnyExcept((byte)0)
+        && CaptureFormatConverter.ConvertToTarget(raw, raw.Length, format, downsampler: null)
+            .AsSpan().ContainsAnyExcept((byte)0);
 
     private void OnCaptureStopped(long session, StoppedEventArgs e)
     {

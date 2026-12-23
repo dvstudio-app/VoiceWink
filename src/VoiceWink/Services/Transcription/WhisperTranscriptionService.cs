@@ -246,8 +246,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         var builder = factory.CreateBuilder().WithThreads(threads);
         if (decode.NoContext)
         {
-            // Upstream VoiceInk sets this; it stops the previous 30-second window's text becoming
-            // this window's prompt, which is how a repetition propagates across a boundary.
+            // Upstream VoiceInk sets this; it clears earlier text at the START of a decode only (TRN-122).
             builder = builder.WithNoContext();
         }
         if (decode.Temperature is { } t)
@@ -261,6 +260,11 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         if (!string.IsNullOrWhiteSpace(prompt))
         {
             builder = builder.WithPrompt(prompt);
+        }
+        else if (decode.NoContext)
+        {
+            // TRN-122: without this a silent window's text prompts the next one, and speech after a long silence is lost; 0 would also drop a prompt.
+            builder = builder.WithMaxLastTextTokens(0);
         }
         // Full config trace (DEBUG-only, toggle-gated) — the whole effective request whisper.net
         // receives. Unconditional (prompt or not). NOTE: fires on each processor (re)build, not
@@ -289,6 +293,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
             // (self-review): a trace used to establish which decode config produced a transcript
             // must not omit the two values that changed it.
             ("noContext", decode.NoContext.ToString()),
+            ("maxLastTextTokens", decode.NoContext && string.IsNullOrWhiteSpace(prompt) ? "0" : "(whisper.cpp default)"),
             ("temperature", decode.Temperature is { } tt
                 ? tt.ToString(global::System.Globalization.CultureInfo.InvariantCulture)
                 : "(whisper.cpp default)"),
@@ -551,14 +556,14 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
     /// every transport.
     /// </summary>
     public Task<string> TranscribeAsync(string wavFilePath, string? language, Models.TranscriptionHints? hints, bool diarize = false, CancellationToken ct = default)
-        => TranscribeCoreAsync(wavFilePath, language, progress: null, ct);
+        => TranscribeCoreAsync(wavFilePath, language, modelName: null, progress: null, ct);
 
     /// <summary>TRN-72: the same decode, reporting the audio position each segment ends at as a share of the file.</summary>
     public Task<string> TranscribeAsync(string wavFilePath, string? language, Models.TranscriptionHints? hints,
-        bool diarize, IProgress<double> progress, CancellationToken ct)
-        => TranscribeCoreAsync(wavFilePath, language, progress, ct);
+        bool diarize, string? modelName, IProgress<double> progress, CancellationToken ct)
+        => TranscribeCoreAsync(wavFilePath, language, modelName, progress, ct);
 
-    private async Task<string> TranscribeCoreAsync(string wavFilePath, string? language, IProgress<double>? progress, CancellationToken ct)
+    private async Task<string> TranscribeCoreAsync(string wavFilePath, string? language, string? modelName, IProgress<double>? progress, CancellationToken ct)
     {
         // TRN-64: the GPU self-test gate, BEFORE the lock (the test itself holds the lock while it
         // decodes; awaiting it under the lock would deadlock — Codex r1 C4). Generation-safe: the
@@ -584,6 +589,10 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         }
         try
         {
+            // TRN-118: under the lock the decode keeps, so a model picked on Models after the job's prepare never decodes the file.
+            if (modelName is not null && !string.Equals(_loadedModelName, modelName, StringComparison.OrdinalIgnoreCase))
+                throw new SpeechModelNotReadyException(SpeechModelNotReadyReason.ModelChanged);
+
             var requestedLanguage = NormalizeLanguage(language ?? _language);
             // TRN-11 (2026-08-11): the initial prompt is ALWAYS empty — `hints` is accepted
             // and ignored, matching HintTransport == None below.
@@ -628,12 +637,25 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
             var noSpeechProbabilities = new List<float>();
             string? detectedLanguage = null;
             var audioSeconds = samples.Length / (double)WhisperSampleRate;
-            await foreach (var segment in _processor.ProcessAsync(samples, ct))
+            var listed = Helpers.LanguageSet.Normalize(language);
+            var listProcessor = Helpers.LanguageSet.IsSet(listed)
+                ? await BuildProcessorForListAsync(samples, Helpers.LanguageSet.Codes(listed), ct).ConfigureAwait(false)
+                : null;
+            try
             {
-                progress?.Report(Math.Clamp(segment.End.TotalSeconds / audioSeconds, 0, 1));
-                segments.Add(segment.Text);
-                noSpeechProbabilities.Add(segment.NoSpeechProbability);
-                detectedLanguage ??= segment.Language;
+                await foreach (var segment in (listProcessor ?? _processor).ProcessAsync(samples, ct))
+                {
+                    progress?.Report(Math.Clamp(segment.End.TotalSeconds / audioSeconds, 0, 1));
+                    segments.Add(segment.Text);
+                    noSpeechProbabilities.Add(segment.NoSpeechProbability);
+                    detectedLanguage ??= segment.Language;
+                }
+            }
+            finally
+            {
+                // Awaited in full under the lock: a cancelled decode's native worker still uses the factory.
+                if (listProcessor is not null)
+                    await listProcessor.DisposeAsync().ConfigureAwait(false);
             }
 
             var result = string.Join(" ", segments).Trim();
@@ -665,6 +687,30 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         {
             _modelLock.Release();
         }
+    }
+
+    /// <summary>LNG-1: detects which of <paramref name="codes"/> is spoken and returns a processor pinned to it, for the caller to
+    /// dispose. Caller holds the model lock.</summary>
+    private async Task<WhisperProcessor> BuildProcessorForListAsync(float[] samples, IReadOnlyList<string> codes, CancellationToken ct)
+    {
+        // Detection does not take the processor's own semaphore, so first drain a worker an earlier cancelled decode left behind.
+        var shared = _processor!;
+        _processor = null;
+        await shared.DisposeAsync().ConfigureAwait(false);
+        var modelPath = _loadedModelPath ?? string.Empty;
+        var detector = BuildProcessor(_factory!, _language, _prompt, modelPath, trace: false);
+        _processor = detector;
+
+        // shortcut: a cancel waits for this one encoder pass (whisper.net cannot abort it), revisit if whisper.net takes a token here.
+        // Only the first 30 s: whisper.cpp detects on that window, but would prepare a whole file first.
+        var (detected, probability) = await Task.Run(() => detector.DetectLanguageWithProbability(
+            samples.AsSpan(0, Math.Min(samples.Length, 30 * WhisperSampleRate)), codes.ToArray())).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+
+        var winner = Helpers.LanguageSet.Winner(detected, codes);
+        Logger.Information("Local Whisper picked {Language} from {Languages} (probability {Probability:F2})",
+            winner, string.Join(',', codes), probability);
+        return BuildProcessor(_factory!, winner, _prompt, modelPath);
     }
 
     /// <summary>
@@ -746,9 +792,11 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
     // needs the loaded ggml path once no prompt is budgeted against a tokenizer.
     public HintTransportKind HintTransport => HintTransportKind.None;
 
-    private static string NormalizeLanguage(string? language)
+    internal static string NormalizeLanguage(string? language)
     {
-        return string.IsNullOrWhiteSpace(language) || language.Equals(AutoLanguage, StringComparison.OrdinalIgnoreCase)
+        language = Helpers.LanguageSet.Normalize(language);
+        // A list loads as auto: each decode picks its own language, so changing the list never reloads the model (LNG-1).
+        return Helpers.LanguageSet.IsSet(language) || language.Equals(AutoLanguage, StringComparison.OrdinalIgnoreCase)
             ? AutoLanguage
             : language.Trim();
     }

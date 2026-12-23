@@ -25,7 +25,7 @@ public sealed class GeminiImageClient
         _config = config;
         // Reject oversized bodies during HTTP buffering, before JSON materialization.
         // The factory client is fresh here; this protects single and batch requests.
-        // IMG-35: Gemini's own, larger limit — 8K replies (with their thought signature) reach ~110 MB.
+        // IMG-44: Gemini's own, larger limit, which every 8K reply fits.
         _http.MaxResponseContentBufferSize = HttpResponseExtensions.MaxGeminiImageResponseBytes;
     }
 
@@ -175,7 +175,7 @@ public sealed class GeminiImageClient
         await response.EnsureSuccessOrLogAndThrowAsync("Gemini image", Logger, ct).ConfigureAwait(false);
 
         // IMG-4: a parallel batch serializes the alloc-heavy materialization phase
-        // (body bytes → JsonDocument → base64 decode ≈ 4× the body transiently, the HttpClient's buffer included) through
+        // (JSON parse → base64 decode, ≈ 1.75× the body with the body itself) through
         // the batch's shared gate; requests stay concurrent. The JsonDocument disposes
         // inside the gated body, before the gate releases. Null gate = today's path.
         var gate = _config.BatchContext?.ResponseMaterializationGate;
@@ -183,14 +183,13 @@ public sealed class GeminiImageClient
             () => MaterializeResponseAsync(response, ct), ct).ConfigureAwait(false);
     }
 
-    /// <summary>Alloc-heavy response materialization — body bytes → JsonDocument →
+    /// <summary>Alloc-heavy response materialization — JSON parse →
     /// base64 decode, plus the safety/finish-reason verdicts that need the parsed doc.
     /// Split out so the IMG-4 batch gate serializes exactly this section; the
     /// JsonDocument disposes inside it, before the gate releases.</summary>
     private static async Task<byte[]> MaterializeResponseAsync(HttpResponseMessage response, CancellationToken ct)
     {
-        using var reply = await response.Content.ReadImageJsonAsync(
-            ct, HttpResponseExtensions.MaxGeminiImageResponseBytes).ConfigureAwait(false);
+        using var reply = await response.Content.ReadImageJsonAsync(ct).ConfigureAwait(false);
         var doc = reply.Doc;
 
         // Response: { "candidates": [{ "content": { "parts": [{ "inlineData": { "mimeType": "image/png", "data": "..." } }] } }] }
@@ -209,7 +208,7 @@ public sealed class GeminiImageClient
                 {
                     if (part.TryGetProperty("inlineData", out var inlineData) &&
                         inlineData.TryGetProperty("data", out var data) &&
-                        ImageReplyJson.Base64OrNull(data) is byte[] bytes)
+                        reply.Base64OrNull(data) is byte[] bytes)
                     {
                         Logger.Information("Gemini native image received ({Bytes} bytes)", bytes.Length);
                         // As the OpenAI and OpenRouter routes do: an empty image is drift, not a result to save.

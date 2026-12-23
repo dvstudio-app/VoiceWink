@@ -3,8 +3,8 @@ namespace VoiceWink.Helpers;
 /// <summary>UI-53: the licence check; Unknown when the status could not be read.</summary>
 internal enum LicenceCheck { Ok, Blocked, Unknown }
 
-/// <summary>UI-53: the selected speech model's check; NoKey is a cloud model whose provider has no stored key.</summary>
-internal enum SpeechModelCheck { Ok, Downloading, NotDownloaded, NoKey, Unknown }
+/// <summary>UI-53: the selected speech model's check; NoKey is a cloud model whose provider has no stored key, LocalOnly a cloud model while Local only is on (PRV-7).</summary>
+internal enum SpeechModelCheck { Ok, Downloading, NotDownloaded, NoKey, LocalOnly, Unknown }
 
 /// <summary>UI-53: whether Windows reports a capture device.</summary>
 internal enum MicrophoneCheck { Ok, None, Unknown }
@@ -13,7 +13,7 @@ internal enum MicrophoneCheck { Ok, None, Unknown }
 internal enum ShortcutCheck { Ok, NotActive, Dead }
 
 /// <summary>UI-53: the AI rewrite, judged only while it is switched on.</summary>
-internal enum RewriteCheck { Off, Ok, NeedsModel, NeedsKey, Unknown }
+internal enum RewriteCheck { Off, Ok, NeedsModel, NeedsKey, LocalOnly, Unknown }
 
 /// <summary>UI-53: the one click that fixes or tests what the status names.</summary>
 internal enum ReadinessFix { None, License, Models, MicrophoneCheck, AiEnhancement, Restart }
@@ -34,6 +34,8 @@ internal sealed record DictationReadiness(bool IsReady, string Text, ReadinessFi
     internal const string NoMicrophoneText = "No microphone found.";
     internal const string RewriteText = "AI enhancement needs a model.";
     internal const string RewriteKeyText = "AI enhancement needs an API key.";
+    internal const string LocalOnlySpeechText = "Local only is on. Pick a local speech model.";
+    internal const string LocalOnlyRewriteText = "Local only blocks the selected AI model.";
     internal const string DownloadingText = "Downloading the speech model…";
     internal const string ShortcutText = "The shortcut isn't active yet.";
     internal const string LicenceUnknownText = "Couldn't check the license.";
@@ -50,9 +52,11 @@ internal sealed record DictationReadiness(bool IsReady, string Text, ReadinessFi
         : f.Licence == LicenceCheck.Blocked ? new(false, LicenceBlockedText, ReadinessFix.License, "Open License")
         : f.SpeechModel == SpeechModelCheck.NotDownloaded ? new(false, NoModelText, ReadinessFix.Models, "Open Models")
         : f.SpeechModel == SpeechModelCheck.NoKey ? new(false, NoKeyText(f.CloudProvider), ReadinessFix.Models, "Open Models")
+        : f.SpeechModel == SpeechModelCheck.LocalOnly ? new(false, LocalOnlySpeechText, ReadinessFix.Models, "Open Models")
         : f.Microphone == MicrophoneCheck.None ? new(false, NoMicrophoneText, ReadinessFix.MicrophoneCheck, "Test microphone")
         : f.Rewrite == RewriteCheck.NeedsModel ? new(false, RewriteText, ReadinessFix.AiEnhancement, "Open AI Enhancement")
         : f.Rewrite == RewriteCheck.NeedsKey ? new(false, RewriteKeyText, ReadinessFix.AiEnhancement, "Open AI Enhancement")
+        : f.Rewrite == RewriteCheck.LocalOnly ? new(false, LocalOnlyRewriteText, ReadinessFix.AiEnhancement, "Open AI Enhancement")
         : f.SpeechModel == SpeechModelCheck.Downloading ? new(false, DownloadingText, ReadinessFix.None, null)
         : f.Shortcut == ShortcutCheck.NotActive ? new(false, ShortcutText, ReadinessFix.None, null)
         : f.Licence == LicenceCheck.Unknown ? new(false, LicenceUnknownText, ReadinessFix.License, "Open License")

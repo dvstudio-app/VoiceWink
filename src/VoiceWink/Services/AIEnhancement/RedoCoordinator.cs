@@ -186,11 +186,12 @@ public sealed class RedoCoordinator : ObservableObject
     /// Arm the retry affordance (REL-12): a transcription-stage failure retained the
     /// WAV; the pill shows the error with a retry button. <paramref name="statusText"/> is the
     /// pill's own text, immune to later shared StatusText writes.
+    /// <paramref name="restored"/>: an older take coming back (REL-68), which leaves an armed redo the most recent.
     /// </summary>
-    public void ArmRetry(TranscriptionRetryContext context, MiniRecorderTone tone, string? statusText)
+    public void ArmRetry(TranscriptionRetryContext context, MiniRecorderTone tone, string? statusText, bool restored = false)
     {
         LastRetryContext = context;
-        ArmedAffordance = ArmedAffordance.Retry;
+        if (!restored || !IsRedoAvailable) ArmedAffordance = ArmedAffordance.Retry;
         RetryTone = tone;           // BEFORE the availability flip — see RedoTone ordering
         RetryStatusText = statusText;
         IsRetryAvailable = true;

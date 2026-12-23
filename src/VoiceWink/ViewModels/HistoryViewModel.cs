@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Serilog;
+using VoiceWink.Helpers;
 using VoiceWink.Models.Entities;
 using VoiceWink.Services.Data;
 
@@ -10,7 +11,7 @@ namespace VoiceWink.ViewModels;
 /// <summary>
 /// ViewModel for transcription history.
 /// </summary>
-public partial class HistoryViewModel : ObservableObject
+public partial class HistoryViewModel : ObservableObject, IDisposable
 {
     private static ILogger Logger => Log.ForContext<HistoryViewModel>();
 
@@ -82,10 +83,23 @@ public partial class HistoryViewModel : ObservableObject
     private int _deletesInFlight;
     private TaskCompletionSource? _deletesSettled;
 
+    /// <summary>HIS-26: the undo for the last single delete; the page shows it.</summary>
+    public UndoOffer Undo { get; } = new();
+
+    /// <summary>HIS-26: the row an undo selected again; the page moves keyboard focus to it and clears this.</summary>
+    public int? RestoredRowId { get; set; }
+
     public HistoryViewModel(TranscriptionHistoryService history, CsvExportService csvExport)
     {
         _history = history;
         _csvExport = csvExport;
+    }
+
+    /// <summary>HIS-26: at quit a held image goes now; reference copies need the database, which is already closing, so the launch sweep takes them.</summary>
+    public void Dispose()
+    {
+        try { Undo.EndAsync().Wait(TimeSpan.FromSeconds(2)); }
+        catch (Exception ex) { Logger.Warning(ex, "Ending the undo offer at quit failed"); } // the rest of quit must run
     }
 
     [RelayCommand]
@@ -298,7 +312,7 @@ public partial class HistoryViewModel : ObservableObject
         // the event-driven refresh that follows every delete re-derives the
         // authoritative list and count either way).
         var generation = ++_loadGeneration;
-        await _history.DeleteAsync(transcription.Id);
+        var held = await _history.DeleteForUndoAsync(transcription.Id);
         // HIS-6: compared by Id, never by a stale index or instance (HIS-5's lesson).
         var selectionFollows = SelectedTranscription == null || SelectedTranscription.Id == transcription.Id;
         var removedIndex = Transcriptions.IndexOf(transcription);
@@ -307,12 +321,40 @@ public partial class HistoryViewModel : ObservableObject
             Transcriptions.RemoveAt(removedIndex);
             TotalCount--;
         }
+        var wasSelected = SelectedTranscription?.Id == transcription.Id;
         if (selectionFollows)
             SelectedTranscription = removedIndex >= 0 ? RowAtOrLast(Transcriptions, removedIndex) : null;
         MarkApplied(generation);
+        var nextId = SelectedTranscription?.Id;
+        if (held != null)
+            // Reselected only while the selection is still the one this delete made.
+            Undo.Offer(() => RestoreAsync(held, transcription, wasSelected && SelectedTranscription?.Id == nextId),
+                () => Task.Run(() => _history.FinishDeleteAsync(held))); // recycling a file is not UI-thread work
         // (Home's "Last transcription" is kept in sync by the service's HistoryChanged →
         // SyncLastTranscriptionWithHistoryAsync wiring in App; the old TranscriptionsDeleted
         // event and its newest-row probe were removed as dead weight — nothing subscribed.)
+    }
+
+    /// <summary>HIS-26: puts the row back; the service's HistoryChanged refresh lists it again.</summary>
+    private async Task RestoreAsync(TranscriptionHistoryService.HeldDelete held, TranscriptionRecord transcription, bool select)
+    {
+        // Selected BEFORE the write: the refresh it raises keeps the selection it finds.
+        var before = SelectedTranscription;
+        if (select)
+        {
+            SelectedTranscription = transcription;
+            RestoredRowId = transcription.Id;
+        }
+        var restored = false;
+        try { restored = await _history.RestoreAsync(held); }
+        finally
+        {
+            if (select && !restored)
+            {
+                SelectedTranscription = before;
+                RestoredRowId = null;
+            }
+        }
     }
 
     /// <summary>HIS-6: the row that took a removed row's index, the new last row when the removed one was last, null when empty.</summary>
@@ -322,6 +364,7 @@ public partial class HistoryViewModel : ObservableObject
     [RelayCommand]
     public async Task DeleteAllAsync()
     {
+        await Undo.EndAsync(); // HIS-26
         // Same protocol join as DeleteAsync: a held stale snapshot must not repopulate
         // the list after the wipe, and the applied marker publishes only once it has.
         var generation = ++_loadGeneration;
@@ -365,6 +408,7 @@ public partial class HistoryViewModel : ObservableObject
     /// <summary>Delete all image or all text records from the database.</summary>
     public async Task DeleteByTypeAsync(bool imagesOnly)
     {
+        await Undo.EndAsync(); // HIS-26
         // Before the delete, whose HistoryChanged refresh must load what ReloadAsync loads (F39, HIS-15).
         var wasSearchActive = IsSearchActive;
         var priorSearchPage = _searchPage;

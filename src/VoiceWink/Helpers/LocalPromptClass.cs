@@ -13,7 +13,7 @@ public enum LocalPromptClass
     Cleanup,
     /// <summary>The shipped E-mail or Chat prompt.</summary>
     EmailChat,
-    /// <summary>One of the shipped translation prompts.</summary>
+    /// <summary>A translation enhancement, whatever its language (<see cref="TranslationPrompt"/>).</summary>
     Translate,
     /// <summary>An edited shipped prompt or the user's own prompt.</summary>
     Custom,
@@ -38,12 +38,6 @@ internal static class LocalPromptClassifier
     private static readonly string AssistantText = Normalize(PromptTemplates.Assistant.PromptText);
     private static readonly string[] EmailChatTexts =
         [Normalize(PromptTemplates.Email.PromptText), Normalize(PromptTemplates.Chat.PromptText)];
-    private static readonly string[] TranslateTexts =
-    [
-        Normalize(PromptTemplates.TranslateDutch.PromptText),
-        Normalize(PromptTemplates.TranslateChinese.PromptText),
-        Normalize(PromptTemplates.TranslateEnglish.PromptText),
-    ];
 
     internal static LocalPromptClass Classify(CustomPrompt? prompt)
     {
@@ -52,22 +46,16 @@ internal static class LocalPromptClassifier
             return LocalPromptClass.Cleanup;
         if (Array.IndexOf(EmailChatTexts, text) >= 0)
             return LocalPromptClass.EmailChat;
-        if (Array.IndexOf(TranslateTexts, text) >= 0)
+        if (TranslationPrompt.LanguageOf(prompt) != null)
             return LocalPromptClass.Translate;
         if (text == AssistantText)
             return LocalPromptClass.Assistant;
         return LocalPromptClass.Custom;
     }
 
-    // Same order as TranslateTexts, in the language detector's primary subtags.
-    private static readonly string[] TranslateTargets = ["nl", "zh", "en"];
-
-    /// <summary>LAI-19: the language a shipped translation prompt promises; null for every other prompt, an edited translation included.</summary>
-    internal static string? TargetLanguage(CustomPrompt? prompt)
-    {
-        var index = Array.IndexOf(TranslateTexts, Normalize((prompt ?? PredefinedPrompts.Default).PromptText));
-        return index < 0 ? null : TranslateTargets[index];
-    }
+    /// <summary>LAI-19: the detector tag of the language a translation enhancement promises; null for every other prompt and for a language the detector cannot judge.</summary>
+    internal static string? TargetLanguage(CustomPrompt? prompt) =>
+        TranslationPrompt.LanguageOf(prompt) is { } language ? TranslationPrompt.DetectorTag(language) : null;
 
     /// <summary>The ceiling on custom prompts' output, in tokens.</summary>
     internal const int CustomCeiling = 4096;

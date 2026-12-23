@@ -19,11 +19,13 @@ namespace VoiceWink.Models;
 /// resolved through <see cref="Helpers.ModelDisplayName"/>, so no raw id can reach the dialog.
 /// </param>
 /// <param name="PreselectedLanguage">The language the attempt would request — an ISO code or <c>"auto"</c>.</param>
+/// <param name="Destination">PST-27: the window the text can be pasted into; null = none, the text goes to the clipboard.</param>
 public sealed record TranscriptionRetryPickerRequest(
     IReadOnlyList<TranscriptionModelInfo> Models,
     string? PreselectedModelName,
     string RequestedModelDisplayName,
-    string PreselectedLanguage);
+    string PreselectedLanguage,
+    Helpers.RetryDestination? Destination = null);
 
 /// <summary>
 /// The retry picker's result (TRN-17). Per-run only — it rides the retry context and is NEVER
@@ -35,4 +37,5 @@ public sealed record TranscriptionRetryPickerRequest(
 /// sessions as well as within one. <c>EffectiveTranscriptionLanguage</c> still clamps at the
 /// wire, so committing the ask cannot make a run request something its model rejects.</para>
 /// </summary>
-public sealed record TranscriptionRetrySelection(string ModelName, string Language);
+/// <param name="KeepText">PST-27: neither paste nor copy; the text stays in VoiceWink.</param>
+public sealed record TranscriptionRetrySelection(string ModelName, string Language, bool KeepText = false);

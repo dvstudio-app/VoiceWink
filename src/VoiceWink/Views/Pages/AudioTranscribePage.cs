@@ -1,6 +1,7 @@
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
@@ -8,6 +9,7 @@ using Serilog;
 using Windows.ApplicationModel.DataTransfer;
 using VoiceWink.Helpers;
 using VoiceWink.Models;
+using VoiceWink.Services.AIEnhancement;
 using VoiceWink.Services.Audio;
 using VoiceWink.Services.Data;
 using VoiceWink.Services.Licensing;
@@ -40,6 +42,8 @@ public sealed class AudioTranscribePage : Page
     // LIC-43: file transcription passes the same licence gate as dictation; the refusal links to the License page.
     private readonly LicenseService _license;
     private readonly Action _openLicensePage;
+    private readonly TranscriptionHistoryWriter _historyWriter;
+    private readonly FileTranscriptEnhancer _enhancer;
     private TextBlock? _resultText;
     private ProgressRing? _progress;
     private TextBlock? _statusText;
@@ -54,6 +58,19 @@ public sealed class AudioTranscribePage : Page
 
     private Button? _copyButton;
     private const string CopyButtonLabel = "Copy to Clipboard";
+    private Button? _historyButton;
+    private TextBlock? _sourceText;
+
+    // TRN-115: the enhancement row and its result, the transcript's second text.
+    private IReadOnlyList<CustomPrompt> _enhancements = [];
+    private ComboBox? _enhancementBox;
+    private AppTheme.ActionToggleButton? _enhanceButton;
+    private TextBlock? _destinationText;
+    private StackPanel? _enhancedArea;
+    private TextBlock? _enhancedTitle;
+    private TextBlock? _enhancedText;
+    private Button? _copyEnhancedButton;
+    private static long _enhanceStartedTicks;
 
     internal static readonly string UnsupportedFormatMessage =
         $"Unsupported file type. Use {AudioFileProcessor.SupportedFormatsText}.";
@@ -70,7 +87,6 @@ public sealed class AudioTranscribePage : Page
     // could read a stale `false` after the UI thread set it `true`, defeating
     // the gate's purpose.
     private static volatile bool _isTranscribing;
-    private static string? _lastResult;
     private static string? _lastStatus;
     // TRN-73: the running job's model/language line, so a page recreated mid-job shows what it decodes in.
     private static string? _activeJobLine;
@@ -96,11 +112,14 @@ public sealed class AudioTranscribePage : Page
     // App.xaml.cs can wire its probe lambda without going through reflection.
     internal static bool IsTranscribing => _isTranscribing;
 
-    public AudioTranscribePage(Func<CustomPrompt?> activePrompt, LicenseService license, Action openLicensePage)
+    public AudioTranscribePage(Func<CustomPrompt?> activePrompt, LicenseService license, Action openLicensePage,
+        TranscriptionHistoryWriter historyWriter, FileTranscriptEnhancer enhancer)
     {
+        _enhancer = enhancer;
         _activePrompt = activePrompt;
         _license = license;
         _openLicensePage = openLicensePage;
+        _historyWriter = historyWriter;
         RequestedTheme = AppTheme.ElementTheme;
         _processor = App.Services.GetRequiredService<AudioFileProcessor>();
         _registry = App.Services.GetRequiredService<TranscriptionServiceRegistry>();
@@ -148,8 +167,7 @@ public sealed class AudioTranscribePage : Page
     // Shared by Loaded (restore after navigating back) and the completion event (live update
     // of whichever instance is currently displayed). The what-to-render decision is the pure,
     // matrix-tested AudioTranscribeRestoreState (F27, Codex R1+R2) — including the both-ways
-    // result-card rule (visible IFF non-empty text; an already-visible card COLLAPSES for an
-    // empty/failed/cancelled run instead of rendering a blank card that reads as success).
+    // result-card rule (visible IFF a transcript is kept, never a blank card that reads as success).
     /// <summary>
     /// Put the action button on the face that matches the current work (UI-3).
     ///
@@ -169,8 +187,7 @@ public sealed class AudioTranscribePage : Page
     private void RefreshFromStaticState()
     {
         UpdateModelDisplay();
-        if (AudioTranscribeRestoreState.Decide(_isTranscribing, _lastResult, _lastStatus) is not { } plan)
-            return; // fresh — leave the page in its default state
+        var plan = AudioTranscribeRestoreState.Decide(_isTranscribing, FileTranscript.Current?.Text, _lastStatus);
 
         _progress!.IsActive = plan.ProgressActive;
         SetTranscribing(plan.CancelVisible);
@@ -178,16 +195,49 @@ public sealed class AudioTranscribePage : Page
             _statusText!.Text = plan.StatusText;
         if (plan.ResultText != null)
             _resultText!.Text = plan.ResultText;
+        // Names the file: after a failed or cancelled run the card holds the previous transcript.
+        _sourceText!.Text = FileTranscript.Current?.SourceName ?? "";
+        var history = FileTranscript.Current?.History ?? FileTranscript.HistoryState.None;
+        AppTheme.SetButtonEnabled(_historyButton!, history == FileTranscript.HistoryState.None,
+            history == FileTranscript.HistoryState.Saved ? "Saved to History" : "Save to History");
+        ShowEnhancement();
         if (plan.ResultCardVisible is { } cardVisible)
             _resultCard!.Visibility = cardVisible ? Visibility.Visible : Visibility.Collapsed;
-        if (plan.CopyVisible is { } copyVisible)
-            _copyButton!.Visibility = copyVisible ? Visibility.Visible : Visibility.Collapsed;
 
         if (_isTranscribing)
             StartElapsedTimer();
         else
             _elapsedTimer?.Stop();
     }
+
+    /// <summary>TRN-115: the enhancement row and the result, from the transcript on show.</summary>
+    private void ShowEnhancement()
+    {
+        var enhancing = FileTranscript.Current is { IsEnhancing: true };
+        if (enhancing) _enhanceButton!.ShowCancel();
+        else _enhanceButton!.ShowPrimary();
+        _enhancementBox!.IsEnabled = !enhancing;
+        ShowDestination();
+
+        var enhanced = FileTranscript.Current?.Enhanced;
+        if (_enhancedText!.Text != (enhanced?.Text ?? ""))
+        {
+            // A copy verdict belongs to the result it was clicked for.
+            ++_copyFeedbackGeneration;
+            RestoreCopyButtonFaces();
+        }
+        _enhancedTitle!.Text = enhanced?.Title ?? "";
+        _enhancedText.Text = enhanced?.Text ?? "";
+        _enhancedArea!.Visibility = enhanced is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void ShowDestination()
+    {
+        if (SelectedEnhancement is { } prompt) _destinationText!.Text = _enhancer.Destination(prompt);
+    }
+
+    private CustomPrompt? SelectedEnhancement =>
+        _enhancementBox!.SelectedIndex is var index && index >= 0 && index < _enhancements.Count ? _enhancements[index] : null;
 
     /// <summary>TRN-72: re-renders the phase, the decoded share and the elapsed time once a second while a job runs.</summary>
     private void StartElapsedTimer()
@@ -248,7 +298,7 @@ public sealed class AudioTranscribePage : Page
         {
             Text = "or",
             FontSize = 14,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 12, 0, 12)
         };
@@ -284,7 +334,7 @@ public sealed class AudioTranscribePage : Page
         {
             Text = "Supported formats: " + AudioFileProcessor.SupportedFormatsText,
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 16, 0, 0)
         };
@@ -383,6 +433,9 @@ public sealed class AudioTranscribePage : Page
             FontSize = 14,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
             HorizontalAlignment = HorizontalAlignment.Center,
+            // A provider's own error text can be longer than the page is wide.
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
             Margin = new Thickness(0, 8, 0, 0)
         };
 
@@ -395,19 +448,37 @@ public sealed class AudioTranscribePage : Page
             IsTextSelectionEnabled = true
         };
 
-        // "Copy to Clipboard" button — copies transcription result text.
-        // Hidden until a successful transcription populates _resultText.
+        _sourceText = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+
+        // What can be done with the transcript; above the text, so a long one does not push it off screen.
         _copyButton = AppTheme.CreateSecondaryButton(CopyButtonLabel, async (_, _) =>
         {
-            await CopyResultToClipboardAsync();
+            if (FileTranscript.Current is { } transcript)
+                await CopyToClipboardAsync(_copyButton, transcript.Text, transcript.MarkSaved);
         });
-        _copyButton.HorizontalAlignment = HorizontalAlignment.Center;
-        _copyButton.Margin = new Thickness(0, 12, 0, 0);
-        _copyButton.Visibility = Visibility.Collapsed;
+        var saveButton = AppTheme.CreateSecondaryButton("Save as text", async (_, _) =>
+        {
+            if (FileTranscript.Current is { } transcript)
+                await SaveAsTextAsync(transcript, transcript.SuggestedFileName, transcript.SaveTextAsync);
+        });
+        _historyButton = AppTheme.CreateSecondaryButton("Save to History", async (_, _) => await SaveToHistoryAsync());
+        var discardButton = AppTheme.CreateSecondaryButton("Discard", async (_, _) => await DiscardAsync());
+        var actions = new Controls.FlowPanel
+        {
+            HorizontalSpacing = 8,
+            VerticalSpacing = 8,
+            Margin = new Thickness(0, 12, 0, 12),
+            Children = { _copyButton, saveButton, _historyButton, discardButton }
+        };
 
         var resultCardContent = new StackPanel
         {
-            Children = { _resultText, _copyButton }
+            Children = { _sourceText, actions, BuildEnhancementRow(), _destinationText!, BuildEnhancedArea(), _resultText }
         };
 
         var resultCard = AppTheme.CreateCard(resultCardContent);
@@ -425,6 +496,13 @@ public sealed class AudioTranscribePage : Page
             v => _settings.SetBool(AppDefaults.IsDiarizationEnabled, v));
         diarizationToggle.Margin = new Thickness(0, 16, 0, 0);
 
+        var autoCopyToggle = AppTheme.CreateToggleSetting(
+            "Copy automatically",
+            "Copies the transcript to the clipboard when it's ready",
+            _settings.GetBoolDefaulted(AppDefaults.AutoCopyFileTranscript),
+            v => _settings.SetBool(AppDefaults.AutoCopyFileTranscript, v));
+        autoCopyToggle.Margin = new Thickness(0, 16, 0, 0);
+
         // ── Page layout ─────────────────────────────────────────────
         var pageContent = new StackPanel
         {
@@ -435,6 +513,7 @@ public sealed class AudioTranscribePage : Page
                 AppTheme.CreatePageHeader("Transcribe Audio File", centered: true),
                 dropZoneBorder,
                 diarizationToggle,
+                autoCopyToggle,
                 _modelText,
                 _progress,
                 _statusText,
@@ -447,19 +526,109 @@ public sealed class AudioTranscribePage : Page
 
     private Border? _resultCard;
 
-    /// <summary>
-    /// Known upload file size limits (in MB) for cloud transcription providers.
-    /// Returns 0 for providers with no known limit or no applicable limit (local models,
-    /// Mistral, Gemini, Soniox). A return of 0 means "do not warn".
-    /// </summary>
-    private static int GetProviderFileSizeLimitMB(Models.Enums.ModelProvider provider) => provider switch
+    private Controls.FlowPanel BuildEnhancementRow()
     {
-        Models.Enums.ModelProvider.Groq => 25,
-        Models.Enums.ModelProvider.OpenAI => 25,
-        Models.Enums.ModelProvider.Deepgram => 2000,
-        Models.Enums.ModelProvider.ElevenLabs => 3000,
-        _ => 0  // no known limit or not applicable — skip warning
-    };
+        (_enhancements, var selected) = _enhancer.Rows(FileTranscript.Current);
+        _enhancementBox = new ComboBox { MinWidth = 220 };
+        AutomationProperties.SetName(_enhancementBox, "Enhancement");
+        AppTheme.AllowParentScroll(_enhancementBox);
+        foreach (var prompt in _enhancements)
+            _enhancementBox.Items.Add(new ComboBoxItem { Content = prompt.Title });
+        _enhancementBox.SelectedIndex = selected;
+        _enhancementBox.SelectionChanged += (_, _) => ShowDestination();
+
+        _enhanceButton = AppTheme.CreateActionToggleButton("Run enhancement", "Cancel");
+        _enhanceButton.Element.Click += async (_, _) => await EnhanceAsync();
+
+        _destinationText = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 12)
+        };
+        return new Controls.FlowPanel { HorizontalSpacing = 8, VerticalSpacing = 8, Children = { _enhancementBox, _enhanceButton.Element } };
+    }
+
+    private StackPanel BuildEnhancedArea()
+    {
+        _enhancedTitle = SectionTitle("");
+        _copyEnhancedButton = AppTheme.CreateSecondaryButton(CopyButtonLabel, async (_, _) =>
+        {
+            if (FileTranscript.Current?.Enhanced is { } enhanced)
+                await CopyToClipboardAsync(_copyEnhancedButton, enhanced.Text, enhanced.MarkSaved);
+        });
+        AutomationProperties.SetName(_copyEnhancedButton, "Copy the enhanced text to the clipboard");
+        var saveButton = AppTheme.CreateSecondaryButton("Save as text", async (_, _) =>
+        {
+            if (FileTranscript.Current is { Enhanced: { } enhanced } transcript)
+                await SaveAsTextAsync(transcript, transcript.SuggestedNameFor(enhanced), enhanced.SaveTextAsync);
+        });
+        AutomationProperties.SetName(saveButton, "Save the enhanced text as text");
+        _enhancedText = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 14,
+            Foreground = AppTheme.Brush(AppTheme.TextSecondary),
+            IsTextSelectionEnabled = true,
+            Margin = new Thickness(0, 0, 0, 16)
+        };
+        return _enhancedArea = new StackPanel
+        {
+            Visibility = Visibility.Collapsed,
+            Children =
+            {
+                _enhancedTitle,
+                new Controls.FlowPanel
+                {
+                    HorizontalSpacing = 8,
+                    VerticalSpacing = 8,
+                    Margin = new Thickness(0, 8, 0, 12),
+                    Children = { _copyEnhancedButton, saveButton }
+                },
+                _enhancedText,
+                SectionTitle("Transcript")
+            }
+        };
+
+        static TextBlock SectionTitle(string text) => new()
+        {
+            Text = text,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+            TextWrapping = TextWrapping.Wrap
+        };
+    }
+
+    /// <summary>TRN-115: runs the chosen enhancement on the transcript, or stops the one running.</summary>
+    private async Task EnhanceAsync()
+    {
+        if (FileTranscript.Current is not { } transcript) return;
+        if (transcript.StopEnhancing is { } stop)
+        {
+            // The second half of a double click on "Run enhancement" is not a cancel.
+            if (ActionToggleCore.CancelTapIsArmed(TimeSpan.FromMilliseconds(Environment.TickCount64 - _enhanceStartedTicks),
+                    ActionToggleCore.ArmingWindow(NativeInterop.GetDoubleClickTime())))
+                stop();
+            return;
+        }
+        if (SelectedEnhancement is not { } prompt) return;
+        if (!LicenseGate.Allows(_license, out var blockedMessage, out _))
+        {
+            ShowLicenseRefusal(blockedMessage);
+            return;
+        }
+        if (transcript.Enhanced is { IsSaved: false }
+            && !await ConfirmDiscardingAsync("Discard the enhanced text?", "It hasn't been saved.")) return;
+        // The question waits without bound.
+        if (_isTranscribing || transcript.IsEnhancing || !ReferenceEquals(FileTranscript.Current, transcript)) return;
+
+        _enhanceStartedTicks = Environment.TickCount64;
+        var run = _enhancer.RunAsync(transcript, prompt);
+        ReportOn(transcript, $"Enhancing with {prompt.Title}...");
+        ReportOn(transcript, await run);
+    }
 
     /// <summary>Refresh the model line: the running job's line, else current settings (via RefreshFromStaticState).</summary>
     private void UpdateModelDisplay()
@@ -482,15 +651,12 @@ public sealed class AudioTranscribePage : Page
     }
 
     /// <summary>
-    /// Copy the current transcription result to the clipboard.
+    /// Copy the transcript or its enhanced text to the clipboard.
     /// Uses the Win32 clipboard API via ClipboardService for consistency
     /// with the rest of the app.
     /// </summary>
-    private async Task CopyResultToClipboardAsync()
+    private async Task CopyToClipboardAsync(Button? button, string text, Action markSaved)
     {
-        var text = _resultText?.Text;
-        if (string.IsNullOrEmpty(text)) return;
-
         // Claimed BEFORE the first await: SetClipboardAsync can wait on the clipboard write lease
         // (a background image copy holds it), and a transcription started meanwhile owns the
         // status line and the button — a copy that resumes after that must not stamp its verdict
@@ -498,39 +664,109 @@ public sealed class AudioTranscribePage : Page
         var generation = ++_copyFeedbackGeneration;
         var copied = await _clipboard.SetClipboardAsync(text);
         if (copied)
+        {
+            markSaved();
             Logger.Information("Transcription result copied to clipboard ({Length} chars)", text.Length);
+        }
         else
             Logger.Warning("Failed to copy transcription result to clipboard");
         if (_isUnloaded || generation != _copyFeedbackGeneration) return;
         // LIC-43: the button's own face reports the copy, so a licence refusal keeps the line.
         if (!IsLicenseRefusalVisible)
         {
-            _statusText!.Text = copied
+            // Kept too, or a failed save's message comes back after a page change.
+            _statusText!.Text = _lastStatus = copied
                 ? "Copied to clipboard."
-                : "Could not copy to clipboard. Try selecting the text above and copying manually.";
+                : "Could not copy to clipboard. Try selecting the text below and copying it manually.";
         }
 
-        // The status line sits ABOVE the result card and the button BELOW it — after a two-hour
-        // meeting's transcript the two are screens apart, so the line alone reads as nothing
-        // having happened (owner, 2026-09-21). The button's own face carries the verdict, and it
+        // The button's own face carries the verdict (owner, 2026-09-21), and it
         // branches on the RESULT for the reason History's copy glyph does: "Copied" on a failed
         // copy is a silent lie. The width is held across the swap so the button does not shift.
-        if (_copyButton?.Content is not TextBlock label) return;
-        _copyButton.MinWidth = _copyButton.ActualWidth;
+        RestoreCopyButtonFaces();
+        if (button?.Content is not TextBlock label) return;
+        button.MinWidth = button.ActualWidth;
         label.Text = copied ? "✓ Copied" : "Couldn't copy";
         label.Foreground = AppTheme.Brush(copied ? AppTheme.AccentGreenText : AppTheme.FailureText);
         await Task.Delay(1200);
         if (_isUnloaded || generation != _copyFeedbackGeneration) return;
-        RestoreCopyButtonFace();
+        RestoreCopyButtonFaces();
     }
 
-    /// <summary>The Copy button's resting face — label, colour, and no held width.</summary>
-    private void RestoreCopyButtonFace()
+    /// <summary>The Copy buttons' resting face — label, colour, and no held width.</summary>
+    private void RestoreCopyButtonFaces()
     {
-        if (_copyButton?.Content is not TextBlock label) return;
-        label.Text = CopyButtonLabel;
-        label.Foreground = AppTheme.Brush(AppTheme.TextSecondary);
-        _copyButton.MinWidth = 0;
+        foreach (var button in new[] { _copyButton, _copyEnhancedButton })
+        {
+            if (button?.Content is not TextBlock label) continue;
+            label.Text = CopyButtonLabel;
+            label.Foreground = AppTheme.Brush(AppTheme.TextSecondary);
+            button.MinWidth = 0;
+        }
+    }
+
+    private async Task SaveAsTextAsync(FileTranscript transcript, string suggestedName, Func<string, Task> save)
+    {
+        try
+        {
+            var path = await FilePickers.PickSaveFileAsync(suggestedName, "Text file", ".txt");
+            if (path is null) return;
+            await save(path);
+            ReportOn(transcript, "Saved as text.");
+        }
+        catch (Exception ex)
+        {
+            UserFileFailureLog.Error(Logger, ex, "File transcript save");
+            ReportOn(transcript, "Couldn't save the file. Try another folder.");
+        }
+    }
+
+    private async Task SaveToHistoryAsync()
+    {
+        if (FileTranscript.Current is not { } transcript) return;
+        if (await transcript.SaveToHistoryAsync(_historyWriter) is not { } disposition) return;
+        int? retentionMinutes = _settings.GetBoolDefaulted(AppDefaults.IsTranscriptionCleanupEnabled)
+            ? _settings.GetInt(AppDefaults.TranscriptionRetentionMinutes, 10080)
+            : null;
+        ReportOn(transcript, FileTranscript.HistoryStatus(disposition, retentionMinutes));
+    }
+
+    /// <summary>The outcome of a save on whichever page instance is showing; dropped once another file runs or replaced the transcript.</summary>
+    private static void ReportOn(FileTranscript transcript, string message)
+    {
+        if (_isTranscribing || !ReferenceEquals(FileTranscript.Current, transcript)) return;
+        _lastStatus = message;
+        TranscriptionStateChanged?.Invoke();
+    }
+
+    private async Task DiscardAsync()
+    {
+        var transcript = FileTranscript.Current;
+        if (!await ConfirmDiscardAsync() || !ReferenceEquals(FileTranscript.Current, transcript)) return;
+        FileTranscript.Current = null;
+        ++_copyFeedbackGeneration;
+        RestoreCopyButtonFaces();
+        _resultText!.Text = "";
+        _lastStatus = "";
+        TranscriptionStateChanged?.Invoke();
+    }
+
+    /// <summary>TRN-104b: the page's own root, or the window's once the user has left the page.</summary>
+    private XamlRoot? DialogRoot => this.XamlRoot ?? App.MainWindowInstance?.Content?.XamlRoot;
+
+    /// <summary>True when no unsaved transcript would be lost, or the user agreed to lose it; Escape keeps it.</summary>
+    private async Task<bool> ConfirmDiscardAsync()
+    {
+        if (!FileTranscript.HasUnsaved) return true;
+        return await ConfirmDiscardingAsync("Discard this transcript?", FileTranscript.UnsavedWarning);
+    }
+
+    private async Task<bool> ConfirmDiscardingAsync(string title, string warning)
+    {
+        if (DialogRoot is not { } root) return false;
+        var dialog = AppDialog.Confirm(title, warning, "Discard", destructive: true, root);
+        // Waits for an open dialog instead of skipping, which would drop the picked file without a word.
+        return await DialogLease.MainWindow.ShowAsync(dialog, title, wait: true) == ContentDialogResult.Primary;
     }
 
     private async Task SelectAndTranscribeAsync()
@@ -551,7 +787,7 @@ public sealed class AudioTranscribePage : Page
         await TranscribeFileAsync(file.Path);
     }
 
-    private async Task TranscribeFileAsync(string filePath)
+    private async Task TranscribeFileAsync(string filePath, bool discardAgreed = false)
     {
         // Prevent concurrent transcriptions (e.g. rapid double-drop)
         if (_isTranscribing)
@@ -589,12 +825,28 @@ public sealed class AudioTranscribePage : Page
             return;
         }
 
+        // PRV-7: refused before the conversion; LocalOnlyHandler checks again at the upload.
+        if (LocalOnlyMode.IsOn(_settings)
+            && Models.CloudModels.IsCloudModel(_settings.GetString(AppDefaults.SelectedModelName, AppDefaults.DefaultWhisperModel)))
+        {
+            Logger.Information("File transcription refused: Local only is on and the speech model is a cloud model");
+            _statusText!.Text = LocalOnlyMode.PickModelMessage;
+            return;
+        }
+
         // Update-apply gate (UPD-1 Phase 3): refuse a new file transcription while an update is being
         // applied — it would be interrupted by the restart.
         if (App.IsExclusiveMaintenanceActive())
         {
             Logger.Information("File transcription blocked: an update is being applied.");
             _statusText!.Text = "Update in progress — please wait before transcribing";
+            return;
+        }
+
+        // TRN-104b: asked only for a file that would start; a yes runs every check above again, because the question waits without bound.
+        if (!discardAgreed && FileTranscript.HasUnsaved)
+        {
+            if (await ConfirmDiscardAsync()) await TranscribeFileAsync(filePath, discardAgreed: true);
             return;
         }
 
@@ -609,7 +861,8 @@ public sealed class AudioTranscribePage : Page
         _cts?.Dispose();
         _cts = new CancellationTokenSource();
         _isTranscribing = true;
-        _lastResult = null;
+        // TRN-104b: still unsaved here means the user agreed to discard it; a saved one stays until this job has a new one.
+        if (FileTranscript.HasUnsaved) FileTranscript.Current = null;
         _lastStatus = null;
         var ct = _cts.Token;
         var jobId = ++_jobId;
@@ -624,13 +877,12 @@ public sealed class AudioTranscribePage : Page
         StartElapsedTimer();
         _resultText!.Text = "";
         _resultCard!.Visibility = Visibility.Collapsed;
-        _copyButton!.Visibility = Visibility.Collapsed;
         // The copy verdict belongs to the result it was clicked for: a transcription started
         // inside the 1.2 s flip must not re-show the button still reading "✓ Copied" for a
         // result nobody copied (Codex diff r1). Bumping the generation retires the pending
         // revert; restoring here puts the resting face back before the button can reappear.
         ++_copyFeedbackGeneration;
-        RestoreCopyButtonFace();
+        RestoreCopyButtonFaces();
 
         // Phase 1: Transcription — errors here are file/model problems.
         string? transcribedText = null;
@@ -672,22 +924,22 @@ public sealed class AudioTranscribePage : Page
 
             ct.ThrowIfCancellationRequested();
 
-            // Warn if WAV exceeds the cloud provider's known file size limit
+            // Warn if the upload exceeds the cloud provider's known file size limit
             if (isCloudModel)
             {
-                var wavSize = new global::System.IO.FileInfo(wavPath).Length;
-                var limitMB = GetProviderFileSizeLimitMB(cloudModel!.Provider);
-                if (limitMB > 0 && wavSize > limitMB * 1024L * 1024L)
+                var uploadSize = await CloudUploadLimit.UploadBytesAsync(cloudModel!.Provider, wavPath, ct);
+                if (CloudUploadLimit.Exceeds(cloudModel.Provider, uploadSize))
                 {
+                    var limitMB = CloudUploadLimit.LimitMB(cloudModel.Provider);
                     _progress!.IsActive = false;
                     SetTranscribing(false);
                     // TRN-72: the line stays still while the dialog waits for the user.
                     _statusHoldUntilTicks = long.MaxValue;
-                    var sizeMB = wavSize / (1024.0 * 1024.0);
+                    var sizeMB = uploadSize / (1024.0 * 1024.0);
                     var dialog = AppDialog.Confirm("File may be too large",
                         $"The converted audio is {sizeMB:F0} MB; {cloudModel.Provider} accepts up to {limitMB} MB, so this will likely fail. " +
                         "Deepgram and ElevenLabs accept larger files.",
-                        "Try anyway", destructive: false, this.XamlRoot);
+                        "Try anyway", destructive: false, DialogRoot!);
                     // A warning: Enter cancels, as before.
                     dialog.DefaultButton = ContentDialogButton.Close;
                     ContentDialogResult choice;
@@ -717,13 +969,13 @@ public sealed class AudioTranscribePage : Page
                 }
             }
 
+            var prepareLanguage = effectiveLanguage == "auto" ? null : effectiveLanguage;
             if (!isCloudModel)
             {
                 SetPhase("Loading model...");
                 // Same model constraint the recording path applies: an English-only model cannot
                 // honour another language, and preparing it with one costs a rebuild for nothing.
-                var prepared = await _localModels.PrepareWithReportAsync(
-                    selectedModel, effectiveLanguage == "auto" ? null : effectiveLanguage, ct);
+                var prepared = await _localModels.PrepareWithReportAsync(selectedModel, prepareLanguage, ct);
                 var outcome = prepared.Outcome;
                 if (outcome == PrepareOutcome.NotDownloaded)
                 {
@@ -778,7 +1030,8 @@ public sealed class AudioTranscribePage : Page
             transcribedText = await Helpers.OperationTiming.TimeTranscriptionAsync(selectedModel, wavPath,
                 () => Services.Transcription.TranscriptionConnectRetry.ExecuteAsync(
                     token => transcriber is Services.Transcription.IProgressReportingTranscriber reporting
-                        ? reporting.TranscribeAsync(wavPath, language, hints, diarize, decodedProgress, token)
+                        ? _localModels.TranscribePreparedAsync(selectedModel, prepareLanguage,
+                            t => reporting.TranscribeAsync(wavPath, language, hints, diarize, selectedModel, decodedProgress, t), token)
                         : transcriber.TranscribeAsync(wavPath, language, hints, diarize, token),
                     onRetrying: () =>
                     {
@@ -835,46 +1088,55 @@ public sealed class AudioTranscribePage : Page
                 }
             }
 
-            // Phase 3: Show result and copy to clipboard. Card visible IFF non-empty —
-            // same both-ways rule as AudioTranscribeRestoreState: an empty transcription
-            // (silent/failed audio) must not render a blank card that reads as success,
-            // and a card left visible from a previous run must collapse (Codex PR-3 R2).
-            _resultText.Text = text;
-            _resultCard!.Visibility = string.IsNullOrEmpty(text)
-                ? Visibility.Collapsed
-                : Visibility.Visible;
-            _copyButton.Visibility = string.IsNullOrEmpty(text)
-                ? Visibility.Collapsed
-                : Visibility.Visible;
+            // Phase 3: keep the result, before the clipboard can fail. The page shows it once the job has
+            // ended (RefreshFromStaticState), so no button acts on it while the job still runs.
+            var audioSeconds = Helpers.OperationTiming.TryReadWavSeconds(wavPath);
+            if (!string.IsNullOrEmpty(text))
+            {
+                FileTranscript.Current = new FileTranscript
+                {
+                    Text = text,
+                    RawText = transcribedText ?? text,
+                    SourceName = global::System.IO.Path.GetFileName(filePath),
+                    ModelName = selectedModel,
+                    Language = requestedLanguage,
+                    AudioSeconds = audioSeconds ?? 0,
+                };
+            }
 
             // Phase 5: Copy to clipboard — don't auto-paste because VoiceWink itself has focus.
-            // The user can Ctrl+V into their target app, or use the "Copy" button below the result.
+            // The user can Ctrl+V into their target app, or use the "Copy" button above the result.
             //
             // NOTHING TO COPY MEANS DON'T TOUCH THE CLIPBOARD. SetClipboardAsync calls
             // EmptyClipboard() first, so passing "" does not write nothing — it ERASES whatever the
-            // user had, and then reports "Done — 0 characters (copied to clipboard)". The content
+            // user had, and then reports "0 characters (copied to clipboard)". The content
             // guard above made this reachable where it previously was not: it converts a
             // punctuation-only result to empty, so a near-silent file would have destroyed the
             // user's clipboard as a side effect of the fix that was meant to protect it (Codex diff
             // review r3). Guarding a destructive call is the point of the guard, not an extra.
+            // TRN-118: the job's own model; the "Model:" line above previews the next file.
+            var done = $"Done with {ModelDisplayName.Resolve(selectedModel)}";
             if (string.IsNullOrEmpty(text))
             {
-                _statusText.Text = "Done — no speech detected";
+                _statusText.Text = $"{done} — no speech detected";
                 Logger.Information("File transcription produced no content; clipboard left untouched");
+            }
+            else if (!_settings.GetBoolDefaulted(AppDefaults.AutoCopyFileTranscript))
+            {
+                _statusText.Text = $"{done} — {text.Length} characters";
             }
             // Copied on completion without a click, so marked like a paste (A42 D4, Codex plan r1 A1).
             else if (await _clipboard.SetClipboardForPasteAsync(text))
             {
-                _statusText.Text = $"Done — {text.Length} characters (copied to clipboard)";
+                _statusText.Text = $"{done} — {text.Length} characters (copied to clipboard)";
             }
             else
             {
-                _statusText.Text = $"Done — {text.Length} characters";
+                _statusText.Text = $"{done} — {text.Length} characters";
                 Logger.Warning("Failed to copy audio transcription result to clipboard");
             }
 
             // TRN-72: the whole job's wait, conversion and model load included; never the text.
-            var audioSeconds = Helpers.OperationTiming.TryReadWavSeconds(wavPath);
             Logger.Information(
                 "File transcription finished: {AudioSeconds:l} of audio, {Provider:l} {Model}, {ElapsedMs} ms in all",
                 audioSeconds is { } seconds
@@ -938,7 +1200,6 @@ public sealed class AudioTranscribePage : Page
         {
             _isTranscribing = false;
             _activeJobLine = null;
-            _lastResult = _resultText?.Text;
             // LIC-43: a licence refusal stays off the snapshot, so a page rebuilt after activation never shows it.
             _lastStatus = licenseRefused ? null : _statusText?.Text;
             _progress.IsActive = false;
@@ -964,7 +1225,7 @@ public sealed class AudioTranscribePage : Page
         if (_statusText is null) return;
         // LIC-43: a copy still waiting on the clipboard must not overwrite the refusal when it resumes.
         ++_copyFeedbackGeneration;
-        RestoreCopyButtonFace();
+        RestoreCopyButtonFaces();
         var (lead, linkText) = LicenseGate.SplitForLink(message);
         _statusText.Inlines.Clear();
         _statusText.Inlines.Add(new Run { Text = lead });
@@ -1004,6 +1265,9 @@ public sealed class AudioTranscribePage : Page
                 Logger.Warning("Stored transcription API key for {Provider} has an invalid format: {Verdict}",
                     invalid.Provider, invalid.Verdict);
                 break;
+            case LocalOnlyException:
+                Logger.Warning("Audio file transcription refused: Local only is on");
+                break;
             case Helpers.GpuSelfTestRefusedException refused:
                 Logger.Warning("Audio file transcription refused: {Reason} (TRN-64)", refused.Kind);
                 break;
@@ -1021,6 +1285,9 @@ public sealed class AudioTranscribePage : Page
             case Services.Transcription.UnknownTranscriptionModelException:
                 // ONB-6: a stored setting the user fixes on Models, not a defect of ours.
                 Logger.Warning("Audio file transcription failed, selected speech model unknown");
+                break;
+            case Services.Transcription.SpeechModelNotReadyException notReady:
+                Logger.Warning("Audio file transcription refused: {Reason} (TRN-118)", notReady.Reason);
                 break;
             case global::System.Net.Http.HttpRequestException or TimeoutException:
                 Logger.Warning("Audio file transcription failed: {ErrorType}: {ErrorMessage}",

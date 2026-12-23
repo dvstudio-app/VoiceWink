@@ -100,7 +100,7 @@ public static class TriggerEchoGate
     /// multiword terms, or keyterm-biased words — is ambiguous, and for the costly
     /// irreversible action ambiguity refuses. Over-blocking is cheap: the blocked
     /// path arms Retry, whose re-run bypasses these gates. The caller passes the
-    /// FULL composed hint list on every transport — bias-induced false recognition
+    /// composed hint list, less the shipped phrases that yield (ENH-50), on every transport — bias-induced false recognition
     /// is not exclusive to generative prompts. False ⇒ refuse the activation.
     /// </summary>
     /// <summary>The connector words a LEADING image trigger naturally attracts

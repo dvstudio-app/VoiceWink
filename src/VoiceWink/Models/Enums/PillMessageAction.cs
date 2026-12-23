@@ -29,4 +29,7 @@ public enum PillMessageAction
 
     /// <summary>AUD-59: open Windows' microphone privacy page and dismiss the pill; set only when the capture start failed with access denied.</summary>
     OpenMicrophonePrivacySettings,
+
+    /// <summary>AUD-64: open the microphone test in the main window and clear the pill; set from the exact silence and cut-out texts (<c>PillPageLink</c>).</summary>
+    OpenMicrophoneCheck,
 }

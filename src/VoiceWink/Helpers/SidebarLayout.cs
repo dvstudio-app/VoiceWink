@@ -37,6 +37,25 @@ internal static class SidebarLayout
     public const string MoreLabel = "More";
     public const string MoreGlyph = "\uE712";
 
+    /// <summary>The bottom Quit button (UI-64): not a page, so never in <see cref="NavigableTags"/>.</summary>
+    public const string QuitLabel = "Quit";
+    public const string QuitGlyph = "\uE7E8";
+    public const string QuitShortcutText = "Ctrl+Q";
+
+    /// <summary>Ctrl+Q quits only while no user hotkey is bound to exactly Ctrl+Q, so the user's binding always wins (UI-64).</summary>
+    public static bool QuitShortcutAvailable(HotkeyBindingSnapshot snapshot)
+    {
+        var quit = new HotkeyBinding(HotkeyModifiers.Ctrl, SharpHook.Native.KeyCode.VcQ);
+        foreach (var role in HotkeyBindingSnapshot.AllRoles)
+            if (IsQuitBinding(snapshot[role], quit)) return false;
+        foreach (var prompt in snapshot.Prompts)
+            if (IsQuitBinding(prompt.Binding, quit)) return false;
+        return true;
+    }
+
+    private static bool IsQuitBinding(string? value, HotkeyBinding quit) =>
+        HotkeyBinding.TryParse(value, out var binding, out _) && binding == quit;
+
     public static readonly IReadOnlyList<Entry> More =
     [
         new("License",    "\uE192", "license"),

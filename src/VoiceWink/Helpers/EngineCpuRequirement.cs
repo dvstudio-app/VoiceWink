@@ -11,7 +11,7 @@ namespace VoiceWink.Helpers;
 /// </summary>
 internal enum EngineCpuRequirement
 {
-    /// <summary>Whisper.net 1.9.1's CPU and Vulkan runtimes (each ships one
+    /// <summary>Whisper.net 1.9.1 through 1.9.6's CPU and Vulkan runtimes (each ships one
     /// <c>ggml-cpu-whisper.dll</c>, no runtime dispatch): AVX, AVX2, FMA, F16C — the package
     /// readme's list. Its own loader checks AVX/AVX2/FMA for the CPU runtime only, not F16C and
     /// not Vulkan. The Silero ggml VAD's requirement is
@@ -24,7 +24,7 @@ internal enum EngineCpuRequirement
     /// build configuration, consistent with the field crash.</summary>
     ParakeetServer,
 
-    /// <summary><c>Whisper.net.Runtime.NoAvx</c> 1.9.1 — ggml with AVX/AVX2/FMA/F16C off. SSE4.2 is a
+    /// <summary><c>Whisper.net.Runtime.NoAvx</c> 1.9.1 through 1.9.6 — ggml with AVX/AVX2/FMA/F16C off. SSE4.2 is a
     /// conservative floor: whether that build emits SSE4.x is not established, and Windows 11 24H2
     /// itself requires SSE4.2, so the floor costs no supported machine.</summary>
     WhisperNoAvx,

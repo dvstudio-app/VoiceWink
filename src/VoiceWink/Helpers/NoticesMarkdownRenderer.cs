@@ -256,7 +256,7 @@ public static class NoticesMarkdownRenderer
             Margin = new Thickness(0, level == 1 ? 0 : 10, 0, 2),
         };
         MarkdownInline.Apply(tb, text, Inline);
-        return tb;
+        return tb.AsHeading(level);
     }
 
     private static TextBlock Paragraph(string text)

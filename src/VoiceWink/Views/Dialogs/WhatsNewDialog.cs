@@ -68,23 +68,23 @@ public sealed class WhatsNewDialog : ContentDialog
         return panel;
     }
 
-    private static TextBlock VersionHeader(ChangelogEntry e) => new()
+    private static TextBlock VersionHeader(ChangelogEntry e) => new TextBlock
     {
         Text = e.Date is null ? $"v{e.Version}" : $"v{e.Version} — {e.Date}",
         FontSize = 16,
         FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
         Foreground = AppTheme.Brush(AppTheme.TextPrimary),
         Margin = new Thickness(0, 8, 0, 2),
-    };
+    }.AsHeading(2);
 
-    private static TextBlock SectionLabel(string title) => new()
+    private static TextBlock SectionLabel(string title) => new TextBlock
     {
         Text = title,
         FontSize = 13,
         FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
         Foreground = AppTheme.Brush(AppTheme.TextSecondary),
         Margin = new Thickness(0, 4, 0, 0),
-    };
+    }.AsHeading(3);
 
     private static TextBlock Bullet(string text) => new()
     {

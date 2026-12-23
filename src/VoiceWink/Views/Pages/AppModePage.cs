@@ -26,6 +26,8 @@ public sealed class AppModePage : Page
     private readonly ModelDownloadManager _modelDownloader;
     private readonly AIEnhancementService _enhancement;
     private StackPanel? _configList;
+    // APM-6: updated in place, so a recording never rebuilds the cards under the keyboard focus.
+    private readonly Dictionary<string, TextBlock> _lastAppliedLines = new();
 
     public AppModePage()
     {
@@ -35,6 +37,24 @@ public sealed class AppModePage : Page
         _enhancement = App.Services.GetRequiredService<AIEnhancementService>();
 
         BuildUI();
+
+        Loaded += (_, _) =>
+        {
+            _manager.RuleApplied -= OnRuleApplied;
+            _manager.RuleApplied += OnRuleApplied;
+            foreach (var id in _lastAppliedLines.Keys) ShowLastApplied(id);
+        };
+        Unloaded += (_, _) => _manager.RuleApplied -= OnRuleApplied;
+    }
+
+    private void OnRuleApplied(string ruleId) => DispatcherQueue.TryEnqueue(() => ShowLastApplied(ruleId));
+
+    private void ShowLastApplied(string ruleId)
+    {
+        if (!_lastAppliedLines.TryGetValue(ruleId, out var line) || _manager.LastApplied(ruleId) is not { } use) return;
+        // A date, not "Today": this page can stay open in the tray past midnight.
+        line.Text = $"Last applied in {RunningAppList.ShownProcessName(use.ProcessName)}: {use.AppliedUtc.ToLocalTime():MMM dd, HH:mm}";
+        line.Visibility = Visibility.Visible;
     }
 
     private void BuildUI()
@@ -83,6 +103,7 @@ public sealed class AppModePage : Page
     {
         if (_configList == null) return;
         _configList.Children.Clear();
+        _lastAppliedLines.Clear();
 
         var configs = _manager.GetConfigs();
 
@@ -92,10 +113,12 @@ public sealed class AppModePage : Page
             return;
         }
 
+        var overlaps = AppModeOverlap.Lines(configs);
+
         // Display-only alphabetical sort by name (UAT 2026-07-22). GetConfigs() returns the
         // live cached list used for activation matching — order it for display without mutating it.
         foreach (var config in configs.OrderBy(c => c.Name, StringComparer.CurrentCultureIgnoreCase))
-            _configList.Children.Add(CreateConfigCard(config));
+            _configList.Children.Add(CreateConfigCard(config, overlaps.GetValueOrDefault(config.Id)));
     }
 
     private Border CreateEmptyState()
@@ -121,7 +144,7 @@ public sealed class AppModePage : Page
         {
             Text = "Add a configuration to customize transcription and enhancement behavior for specific applications.",
             FontSize = 13,
-            Foreground = AppTheme.Brush(AppTheme.DimText),
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
             HorizontalAlignment = HorizontalAlignment.Center,
             TextAlignment = Microsoft.UI.Xaml.TextAlignment.Center,
             TextWrapping = TextWrapping.Wrap,
@@ -143,7 +166,7 @@ public sealed class AppModePage : Page
     // Config card — mirrors Enhancement page prompt card pattern
     // ────────────────────────────────────────────────────────────────
 
-    private Border CreateConfigCard(AppModeConfig config)
+    private Border CreateConfigCard(AppModeConfig config, List<string>? overlaps)
     {
         // ── Name ──
         var nameBlock = new TextBlock
@@ -204,6 +227,15 @@ public sealed class AppModePage : Page
 
         if (overridePanel.Children.Count == 0)
             overridePanel.Children.Add(CreateOverrideText("No overrides configured"));
+
+        foreach (var overlap in overlaps ?? [])
+            overridePanel.Children.Add(CreateOverrideText(overlap));
+
+        var lastApplied = CreateOverrideText("");
+        lastApplied.Visibility = Visibility.Collapsed;
+        overridePanel.Children.Add(lastApplied);
+        _lastAppliedLines[config.Id] = lastApplied;
+        ShowLastApplied(config.Id);
 
         // ── Active badge ──
         var activeBadge = new TextBlock
@@ -284,7 +316,9 @@ public sealed class AppModePage : Page
     {
         try
         {
-            var dialog = AppDialog.Form(isNew ? "New configuration" : "Edit configuration", "Save", this.XamlRoot);
+            var dialog = AppDialog.Form(isNew ? "New configuration" : "Edit configuration",
+                isNew ? "Save and enable" : "Save", this.XamlRoot);
+            if (isNew) dialog.SecondaryButtonText = "Save disabled";
 
             var nameBox = new TextBox
             {
@@ -297,7 +331,7 @@ public sealed class AppModePage : Page
             // can't be saved into a nameless config (mirrors the Enhancement page). An existing
             // config opens pre-filled, so Save starts enabled and only disables if cleared.
             void UpdateSaveEnabled() =>
-                dialog.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(nameBox.Text);
+                dialog.IsPrimaryButtonEnabled = dialog.IsSecondaryButtonEnabled = !string.IsNullOrWhiteSpace(nameBox.Text);
             nameBox.TextChanged += (_, _) => UpdateSaveEnabled();
             UpdateSaveEnabled();
 
@@ -314,6 +348,8 @@ public sealed class AppModePage : Page
             };
 
             var processHint = AppDialog.Hint("Comma-separated process names (without .exe). Matched against the focused window.");
+
+            var appPicker = CreateAppPicker(processBox, nameBox);
 
             // ── Model override: toggle + two mutually exclusive dropdowns ──
             var useDefaultModel = string.IsNullOrEmpty(config.ModelOverride);
@@ -471,36 +507,8 @@ public sealed class AppModePage : Page
             };
             AppTheme.AllowParentScroll(languageCombo);
 
-            languageCombo.Items.Add(new ComboBoxItem { Content = "Use default", Tag = "" });
-            languageCombo.Items.Add(new ComboBoxItem { Content = "Auto-detect", Tag = "auto" });
-
-            var sortedLanguages = ModelManagementViewModel.SupportedLanguages
-                .Where(c => c != "auto")
-                .OrderBy(c => ModelManagementViewModel.GetLanguageDisplayName(c),
-                         StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            foreach (var isoCode in sortedLanguages)
-            {
-                languageCombo.Items.Add(new ComboBoxItem
-                {
-                    Content = ModelManagementViewModel.GetLanguageDisplayName(isoCode),
-                    Tag = isoCode
-                });
-            }
-
-            languageCombo.SelectedIndex = 0;
-            if (!string.IsNullOrEmpty(config.LanguageOverride))
-            {
-                foreach (ComboBoxItem item in languageCombo.Items)
-                {
-                    if (item.Tag is string tag && tag == config.LanguageOverride)
-                    {
-                        languageCombo.SelectedItem = item;
-                        break;
-                    }
-                }
-            }
+            LanguagePickerRows.Fill(languageCombo,
+                LanguagePickerRows.ForOverride(config.LanguageOverride, _enhancement.MyLanguages), config.LanguageOverride);
 
             // ── Enhancement override ──
             var enhancementCombo = new ComboBox
@@ -539,6 +547,7 @@ public sealed class AppModePage : Page
                     AppDialog.LabelFor(processBox, "Process patterns"),
                     processBox,
                     processHint,
+                    appPicker,
                     useDefaultToggle,
                     modelOverridePanel,
                     AppDialog.LabelFor(languageCombo, "Language"),
@@ -549,7 +558,11 @@ public sealed class AppModePage : Page
                 }
             });
 
-            dialog.PrimaryButtonClick += (_, args) =>
+            // Only a new config gets its on/off state here; editing one never changes it (APM-6).
+            dialog.PrimaryButtonClick += (_, args) => Save(args, enable: true);
+            dialog.SecondaryButtonClick += (_, args) => Save(args, enable: false);
+
+            void Save(ContentDialogButtonClickEventArgs args, bool enable)
             {
                 var newName = nameBox.Text.Trim();
                 if (string.IsNullOrEmpty(newName)) { args.Cancel = true; return; }
@@ -591,17 +604,85 @@ public sealed class AppModePage : Page
                 // A new config is persisted ONLY here, on a valid Save; an existing config is
                 // updated in place.
                 if (isNew)
+                {
+                    config.IsEnabled = enable;
                     _manager.AddConfig(config);
+                }
                 else
                     _manager.UpdateConfig(config);
                 RefreshList();
-            };
+            }
 
             await DialogLease.MainWindow.ShowAsync(dialog, "App mode editor");
         }
         catch (Exception ex)
         {
             Logger.Error(ex, "ShowEditConfigDialog failed");
+        }
+    }
+
+    /// <summary>APM-6: a button that lists the running apps below itself; picking one adds it to the process box.</summary>
+    private StackPanel CreateAppPicker(TextBox processBox, TextBox nameBox)
+    {
+        var results = new StackPanel();
+        var loading = false;
+        var pickButton = AppTheme.CreateSecondaryButton("Pick a running app");
+        pickButton.Click += async (_, _) =>
+        {
+            if (loading) return;
+            var wasOpen = results.Children.Any(c => c is FlowPanel);
+            results.Children.Clear();
+            if (wasOpen) return;
+            loading = true;
+            try
+            {
+                ShowApps(await _manager.ListRunningAppsAsync());
+            }
+            catch (Exception ex)
+            {
+                // The type only: a message can name the app (SEC-3).
+                Logger.Warning("App Mode: listing the running apps failed ({ExceptionType})", ex.GetType().Name);
+                ShowApps(null);
+            }
+            finally
+            {
+                loading = false;
+            }
+        };
+        pickButton.HorizontalAlignment = HorizontalAlignment.Left;
+        return new StackPanel { Spacing = 8, Margin = new Thickness(0, 0, 0, 12), Children = { pickButton, results } };
+
+        void ShowApps(IReadOnlyList<RunningApp>? apps)
+        {
+            if (apps is not { Count: > 0 })
+            {
+                var note = AppDialog.Note(apps is null ? "Couldn't list the running apps." : "No running apps found.");
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(
+                    note, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+                note.Loaded += (_, _) => AppDialog.AnnounceLiveRegion(note);
+                results.Children.Add(note);
+                return;
+            }
+
+            var choices = new FlowPanel { HorizontalSpacing = 6, VerticalSpacing = 6 };
+            foreach (var app in apps)
+            {
+                var process = RunningAppList.ShownProcessName(app.ProcessName);
+                var label = app.DisplayName.Equals(process, StringComparison.OrdinalIgnoreCase)
+                    ? app.DisplayName : $"{app.DisplayName} ({process})";
+                choices.Children.Add(AppTheme.CreateSecondaryButton(label, (_, _) =>
+                {
+                    processBox.Text = RunningAppList.AddTo(processBox.Text, app.ProcessName);
+                    if (string.IsNullOrWhiteSpace(nameBox.Text)) nameBox.Text = app.DisplayName;
+                    processBox.Focus(FocusState.Programmatic);
+                    processBox.SelectionStart = processBox.Text.Length;
+                    results.Children.Clear();
+                }));
+            }
+            // A keyboard or Narrator user goes on into the list; for a mouse user the button never has the focus.
+            if (pickButton.FocusState != FocusState.Unfocused && choices.Children[0] is Button first)
+                first.Loaded += (_, _) => first.Focus(FocusState.Keyboard);
+            results.Children.Add(choices);
         }
     }
 

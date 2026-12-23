@@ -34,10 +34,10 @@ listed transitive row re-read from the restored package graph; the shipped win-x
 | System.Management | 10.0.15 | MIT | https://github.com/dotnet/runtime |
 | System.Security.Cryptography.ProtectedData | 10.0.15 | MIT | https://github.com/dotnet/runtime |
 | Velopack | 0.0.1298 | MIT | https://github.com/velopack/velopack |
-| Whisper.net | 1.9.1 | MIT | https://github.com/sandrohanea/whisper.net |
-| Whisper.net.Runtime | 1.9.1 | MIT | https://github.com/sandrohanea/whisper.net |
-| Whisper.net.Runtime.Vulkan | 1.9.1 | MIT | https://github.com/sandrohanea/whisper.net |
-| Whisper.net.Runtime.NoAvx | 1.9.1 | MIT | https://github.com/sandrohanea/whisper.net |
+| Whisper.net | 1.9.6 | MIT | https://github.com/sandrohanea/whisper.net |
+| Whisper.net.Runtime | 1.9.6 | MIT | https://github.com/sandrohanea/whisper.net |
+| Whisper.net.Runtime.Vulkan | 1.9.6 | MIT | https://github.com/sandrohanea/whisper.net |
+| Whisper.net.Runtime.NoAvx | 1.9.6 | MIT | https://github.com/sandrohanea/whisper.net |
 | org.k2fsa.sherpa.onnx | 1.13.4 | Apache-2.0 | https://github.com/k2-fsa/sherpa-onnx |
 | org.k2fsa.sherpa.onnx.runtime.win-x64 | 1.13.4 | Apache-2.0 | https://github.com/k2-fsa/sherpa-onnx |
 | WinUIEx | 2.5.0 | MIT | https://github.com/dotnet/WinUIEx |
@@ -824,7 +824,7 @@ actually redistributed.
 | Microsoft.Data.Sqlite.Core | 10.0.15 | MIT | https://github.com/dotnet/efcore |
 | Microsoft.EntityFrameworkCore | 10.0.15 | MIT | https://github.com/dotnet/efcore |
 | Microsoft.EntityFrameworkCore.\* | 10.0.15 | MIT | https://github.com/dotnet/efcore |
-| Microsoft.Extensions.AI.Abstractions | 10.2.0 | MIT | https://github.com/dotnet/extensions |
+| Microsoft.Extensions.AI.Abstractions | 11.1.0 | MIT | https://github.com/dotnet/extensions |
 | Microsoft.Extensions.\* (all others) | 10.0.15 | MIT | https://github.com/dotnet/runtime |
 | Microsoft.Web.WebView2 | 1.0.3719.77 | Proprietary — see Microsoft Software License Terms | https://aka.ms/webview2 |
 | Microsoft.Win32.SystemEvents | 10.0.15 | MIT | https://github.com/dotnet/runtime |
