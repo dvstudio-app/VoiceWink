@@ -1130,7 +1130,9 @@ public static class AppTheme
     public static ScrollViewer CreateDialogScroller(ContentDialog dialog, UIElement content, double height, string name)
     {
         var scroller = CreateDialogScroller(content);
-        scroller.Height = height;
+        // Not a fixed Height: a window too short for it would cut off the last lines with no way to scroll to them.
+        scroller.MaxHeight = height;
+        ((FrameworkElement)scroller.Content).MinHeight = height;
         LetKeyboardScroll(dialog, scroller, name);
         return scroller;
     }

@@ -298,3 +298,26 @@ function Get-UnreleasedChangelogState {
     return [pscustomobject]@{ Ok = $true; HasBullets = ($bullets.Count -gt 0); HeaderIndex = $headerIdx; AfterHeader = $afterHeader
                               SectionEnd = $sectionEnd; Bullets = $bullets; Error = $null }
 }
+
+# The lines a release may not carry - outside Highlights / Improved / Fixed, a sixth highlight, or text
+# that is no bullet (a wrapped line, which What's new and the GitHub notes would drop) -
+# in every version after the last unsorted one. ChangelogFormatTests is looser: a counted bump rolls unsorted lines.
+function Get-UnsortedChangelogLines {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$ChangelogText)
+
+    $version = $null; $group = ''; $highlights = 0
+    foreach ($line in ($ChangelogText.Replace("`r`n", "`n") -split "`n")) {
+        if ($line -match '^## ') {
+            # Any other level-2 heading ends the section for the GitHub notes and would hide what follows it.
+            if ($version -and $line -notmatch '^## \[\d+\.\d+\.\d+\](\s|$)') { "[$version] $($line.Trim())"; continue }
+            $group = ''; $highlights = 0
+            $version = if ($line -match '^## \[(\d+\.\d+\.\d+)\]' -and [version]$Matches[1] -gt [version]'1.139.442') { $Matches[1] } else { $null }
+        }
+        elseif ($line -match '^### (.*?)[ \t]*$') { $group = $Matches[1] }
+        elseif ($version -and $line -match '^[ \t]*[-*][ \t]+\S') {
+            if ($group -ceq 'Highlights') { $highlights++ }
+            if ($group -cnotin 'Highlights', 'Improved', 'Fixed' -or ($group -ceq 'Highlights' -and $highlights -gt 5)) { "[$version] $($line.Trim())" }
+        }
+        elseif ($version -and $line.Trim()) { "[$version] $($line.Trim())" }
+    }
+}

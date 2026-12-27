@@ -1,24 +1,12 @@
 using System.Text.RegularExpressions;
 using Serilog;
-using VoiceWink.Helpers;
 
 namespace VoiceWink.Services.Support;
 
 /// <summary>One changelog version block.</summary>
-public sealed record ChangelogEntry(string Version, string? Date, IReadOnlyList<ChangelogSection> Sections)
-{
-    /// <summary>UPD-20: the first bullet with a sidebar page's name in bold, and that page; null when there is none.</summary>
-    internal (string Bullet, SidebarLayout.Entry Page)? ShowMe()
-    {
-        foreach (var bullet in Sections.SelectMany(s => s.Items))
-            foreach (var page in SidebarLayout.Main.Concat(SidebarLayout.More))
-                if (bullet.Contains($"**{page.Label}**", StringComparison.Ordinal))
-                    return (bullet, page);
-        return null;
-    }
-}
+public sealed record ChangelogEntry(string Version, string? Date, IReadOnlyList<ChangelogSection> Sections);
 
-/// <summary>A titled group of bullet lines within an entry (e.g. "Added", "Fixed").</summary>
+/// <summary>A titled group of bullet lines within an entry (e.g. "Highlights", "Fixed").</summary>
 public sealed record ChangelogSection(string Title, IReadOnlyList<string> Items);
 
 /// <summary>
