@@ -14,6 +14,7 @@ public class VoiceWinkDbContext : DbContext
     public DbSet<WordReplacement> WordReplacements => Set<WordReplacement>();
     public DbSet<TranscriptionRecord> TranscriptionRecords => Set<TranscriptionRecord>();
     public DbSet<VocabularyWord> VocabularyWords => Set<VocabularyWord>();
+    public DbSet<Snippet> Snippets => Set<Snippet>();
 
     private readonly string _dbPath;
 
@@ -82,6 +83,13 @@ public class VoiceWinkDbContext : DbContext
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Word).IsRequired();
             entity.HasIndex(e => e.Word).IsUnique();
+        });
+
+        modelBuilder.Entity<Snippet>(entity =>
+        {
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Trigger).IsRequired();
+            entity.Property(e => e.Text).IsRequired();
         });
     }
 }

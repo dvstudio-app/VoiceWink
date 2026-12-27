@@ -82,7 +82,7 @@ internal static class ProviderQuotaClassifier
 
             return false;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) // ENH-2: GetString() throws the second on a lone \ud800
         {
             return false;
         }

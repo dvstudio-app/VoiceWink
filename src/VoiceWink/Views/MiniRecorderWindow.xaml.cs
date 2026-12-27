@@ -107,6 +107,8 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
     /// theme re-apply restore this instead of hardcoding neutral, so a tinted state's icon
     /// survives a mouse-over. Set at every render site that shows the stop button.</summary>
     private Windows.UI.Color _stopButtonAccent = AppTheme.TextPrimary;
+    private bool _stopSkipsRewrite; // PILL-15
+    private bool _stopHovered;
     /// <summary>Last presentation delivered to <see cref="Render"/> (null = hidden). Replayed
     /// after a live theme change (Codex diff review P2): ApplyTheme resets chrome to neutral, and
     /// without a replay the active pill kept neutral text/icon until its next natural render.</summary>
@@ -412,7 +414,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         // Stop button — rounded square with stop icon
         _stopIcon = new FontIcon
         {
-            Glyph = "\uE71A",
+            Glyph = StopGlyph,
             FontSize = 11,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary)
         };
@@ -433,18 +435,8 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
                 Children = { _stopIcon }
             }
         };
-        _stopButton.PointerEntered += (_, _) =>
-        {
-            // White-on-red hover stays deliberate (contrast on the destructive-action red).
-            _stopButton.Background = AppTheme.Brush(ColorHelper.FromArgb(80, 255, 69, 58));
-            _stopIcon.Foreground = AppTheme.Brush(AppTheme.TextPrimary);
-        };
-        _stopButton.PointerExited += (_, _) =>
-        {
-            _stopButton.Background = StopNormalBg();
-            // Restore the state's semantic accent, not neutral (Codex diff review P1).
-            _stopIcon.Foreground = AppTheme.Brush(_stopButtonAccent);
-        };
+        _stopButton.PointerEntered += (_, _) => { _stopHovered = true; PaintStopButton(); };
+        _stopButton.PointerExited += (_, _) => { _stopHovered = false; PaintStopButton(); };
         // Capture the rendered handle at pointer-DOWN; raise the request on Tapped. App validates the
         // handle against the controller's current presentation and routes via MiniRecorderStopRouting.
         _stopButton.PointerPressed += (_, _) => _stopPressHandle = _renderedHandle;
@@ -535,7 +527,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         ToolTipService.SetToolTip(_dismissButton, "Dismiss");
         AutomationProperties.SetName(_dismissButton, "Dismiss");
 
-        _keepPlainTextButton = new PillTextButton("Keep the plain text", () => _renderedHandle, h => KeepPlainTextRequested?.Invoke(h));
+        _keepPlainTextButton = new PillTextButton(Helpers.MiniRecorderStopRouting.KeepPlainTextLabel, () => _renderedHandle, h => KeepPlainTextRequested?.Invoke(h));
         _doneButton = new PillTextButton("Done", () => _renderedHandle, h => DoneRequested?.Invoke(h));
 
         // Inner layout: [dot] [timer] [→ target] [visualizer] [stop] [redo].
@@ -743,7 +735,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
                     Visualizer.AudioLevel = _viewModel.AudioLevel;
                 });
             }
-            else if (e.PropertyName == nameof(MainViewModel.PasteTargetAppName))
+            else if (e.PropertyName is nameof(MainViewModel.PasteTargetAppName) or nameof(MainViewModel.RecordingLanguageLabel))
             {
                 // Fires from the resolution worker thread — marshal, then pull.
                 DispatcherQueue.TryEnqueue(() =>
@@ -1515,10 +1507,10 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
                     RenderMessage(m.Text, m.Tone, presentation.CanDismiss);
                     break;
                 case PillContent.Pipeline p:
-                    UpdateState(p.State, p.StartedAtUtc, p.Notice, p.StatusLineAt(DateTime.UtcNow), p.ShowsClock);
+                    UpdateState(p.State, p.StartedAtUtc, p.Notice, p.StatusLineAt(DateTime.UtcNow), p.ShowsClock, p.StopSkipsRewrite, p.SkipPastes);
                     break;
                 case PillContent.Download d:
-                    RenderDownload(d.Fraction, d.ModelName);
+                    RenderDownload(d);
                     break;
                 case PillContent.ImageJob j:
                     RenderImageJob(j.Notice, j.Progress);
@@ -1534,7 +1526,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
     // ERR-PERSIST controller refactor: driven by Render(Pipeline). The controller only ever passes a
     // non-Idle state (Idle → ClearPipeline → a different surface / hidden), so there is no stale-Idle
     // clobber to guard and no per-window semantic timers here.
-    private void UpdateState(RecordingState state, DateTime? recordingStartTimeUtc, string? notice, string statusLine, bool showsClock)
+    private void UpdateState(RecordingState state, DateTime? recordingStartTimeUtc, string? notice, string statusLine, bool showsClock, bool stopSkipsRewrite, bool skipPastes)
     {
         RunOnUiThread(() =>
         {
@@ -1542,8 +1534,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
 
             // Reset any error/redo display state before applying the pipeline state.
             _stopButton.Visibility = Visibility.Visible;
-            AppTheme.SetIconLabel(_stopButton,
-                Helpers.MiniRecorderStopRouting.TooltipFor(state, isImageJobRunning: false) ?? "Stop");
+            SetStopAction(Helpers.MiniRecorderStopRouting.TooltipFor(state, isImageJobRunning: false, stopSkipsRewrite, skipPastes), stopSkipsRewrite);
             _redoButton.Visibility = Visibility.Collapsed;
             _dismissButton.Visibility = Visibility.Collapsed;
             StatusText.Foreground = AppTheme.Brush(AppTheme.TextPrimary);
@@ -1740,7 +1731,10 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
     /// </summary>
     private void ApplyTargetAppLabel()
     {
-        var label = Helpers.MiniRecorderTargetLabel.Compose(_viewModel.PasteTargetAppName);
+        // LNG-3: the language belongs to a running recording only.
+        var label = Helpers.MiniRecorderTargetLabel.Compose(
+            _viewModel.PasteTargetAppName,
+            _viewModel.RecordingState == RecordingState.Recording ? _viewModel.RecordingLanguageLabel : null);
         _targetAppText.Text = label ?? "";
         _targetAppText.Visibility = _targetLabelAllowed && label != null
             && _keepPlainTextButton.Element.Visibility == Visibility.Collapsed // PILL-12: at large text sizes both would squeeze out the clock
@@ -1841,8 +1835,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         _dismissButton.Visibility = Visibility.Collapsed;
         _redoButton.Visibility = Visibility.Collapsed;
         _stopButton.Visibility = Visibility.Visible;
-        AppTheme.SetIconLabel(_stopButton,
-            Helpers.MiniRecorderStopRouting.TooltipFor(RecordingState.Starting, isImageJobRunning: false) ?? "Stop");
+        SetStopAction(Helpers.MiniRecorderStopRouting.TooltipFor(RecordingState.Starting, isImageJobRunning: false));
         SetStopAccent(AppTheme.TextPrimary); // the recording phase's chrome stays neutral
         _targetLabelAllowed = false;
         ApplyTargetAppLabel();
@@ -1866,7 +1859,29 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
     private void SetStopAccent(Windows.UI.Color accent)
     {
         _stopButtonAccent = accent;
-        _stopIcon.Foreground = AppTheme.Brush(accent);
+        PaintStopButton();
+    }
+
+    private const string StopGlyph = "\uE71A";
+    private const string SkipGlyph = "\uE893"; // Next: a triangle against a bar
+
+    /// <summary>PILL-15: the stop button's symbol, label and hover color change together, also under a resting pointer.</summary>
+    private void SetStopAction(string? label, bool skipsRewrite = false)
+    {
+        _stopSkipsRewrite = skipsRewrite;
+        _stopIcon.Glyph = skipsRewrite ? SkipGlyph : StopGlyph;
+        AppTheme.SetIconLabel(_stopButton, label ?? "Stop");
+        PaintStopButton();
+    }
+
+    /// <summary>Every stop hovers red except a skip, which throws nothing away and takes its accent (PILL-15).</summary>
+    private void PaintStopButton()
+    {
+        var a = _stopButtonAccent;
+        var red = _stopHovered && !_stopSkipsRewrite;
+        _stopButton.Background = !_stopHovered ? StopNormalBg()
+            : AppTheme.Brush(red ? ColorHelper.FromArgb(80, 255, 69, 58) : ColorHelper.FromArgb(80, a.R, a.G, a.B));
+        _stopIcon.Foreground = AppTheme.Brush(red ? AppTheme.TextPrimary : a);
     }
 
     private void ApplyTheme()
@@ -1884,8 +1899,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         _pillBorder.BorderBrush = AppTheme.Brush(pillBorderColor);
 
         // Stop button and icon
-        _stopButton.Background = StopNormalBg();
-        _stopIcon.Foreground = AppTheme.Brush(AppTheme.TextPrimary);
+        SetStopAccent(AppTheme.TextPrimary);
 
         // Redo button and icon
         _redoButton.Background = StopNormalBg();
@@ -1948,6 +1962,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
 
             _redoButton.Visibility = Visibility.Collapsed;
             _stopButton.Visibility = Visibility.Collapsed; // nothing to cancel on a message pill
+            _stopHovered = false;
 
             var accent = AppTheme.AccentFor(tone);
             StatusText.Visibility = Visibility.Visible;
@@ -1975,7 +1990,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
 
     /// <summary>Render a DOWNLOAD-progress pill (Render → PillContent.Download). Owned by the live
     /// download; stop button visible (cancels), no ×. Owns its Show().</summary>
-    private void RenderDownload(double progressFraction, string modelName)
+    private void RenderDownload(PillContent.Download download)
     {
         RunOnUiThread(() =>
         {
@@ -1990,9 +2005,9 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
             ApplyTargetAppLabel();
 
             StatusText.Visibility = Visibility.Visible;
-            StatusText.Text = DownloadProgressText.IsVerifying(progressFraction)
+            StatusText.Text = DownloadProgressText.IsVerifying(download.Fraction)
                 ? "Verifying model..."
-                : $"Downloading model... {DownloadProgressText.Percent(progressFraction)}";
+                : $"Downloading model... {DownloadProgressText.Percent(download.Fraction)}";
             // Accent-matched text + stop icon, same rule as the pipeline states.
             StatusText.Foreground = AppTheme.Brush(AppTheme.AccentBlue);
             SetStopAccent(AppTheme.AccentBlue);
@@ -2007,7 +2022,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
             _redoButton.Visibility = Visibility.Collapsed;
             _dismissButton.Visibility = Visibility.Collapsed;
             _stopButton.Visibility = Visibility.Visible; // user can cancel
-            AppTheme.SetIconLabel(_stopButton, "Cancel");
+            SetStopAction(download.StopLabel);
             Show(pipelineState: null);
         });
     }
@@ -2068,8 +2083,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
             // Stop button stays visible — it cancels the job (owner: "working stop button
             // whenever the pipeline is idle").
             _stopButton.Visibility = Visibility.Visible;
-            AppTheme.SetIconLabel(_stopButton,
-                Helpers.MiniRecorderStopRouting.TooltipFor(RecordingState.Idle, isImageJobRunning: true) ?? "Stop");
+            SetStopAction(Helpers.MiniRecorderStopRouting.TooltipFor(RecordingState.Idle, isImageJobRunning: true));
 
             Show(pipelineState: null);
         });
@@ -2896,6 +2910,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
             _dotGlow.Visibility = Visibility.Visible;
 
             _stopButton.Visibility = Visibility.Collapsed;
+            _stopHovered = false;
             // The action button matches the pill tone (icon + hover), not a fixed green.
             _redoButtonAccent = accent;
             _redoIcon.Foreground = AppTheme.Brush(accent);
@@ -3177,6 +3192,7 @@ public sealed partial class MiniRecorderWindow : Window, IMiniRecorderRenderer
         // the cloak, or at -10000 on the legacy path) — the parked frame a later reveal may present
         // (MiniRecorderShowTransition.AwaitsFreshFrame).
         _isOffScreen = true;
+        _stopHovered = false; // a button hidden under the pointer may never see it leave
         ResetToStartingVisuals();
 
         _pendingReveal = false;

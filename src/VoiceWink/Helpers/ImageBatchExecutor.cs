@@ -10,7 +10,7 @@ namespace VoiceWink.Helpers;
 internal enum MarkerPersistOutcome { Committed, ShutdownRefused }
 
 /// <summary>The failed-marker step's outputs for the composer: outcome, the marker
-/// row's id (retry-from-History target), the sanitized re-arm selections, and the
+/// row's id (null when none was written), the sanitized re-arm selections, and the
 /// reference-persistence claim (joins the executor's single ownership list).</summary>
 internal sealed record MarkerPersist(
     MarkerPersistOutcome Outcome,
@@ -25,8 +25,7 @@ internal sealed record MarkerPersist(
 /// provider failure the row was recording.</summary>
 internal enum ItemFailureRowOutcome { Committed, HistoryDisabled, RowAmbiguous, RowFailed }
 
-/// <summary>One failed version's row (IMG-4c): outcome, the row id (retry target — only
-/// the FIRST-processed failure's is presented), the sanitized re-arm selections for that
+/// <summary>One failed version's row (IMG-4c): outcome, the row id, the sanitized re-arm selections for that
 /// item's OWN exception, and the reference claim (appended to the executor's single
 /// ownership list — never carried on <see cref="ImageBatchRunner.BatchResult"/>).</summary>
 internal sealed record ItemFailureRowPersist(
@@ -72,6 +71,7 @@ internal static class ImageBatchExecutor
         Func<ImageBatchRunner.BatchResult, MarkerPersist?, (string Status, MiniRecorderTone Tone)?,
             IReadOnlyList<ReferenceImageSelection>?, List<IDisposable>, Task> composeAndQueueAsync,
         Action<int, int> presentBareCancel,
+        Action rowInHistory, // UI-70: a row holds the request's text; called as it lands, so a later throw cannot lose it
         CancellationToken ct)
     {
         var claims = new List<IDisposable>(2);
@@ -98,6 +98,7 @@ internal static class ImageBatchExecutor
                 {
                     var persist = await persistItemAsync(item, generation);
                     lastTerminalRearm = persist.RearmSelections;
+                    if (persist.HistoryId != null) rowInHistory();
                     if (persist.FreshCopyClaim != null)
                         claims.Add(persist.FreshCopyClaim);
                     return persist;
@@ -109,6 +110,7 @@ internal static class ImageBatchExecutor
                 {
                     var row = await persistFailedItemAsync(item, error);
                     lastTerminalRearm = row.RearmSelections;
+                    if (row.RowId != null) rowInHistory();
                     if (row.Claim != null)
                         claims.Add(row.Claim);
                     return row;
@@ -143,8 +145,8 @@ internal static class ImageBatchExecutor
                         result,
                         new MarkerPersist(
                             MarkerPersistOutcome.Committed,
-                            result.FirstFailureRowId,
-                            result.FirstFailureRearm,
+                            MarkerRowId: null, // the failure rows were already reported
+                            RearmSelections: result.FirstFailureRearm,
                             Claim: null), // every failure-row claim already joined the list
                         null, lastTerminalRearm, claims);
                     transferred = true;
@@ -152,6 +154,7 @@ internal static class ImageBatchExecutor
 
                 case ImageBatchPolicy.BatchTerminalAction.PersistFailedMarkerThenPresent:
                     var marker = await persistFailedMarkerAsync(result.Failure!);
+                    if (marker.MarkerRowId != null) rowInHistory();
                     if (marker.Claim != null)
                         claims.Add(marker.Claim);
                     if (marker.Outcome == MarkerPersistOutcome.Committed)

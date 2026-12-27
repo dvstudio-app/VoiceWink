@@ -53,7 +53,7 @@ public sealed class ParakeetLocalRuntime : ILocalTranscriptionRuntime
     public bool IsAvailable => _parakeet.IsAvailable;
 
     /// <summary>Which half of <see cref="IsAvailable"/> said no (build lever or processor), or null.</summary>
-    internal ParakeetUnavailableCause? StaticUnavailableCause => _parakeet.StaticUnavailableCause;
+    public ParakeetUnavailableCause? StaticUnavailableCause => _parakeet.StaticUnavailableCause;
 
     /// <summary>TRN-79: the build lever and the processor are different facts, so they read
     /// differently.</summary>

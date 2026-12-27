@@ -100,7 +100,7 @@ public sealed class ModelDownloadManager
         new(ModelNameGuard.NameComparer);
 
     // Count of downloads actively transferring bytes (past all early-exit checks). Read by
-    // ModelDownloadMaintenanceSource so the update/reset gate won't yank the binary out from
+    // MaintenanceSourcesWiring's probe so the update/reset gate won't yank the binary out from
     // under a multi-GB download in progress.
     private int _activeDownloads;
 
@@ -272,19 +272,68 @@ public sealed class ModelDownloadManager
     internal void CleanupStagingFor(string modelName)
     {
         var sanitizedName = ValidateModelName(modelName);
-        var staging = Path.Combine(StagingRoot, sanitizedName);
 
         var modelLock = _perModelLocks.GetOrAdd(sanitizedName, _ => new SemaphoreSlim(1, 1));
         modelLock.Wait();
         try
         {
-            EnsureContainedIfPresent(StagingRoot, "the staging root");
-            EnsureContainedIfPresent(staging, "the staging directory");
-            DeleteOccupantFailClosed(staging, "stale staging directory");
+            SweepStagingLocked(sanitizedName);
         }
         finally
         {
             modelLock.Release();
+        }
+    }
+
+    /// <summary>Removes the model's staging directory; the caller holds its per-model lock.</summary>
+    private void SweepStagingLocked(string sanitizedName)
+    {
+        var staging = Path.Combine(StagingRoot, sanitizedName);
+        EnsureContainedIfPresent(StagingRoot, "the staging root");
+        EnsureContainedIfPresent(staging, "the staging directory");
+        DeleteOccupantFailClosed(staging, "stale staging directory");
+    }
+
+    /// <summary>ONB-25: deleting a model also removes its unfinished download, and NET-16 what a crashed install from a file left; a failure here never fails the caller, which holds the per-model lock.</summary>
+    private void DeleteUnfinishedDownloadLocked(TranscriptionModelInfo model, string sanitizedName)
+    {
+        DeleteInstallCopyLocked(model, sanitizedName);
+        try
+        {
+            if (model.IsBundle)
+            {
+                SweepStagingLocked(sanitizedName);
+                return;
+            }
+            var skipped = new List<string>();
+            TryDeletePartial(Path.Combine(_modelsDirectory, $"{sanitizedName}.bin.download"), sanitizedName, skipped, out _);
+            if (skipped.Count > 0)
+                Logger.Warning("Could not remove the unfinished download of {Name}", sanitizedName);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warning(ex, "Could not remove the unfinished download of {Name}", sanitizedName);
+        }
+    }
+
+    /// <summary>NET-16: removes the copy a crashed install from a file left; it is never resumed, and it can be as large as the model.</summary>
+    private void DeleteInstallCopyLocked(TranscriptionModelInfo model, string sanitizedName)
+    {
+        try
+        {
+            if (model.IsBundle)
+            {
+                SweepStagingLocked(sanitizedName + InstallCopySuffix);
+                return;
+            }
+            var skipped = new List<string>();
+            TryDeletePartial(Path.Combine(_modelsDirectory, $"{sanitizedName}.bin{InstallCopySuffix}"), sanitizedName, skipped, out _);
+            if (skipped.Count > 0)
+                Logger.Warning("Could not remove the unfinished install copy of {Name}", sanitizedName);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Logger.Warning(ex, "Could not remove the unfinished install copy of {Name}", sanitizedName);
         }
     }
 
@@ -363,13 +412,211 @@ public sealed class ModelDownloadManager
         CancellationToken ct = default)
     {
         ValidateDescriptor(model);
-
-        return model.IsBundle
-            ? new ModelLocation(ModelLocationKind.Bundle,
-                await DownloadBundleAsync(model, progress, ct).ConfigureAwait(false))
-            : new ModelLocation(ModelLocationKind.SingleFile,
-                await DownloadSingleFileAsync(model, progress, ct).ConfigureAwait(false));
+        return await InstallAsync(model, sources: null, progress, ct).ConfigureAwait(false);
     }
+
+    /// <summary>NET-16: the working copy of an install from a file has its own name, so it never touches a download that can still be resumed.</summary>
+    internal const string InstallCopySuffix = ".installing";
+
+    /// <summary>
+    /// NET-16: installs a model from a file the user already has. It is the download's own install with the fetch replaced by a copy.
+    /// <paramref name="pickedFile"/> is the model's largest file; the other files of a bundle are read from the same folder.
+    /// The user's files are held open read-only for the whole install, so nothing can change or delete them meanwhile.
+    /// </summary>
+    /// <exception cref="ModelFileRefusedException">The file is not this model's, or cannot be read. Nothing was changed.</exception>
+    public async Task<ModelLocation> InstallFromFileAsync(
+        TranscriptionModelInfo model,
+        string pickedFile,
+        IProgress<double>? progress = null,
+        CancellationToken ct = default)
+    {
+        ValidateDescriptor(model);
+        var sources = new List<FileStream>();
+        // Counted before the files are opened, so a data erasure cannot start in between.
+        global::System.Threading.Interlocked.Increment(ref _activeDownloads);
+        try
+        {
+            // Off the caller's thread: opening a file on a network share can block.
+            await Task.Run(() => OpenInstallSources(model, pickedFile, sources), ct).ConfigureAwait(false);
+            return await InstallAsync(model, sources, progress, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (var source in sources) source.Dispose();
+            global::System.Threading.Interlocked.Decrement(ref _activeDownloads);
+        }
+    }
+
+    private async Task<ModelLocation> InstallAsync(
+        TranscriptionModelInfo model, IReadOnlyList<FileStream>? sources, IProgress<double>? progress, CancellationToken ct)
+        => model.IsBundle
+            ? new ModelLocation(ModelLocationKind.Bundle,
+                await DownloadBundleAsync(model, sources, progress, ct).ConfigureAwait(false))
+            : new ModelLocation(ModelLocationKind.SingleFile,
+                await DownloadSingleFileAsync(model, sources?[0], progress, ct).ConfigureAwait(false));
+
+    /// <summary>NET-16: the file the user picks for a bundle: its largest, because the others are license texts or small tables.</summary>
+    internal static ModelFile? MainFileOf(TranscriptionModelInfo model) => model.Files?.MaxBy(f => f.FileSizeBytes);
+
+    /// <summary>NET-16: opens and size-checks every source before anything on disk is touched, in the order of <see cref="TranscriptionModelInfo.Files"/>.</summary>
+    private void OpenInstallSources(TranscriptionModelInfo model, string pickedFile, List<FileStream> sources)
+    {
+        if (model.Files is not { } files)
+        {
+            if (!model.FileSizeIsExact || !IsSha256(model.Sha256Hash))
+                throw new ArgumentException($"Model '{model.Name}' has no exact size and SHA-256 to check a file against", nameof(model));
+            sources.Add(OpenInstallSource(model, pickedFile, model.FileSizeBytes, companion: null));
+            return;
+        }
+
+        var main = MainFileOf(model);
+        var folder = Path.GetDirectoryName(Path.GetFullPath(pickedFile)) ?? "";
+        foreach (var file in files)
+        {
+            sources.Add(ReferenceEquals(file, main)
+                ? OpenInstallSource(model, pickedFile, file.FileSizeBytes, companion: null)
+                : OpenInstallSource(model, CompanionPath(folder, file.RelativePath), file.FileSizeBytes, file.RelativePath));
+        }
+    }
+
+    // NET-16: a browser saves the extensionless LICENSE as LICENSE.txt; the hash decides either way.
+    private static string CompanionPath(string folder, string relativePath)
+    {
+        var path = Path.Combine(folder, relativePath);
+        return !File.Exists(path) && File.Exists(path + ".txt") ? path + ".txt" : path;
+    }
+
+    private FileStream OpenInstallSource(TranscriptionModelInfo model, string path, long expectedBytes, string? companion)
+    {
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 0, useAsync: true);
+        }
+        catch (Exception ex) when (companion is not null && ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw ModelFileRefusedException.MissingCompanion(companion!);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw ModelFileRefusedException.Unreadable(ex);
+        }
+
+        try
+        {
+            // A file in there may be the very debris this install clears first.
+            if (IsInModelsFolder(path, stream))
+                throw ModelFileRefusedException.InModelsFolder();
+            if (stream.Length != expectedBytes)
+                throw ModelFileRefusedException.WrongFile(model.DisplayName, companion);
+            return stream;
+        }
+        catch (Exception ex)
+        {
+            stream.Dispose();
+            if (ex is IOException or UnauthorizedAccessException) throw ModelFileRefusedException.Unreadable(ex);
+            throw;
+        }
+    }
+
+    /// <summary>NET-16: true when the path as given, a folder on it or the file it really opens lies in the models folder, a redirected one included.</summary>
+    private bool IsInModelsFolder(string path, FileStream stream)
+    {
+        if (MediaPathPolicy.TryResolveWithin(path, _modelsDirectory, out _)) return true;
+        if (VerifiedFileAccess.TryGetFinalDirectoryPath(_modelsDirectory) is not { } root) return false;
+        if (MediaPathPolicy.TryResolveWithin(VerifiedFileAccess.TryGetFinalPath(stream.SafeFileHandle), root, out _)) return true;
+
+        // Every folder on the way too: a link in there that leads out again would go with the debris.
+        // shortcut: a link outside that points at such a link is not seen (its target file is never touched), walk every link target if a user reports it.
+        for (var folder = Path.GetDirectoryName(Path.GetFullPath(path)); folder is not null; folder = Path.GetDirectoryName(folder))
+        {
+            var resolved = VerifiedFileAccess.TryGetFinalDirectoryPath(folder);
+            if (string.Equals(resolved, root, StringComparison.OrdinalIgnoreCase)
+                || MediaPathPolicy.TryResolveWithin(resolved, root, out _))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>NET-16: the copy that stands in for the fetch. It hashes what it reads, so a wrong file is refused as one; the install's own hash check then judges the copy.</summary>
+    private async Task CopyInstallSourceAsync(TranscriptionModelInfo model, FileStream source, long expectedBytes,
+        string expectedSha256, string? companion, string target, IProgress<double>? progress, CancellationToken ct)
+    {
+        using var hash = global::System.Security.Cryptography.IncrementalHash.CreateHash(
+            global::System.Security.Cryptography.HashAlgorithmName.SHA256);
+        long copied = 0;
+        var output = OpenPartialForWrite(target, resuming: false, createNew: true);
+        try
+        {
+            var buffer = new byte[1024 * 1024];
+            double lastReportedPermille = -1;
+            while (true)
+            {
+                int read;
+                try
+                {
+                    read = await source.ReadAsync(buffer, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw ModelFileRefusedException.Unreadable(ex);
+                }
+                if (read == 0) break;
+                if (read > expectedBytes - copied) throw ModelFileRefusedException.WrongFile(model.DisplayName, companion);
+
+                await LocalAsync(() => output.WriteAsync(buffer.AsMemory(0, read), ct).AsTask()).ConfigureAwait(false);
+                hash.AppendData(buffer, 0, read);
+                copied += read;
+
+                var permille = Math.Floor((double)copied / expectedBytes * 1000);
+                if (permille > lastReportedPermille)
+                {
+                    lastReportedPermille = permille;
+                    progress?.Report((double)copied / expectedBytes);
+                }
+            }
+            await LocalAsync(() => output.FlushAsync(ct)).ConfigureAwait(false);
+        }
+        catch
+        {
+            // NET-5: a full disk fails the dispose too, and that must not replace the exception that matters.
+            try { await output.DisposeAsync().ConfigureAwait(false); } catch (IOException) { }
+            throw;
+        }
+        await output.DisposeAsync().ConfigureAwait(false);
+
+        if (copied != expectedBytes
+            || !string.Equals(Convert.ToHexString(hash.GetHashAndReset()), expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw ModelFileRefusedException.WrongFile(model.DisplayName, companion);
+        }
+    }
+
+    /// <summary>NET-16: an install from a file leaves an unfinished download alone, unless the disk has no room for both.</summary>
+    private void EnsureFreeSpaceForCopy(TranscriptionModelInfo model, string sanitizedName)
+    {
+        try
+        {
+            EnsureFreeSpace(model, model.FileSizeBytes, resumedBytes: 0);
+        }
+        catch (ModelLocalIOException)
+        {
+            // Refuses here, with the download still there, when deleting it would not make enough room.
+            EnsureFreeSpace(model, model.FileSizeBytes, resumedBytes: 0, reclaimableBytes: UnfinishedBytes(model, sanitizedName));
+            DeleteUnfinishedDownloadLocked(model, sanitizedName);
+            EnsureFreeSpace(model, model.FileSizeBytes, resumedBytes: 0);
+        }
+    }
+
+    private long UnfinishedBytes(TranscriptionModelInfo model, string sanitizedName)
+    {
+        if (model.IsBundle) return ResumableStagingBytes(model);
+        var partial = new FileInfo(Path.Combine(_modelsDirectory, $"{sanitizedName}.bin.download"));
+        return partial.Exists ? partial.Length : 0;
+    }
+
+    /// <summary>NET-16: the models drive's free bytes; a test sets it to reach the full-disk branches.</summary>
+    internal Func<DriveInfo, long> AvailableBytes { get; init; } = static drive => drive.AvailableFreeSpace;
 
     /// <summary>
     /// Catalog-shape validation, run before any filesystem work so a malformed entry fails the whole
@@ -458,6 +705,7 @@ public sealed class ModelDownloadManager
 
     private async Task<string> DownloadSingleFileAsync(
         TranscriptionModelInfo model,
+        FileStream? source,
         IProgress<double>? progress,
         CancellationToken ct)
     {
@@ -472,7 +720,7 @@ public sealed class ModelDownloadManager
             return finalPath;
         }
 
-        var tempPath = finalPath + ".download";
+        var tempPath = finalPath + (source is null ? ".download" : InstallCopySuffix);
 
         // Ensure directory exists (may have been deleted after constructor ran)
         Directory.CreateDirectory(_modelsDirectory);
@@ -496,6 +744,8 @@ public sealed class ModelDownloadManager
                 return finalPath;
             }
 
+            DeleteInstallCopyLocked(model, sanitizedName);
+
             // Disk-free-space pre-check: allocating 2x headroom avoids the mid-download
             // IOException and the temp+final rename both fitting. Based on the REMAINING
             // bytes, not the full model size (F30): a mostly-complete .download partial
@@ -503,40 +753,20 @@ public sealed class ModelDownloadManager
             // size again would spuriously refuse exactly the resume that needs the least
             // space. No partial ⇒ remaining == FileSizeBytes, identical to the old check.
             // If FileSizeBytes is unknown (hint only), skip — can't check what we don't know.
-            if (model.FileSizeBytes > 0)
-            {
-                try
-                {
-                    var drive = new DriveInfo(Path.GetPathRoot(_modelsDirectory)
-                                              ?? throw new InvalidOperationException("Models directory has no drive root"));
-                    var existing = File.Exists(tempPath) ? new FileInfo(tempPath).Length : 0;
-                    var required = RequiredFreeBytes(model.FileSizeBytes, existing);
-                    if (drive.AvailableFreeSpace < required)
-                    {
-                        throw new ModelLocalIOException(
-                            $"Not enough disk space to download '{model.DisplayName}'. " +
-                            $"Needed: {required / 1_000_000} MB (2x the remaining bytes for safety). " +
-                            $"Available: {drive.AvailableFreeSpace / 1_000_000} MB.");
-                    }
-                }
-                catch (Exception ex) when (ex is not ModelLocalIOException)
-                {
-                    // DriveInfo can throw on network-path ambiguity or permission issues —
-                    // don't fail the download over a pre-check that couldn't even measure.
-                    // NET-5b: the filter excludes only OUR typed refusal. It used to exclude every
-                    // IOException because the refusal WAS one, which let DriveInfo's own I/O faults
-                    // (DriveNotFoundException is an IOException) fail the download despite the line
-                    // above (Gemini plan round).
-                    Logger.Warning(ex, "Could not check disk free space before download — proceeding anyway");
-                }
-            }
+            if (source is not null)
+                EnsureFreeSpaceForCopy(model, sanitizedName);
+            else if (model.FileSizeBytes > 0)
+                EnsureFreeSpace(model, model.FileSizeBytes, File.Exists(tempPath) ? new FileInfo(tempPath).Length : 0);
 
             // Mark "actively downloading" only now — past the already-exists / disk-space
             // early exits — so IsDownloading reflects a real in-flight transfer, not a no-op call.
             global::System.Threading.Interlocked.Increment(ref _activeDownloads);
             counted = true;
 
-            Logger.Information("Downloading model {Name} from {Url}", model.Name, model.DownloadUrl);
+            if (source is null)
+                Logger.Information("Downloading model {Name} from {Url}", model.Name, model.DownloadUrl);
+            else
+                Logger.Information("Installing model {Name} from a file", model.Name);
 
             // Bounded retry with HTTP Range resume per SOURCE — the mirror first, then the
             // pinned-upstream fallback (TRN-33; see DownloadAndVerifyFromSourcesAsync). Only
@@ -544,12 +774,22 @@ public sealed class ModelDownloadManager
             // budget is spent, it failed non-transiently, or its completed bytes missed the pin.
             // Verification stays inside the semaphore so a concurrent Download sees either no
             // temp file (pre-verify) or the final .bin (post-rename), never an in-flight check.
-            await DownloadAndVerifyFromSourcesAsync(model, model.Sha256Hash, tempPath, progress, ct)
-                .ConfigureAwait(false);
+            if (source is null)
+            {
+                await DownloadAndVerifyFromSourcesAsync(model, model.Sha256Hash, tempPath, progress, ct)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await CopyInstallSourceAsync(model, source, model.FileSizeBytes, model.Sha256Hash!, companion: null,
+                    tempPath, progress, ct).ConfigureAwait(false);
+                await VerifyTempFileHashAsync(model, model.Sha256Hash!, tempPath, ct).ConfigureAwait(false);
+            }
 
             // Atomic rename.
             File.Move(tempPath, finalPath, overwrite: true);
-            Logger.Information("Model downloaded: {Path}", finalPath);
+            Logger.Information(source is null ? "Model downloaded: {Path}" : "Model installed from a file: {Path}", finalPath);
+            DeleteUnfinishedDownloadLocked(model, sanitizedName);   // NET-16: also what a crashed install from a file left
             progress?.Report(1.0);
 
             return finalPath;
@@ -566,9 +806,22 @@ public sealed class ModelDownloadManager
             // short by OUR OWN full disk is neither: those bytes are valid and merely incomplete,
             // so deleting them would cost the user an 874 MB re-download for a fault that was never
             // the source's. Keep it, exactly as a transient network failure keeps it.
-            if (!IsTransientDownloadError(ex, ct) && ex is not ModelLocalIOException)
+            // NET-16: a filter's page arrives before a byte is written, so the partial is still the model's own.
+            if (source is not null)
             {
-                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                // NET-16: the user still has the file, so no failed copy is worth keeping.
+                TryDeletePartial(tempPath, sanitizedName, [], out _);
+            }
+            else if (!IsTransientDownloadError(ex, ct) && ex is not ModelLocalIOException and not Http.NetworkFilterException)
+            {
+                try
+                {
+                    // ONB-25: a cancel keeps an unfinished partial too; a full-length one would only meet a 416.
+                    if (File.Exists(tempPath)
+                        && !(StoppedByCaller(ex, ct) && new FileInfo(tempPath).Length < model.FileSizeBytes))
+                        File.Delete(tempPath);
+                }
+                catch { }
             }
             // Rethrow with the original type intact — the caller (ViewModel) wraps for UI display;
             // types like UnauthorizedAccessException / CryptographicException carry real signal.
@@ -619,13 +872,14 @@ public sealed class ModelDownloadManager
     /// </summary>
     private async Task<string> DownloadBundleAsync(
         TranscriptionModelInfo model,
+        IReadOnlyList<FileStream>? sources,
         IProgress<double>? progress,
         CancellationToken ct)
     {
         var sanitizedName = ValidateModelName(model.Name);
         var files = model.Files!;
         var destination = Path.Combine(_modelsDirectory, sanitizedName);
-        var staging = Path.Combine(StagingRoot, sanitizedName);
+        var staging = Path.Combine(StagingRoot, sources is null ? sanitizedName : sanitizedName + InstallCopySuffix);
 
         var modelLock = _perModelLocks.GetOrAdd(sanitizedName, _ => new SemaphoreSlim(1, 1));
         await AcquireInstallLockAsync(modelLock, sanitizedName, ct).ConfigureAwait(false);
@@ -699,8 +953,8 @@ public sealed class ModelDownloadManager
             // belongs, which would otherwise fail the commit move forever.
             DeleteOccupantFailClosed(destination, "debris at the bundle destination");
 
-            // NET-8: a partial a full disk stopped is resumed; every other staging entry goes.
-            var kept = ResumablePartials(model, staging);
+            // NET-8, ONB-25: a partial a full disk or a cancel stopped is resumed; every other staging entry goes.
+            var kept = sources is null ? ResumablePartials(model, staging) : [];
             if (kept.Count > 0)
             {
                 // A failed sweep must not fall into the catch's wholesale delete and take the partial with it.
@@ -724,7 +978,13 @@ public sealed class ModelDownloadManager
             if (keptBytes > 0)
                 Logger.Information("Resuming model bundle {Name}: {KeptBytes} of {TotalBytes} bytes already downloaded",
                     model.Name, keptBytes, totalBytes);
-            EnsureFreeSpaceForBundle(model, totalBytes, keptBytes);
+            if (sources is null)
+            {
+                DeleteInstallCopyLocked(model, sanitizedName);
+                EnsureFreeSpace(model, totalBytes, keptBytes);
+            }
+            else
+                EnsureFreeSpaceForCopy(model, sanitizedName);
 
             Directory.CreateDirectory(staging);
 
@@ -733,8 +993,9 @@ public sealed class ModelDownloadManager
             long completedBytes = 0;
             // NET-9: per source slot (mirror, fallback), so a drop between members keeps the window the last member earned.
             var progressBySource = new long?[2];
-            foreach (var file in files)
+            for (var i = 0; i < files.Count; i++)
             {
+                var file = files[i];
                 ct.ThrowIfCancellationRequested();
 
                 var target = Helpers.BundleRelativePathGuard.ResolveWithin(staging, file.RelativePath);
@@ -745,7 +1006,12 @@ public sealed class ModelDownloadManager
                 var fileProgress = progress is null ? null : new SynchronousProgress<double>(p =>
                     progress.Report(Math.Clamp((fileStart + (p * file.FileSizeBytes)) / totalBytes, 0, 0.99)));
 
-                var servedBy = await DownloadBundleFileAsync(model, file, target, fileProgress, ct, progressBySource).ConfigureAwait(false);
+                var servedBy = 0;
+                if (sources is null)
+                    servedBy = await DownloadBundleFileAsync(model, file, target, fileProgress, ct, progressBySource).ConfigureAwait(false);
+                else
+                    await CopyInstallSourceAsync(model, sources[i], file.FileSizeBytes, file.Sha256Hash,
+                        ReferenceEquals(file, MainFileOf(model)) ? null : file.RelativePath, target, fileProgress, ct).ConfigureAwait(false);
                 await VerifyBundleFileHashAsync(model, file, target, ct).ConfigureAwait(false);
 
                 // The declared size is not merely a download hint here — it is half the installed
@@ -776,17 +1042,21 @@ public sealed class ModelDownloadManager
             Directory.Move(staging, destination);
             committed = true;
             Logger.Information("Model bundle installed: {Path}", destination);
+            DeleteUnfinishedDownloadLocked(model, sanitizedName);   // NET-16: also what a crashed install from a file left
             progress?.Report(1.0);
             return destination;
         }
         catch (Exception ex)
         {
-            // NET-8: a full disk keeps staging (NET-5's single-file rule) so the next call resumes its partials; everything else discards it.
-            // shortcut: only a later download, erasure or the coordinator's GGUF delete clears kept staging; add a staging sweep to DeleteModel if users ask for the space back.
+            // NET-8, ONB-25: a full disk keeps staging, and so does a cancel that left something to resume; everything else discards it.
+            // shortcut: a model that is only partly downloaded has no Delete button, so a later download or erasure clears it; add one if users ask for the space back.
             // GUARDED on containmentVerified: if the gate above is what threw, the staging path has
             // NOT been proven to resolve inside the models directory, and cleaning up anyway is how
             // a junctioned .staging gets an external file deleted on the way out.
-            if (containmentVerified && !preserveStaging && ex is not ModelLocalIOException)
+            // NET-16: a failed copy is always discarded; the user still has the file.
+            if (containmentVerified && !preserveStaging
+                && (sources is not null
+                    || (ex is not ModelLocalIOException && !(StoppedByCaller(ex, ct) && ResumableStagingBytes(model) > 0))))
             {
                 try { DeleteOccupantFailClosed(staging, "failed bundle install"); } catch { }
             }
@@ -901,12 +1171,14 @@ public sealed class ModelDownloadManager
         // the s==0 arm that local fault fell through to a Hugging Face request the privacy
         // policy does not disclose. One clean replay per source keeps it bounded.
         var cleanRetryUsedForSource = new bool[sources.Count];
+        Http.NetworkFilterException? filtered = null;
         for (var s = 0; s < sources.Count; s++)
         {
             // Whether this source's attempt starts on pre-existing partial bytes (carried from
             // the previous host, a prior call, or an unrelated writer) — the precondition for
             // the clean-retry arm below.
-            var startedWithPartial = File.Exists(tempPath) && new FileInfo(tempPath).Length > 0;
+            var partialAtStart = PartialLength(tempPath);
+            var startedWithPartial = partialAtStart > 0;
             try
             {
                 // NET-9: when this source last delivered bytes in this call; a bundle carries it from member to member.
@@ -1014,6 +1286,7 @@ public sealed class ModelDownloadManager
                                               or IModelSourceFailure
                                               or InvalidDataException)) // sealed; see ModelDownloadFailures
             {
+                filtered = ex as Http.NetworkFilterException;
                 // LOG-1's shape (NET-5c): the switch itself is deliberate observability, the
                 // mirror's final exception is a classified, fully-handled failure - type (and the
                 // re-typed inner) + message, never the object; its stack reached the file log and
@@ -1047,10 +1320,19 @@ public sealed class ModelDownloadManager
                 // then deletes the partial in the outer catch — self-healing in one extra call.
                 // A NON-transient failure (404, wrong bytes) still deletes: that partial's
                 // provenance is a host that lied, not one that stuttered.
-                if (!IsTransientDownloadError(ex, ct))
+                if (!IsTransientDownloadError(ex, ct) && ex is not Http.NetworkFilterException) // NET-16: see DownloadSingleFileAsync
                 {
                     try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
                 }
+            }
+            // NET-16: the mirror is the address IT has to allow, unless this source was delivering and then dropped.
+            catch (Exception ex) when (filtered is not null && !ct.IsCancellationRequested
+                                       && PartialLength(tempPath) <= partialAtStart
+                                       && Helpers.PreflightFaultLog.IsNetworkOrSourceFault(ex))
+            {
+                Logger.Warning("TRN-33 fallback: {Fallback} failed too; reporting the filtered mirror: {ErrorType}: {ErrorMessage}",
+                    sources[s], ex.GetType().Name, ex.Message);
+                throw filtered;
             }
         }
 
@@ -1162,28 +1444,30 @@ public sealed class ModelDownloadManager
     }
 
     /// <summary>
-    /// Free-space demand for a bundle. Callers must have cleared staging down to the partials they
+    /// Free-space check before an install. A bundle's callers must have cleared staging down to the partials they
     /// resume first, and pass those bytes as <paramref name="resumedBytes"/> (NET-8) — never bytes
     /// that are about to be deleted.
     /// </summary>
-    private void EnsureFreeSpaceForBundle(TranscriptionModelInfo model, long totalBytes, long resumedBytes)
+    private void EnsureFreeSpace(TranscriptionModelInfo model, long totalBytes, long resumedBytes, long reclaimableBytes = 0)
     {
         try
         {
             var drive = new DriveInfo(Path.GetPathRoot(_modelsDirectory)
                                       ?? throw new InvalidOperationException("Models directory has no drive root"));
             var required = RequiredFreeBytes(totalBytes, resumedBytes);
-            if (drive.AvailableFreeSpace < required)
+            var available = AvailableBytes(drive);
+            if (available + reclaimableBytes < required)
             {
                 throw new ModelLocalIOException(
                     $"Not enough disk space to download '{model.DisplayName}'. " +
                     $"Needed: {required / 1_000_000} MB (2x the remaining bytes for safety). " +
-                    $"Available: {drive.AvailableFreeSpace / 1_000_000} MB.");
+                    $"Available: {available / 1_000_000} MB.");
             }
         }
         catch (Exception ex) when (ex is not ModelLocalIOException)
         {
-            // Same filter as the single-file pre-check: only the typed refusal propagates.
+            // Only OUR typed refusal propagates: DriveInfo's own faults (DriveNotFoundException is an
+            // IOException) must not fail an install over a check that could not even measure (NET-5b).
             Logger.Warning(ex, "Could not check disk free space before download — proceeding anyway");
         }
     }
@@ -1574,7 +1858,7 @@ public sealed class ModelDownloadManager
     /// The seam exists so a test can hand this method a stream that fails like a full disk on
     /// demand; production always opens the real file.
     /// </summary>
-    private Stream OpenPartialForWrite(string tempPath, bool resuming)
+    private Stream OpenPartialForWrite(string tempPath, bool resuming, bool createNew = false)
     {
         try
         {
@@ -1583,7 +1867,7 @@ public sealed class ModelDownloadManager
             // open-time disk-full would bypass ClassifyLocalFault and prove nothing.
             if (_partialOpener is { } opener)
                 return opener(tempPath, resuming);
-            return new FileStream(tempPath, resuming ? FileMode.Append : FileMode.Create,
+            return new FileStream(tempPath, resuming ? FileMode.Append : createNew ? FileMode.CreateNew : FileMode.Create,
                 FileAccess.Write, FileShare.None, bufferSize: 81920, useAsync: true);
         }
         catch (IOException ex)
@@ -1648,6 +1932,8 @@ public sealed class ModelDownloadManager
     internal static bool IsTransientDownloadError(Exception ex, CancellationToken ct)
     {
         if (ct.IsCancellationRequested) return false; // the user cancelled — don't retry
+        // NET-16: a filter's page or refused tunnel is the same every time; a cut handshake may be a flaky link.
+        if (ex is Http.NetworkFilterException { HttpRequestError: not HttpRequestError.SecureConnectionError }) return false;
 
         if (ex is HttpRequestException httpEx)
         {
@@ -1670,6 +1956,10 @@ public sealed class ModelDownloadManager
             or TimeoutException
             or OperationCanceledException; // a stall trips the linked CTS (ct not requested, guarded above)
     }
+
+    /// <summary>ONB-25: the caller cancelled and the attempt failed for no other lasting reason, so its bytes are valid.</summary>
+    internal static bool StoppedByCaller(Exception ex, CancellationToken ct)
+        => ct.IsCancellationRequested && IsTransientDownloadError(ex, CancellationToken.None);
 
     /// <summary>
     /// The local path of a downloaded SINGLE-FILE model, or null.
@@ -1957,6 +2247,8 @@ public sealed class ModelDownloadManager
         modelLock.Wait();
         try
         {
+            DeleteUnfinishedDownloadLocked(model, sanitizedName);
+
             if (!model.IsBundle)
             {
                 var path = Path.Combine(_modelsDirectory, $"{sanitizedName}.bin");
@@ -2291,7 +2583,7 @@ public sealed class ModelDownloadManager
         if (!Helpers.VerifiedFileAccess.IsVerifiedUnder(path, _modelsDirectory))
         {
             skipped.Add(name);
-            Logger.Warning("Retired-model sweep refused a path that does not resolve inside the models directory: {Name}", name);
+            Logger.Warning("Model file delete refused a path that does not resolve inside the models directory: {Name}", name);
             return false;
         }
 

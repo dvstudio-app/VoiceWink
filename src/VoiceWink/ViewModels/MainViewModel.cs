@@ -1,6 +1,5 @@
-﻿using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Serilog;
 using VoiceWink.Helpers;
@@ -77,7 +76,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     // Thread-safe mirror of "is the recording pipeline busy?" for off-thread maintenance-gate reads.
     // IMaintenanceGate.Check() may run off the UI thread (e.g. from the update-apply path), and the
     // generated RecordingState property is backed by a non-volatile field written on the UI thread.
-    // This volatile bool gives RecorderMaintenanceSource a tear-free read. Updated by the
+    // This volatile bool gives MaintenanceSourcesWiring's probe a tear-free read. Updated by the
     // OnRecordingStateChanged partial that the [ObservableProperty] generator invokes on every change.
     private volatile bool _recordingPipelineBusy;
 
@@ -96,6 +95,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // epoch on its own turn.
         if (value == RecordingState.Idle && _pendingImageCompletion != null)
             EnqueueUiTurn(ApplyPendingImageCompletionIfCurrent);
+        if (value == RecordingState.Idle)
+            EnqueueUiTurn(ShowSpokenImageWords);
 
         // LAI-32: a follow-up waiting for the pipeline runs now; a result held back presents on its own turn.
         if (value == RecordingState.Idle)
@@ -132,13 +133,11 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     private Helpers.LastTakeReport? _lastTake;
 
     /// <summary>DCT-13: the last dictation before and after AI enhancement, kept here so Home can correct it with History off.</summary>
-    internal Helpers.DictationText? LastDictation { get; private set; }
-
-    [ObservableProperty]
-    private bool _isModelLoaded;
-
-    [ObservableProperty]
-    private double _downloadProgress;
+    internal Helpers.DictationText? LastDictation
+    {
+        get;
+        private set { field = value; OnPropertyChanged(); } // UI-70: Home's pencil follows it, also when the text stays equal
+    }
 
     [ObservableProperty]
     private float _audioLevel;
@@ -149,8 +148,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     [ObservableProperty]
     private bool _isDownloadingModel;
 
-    [ObservableProperty]
-    private string _downloadModelName = "";
+    // PILL-9: numbers the downloads, so a cancelled one still unwinding cannot end the newer one's progress. UI thread only.
+    private int _modelDownload;
 
     /// <summary>Whether the redo affordance is armed — <see cref="RedoCoordinator.IsRedoAvailable"/>, re-raised here.</summary>
     public bool IsRedoAvailable => _redoCoordinator.IsRedoAvailable;
@@ -167,6 +166,10 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// </summary>
     [ObservableProperty]
     private string? _pasteTargetAppName;
+
+    /// <summary>LNG-3: the running recording's language for the pill; null while unknown or while no language shortcut is set.</summary>
+    [ObservableProperty]
+    private string? _recordingLanguageLabel;
 
     /// <summary>
     /// Whether the UIA element captured at recording start LOOKED editable (the
@@ -303,6 +306,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     private bool _pasteSuppressedByPicker;
 
     private int? _lastTranscriptionHistoryId;
+    private readonly Helpers.SpokenImageWords _spokenImageWords = new();
 
     /// <summary>
     /// App Mode config detected at recording start. Applied during transcription.
@@ -366,9 +370,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
 
     /// <summary>
     /// Serializes preflight PUBLICATION against recording-start RESET of the snapshot fields
-    /// (Codex diff r2): WinUI 3 has no SynchronizationContext, so the warm preflight's
-    /// continuations run on the THREAD POOL — its guard-then-write was racy against the UI
-    /// thread's next-recording null-out/CTS-install. The preflight now computes into LOCALS and
+    /// (Codex diff r2). The warm preflight runs beside the recording and resumes on the UI thread
+    /// (<c>WinUIBootstrap.Run</c> installs its SynchronizationContext), so another recording can
+    /// start between any two of its awaits. The preflight computes into LOCALS and
     /// publishes once, under this lock, with an ownership + cancellation check; the start side
     /// resets under the same lock. A publish therefore lands entirely before a reset or is
     /// refused entirely after one — never interleaved.
@@ -403,14 +407,6 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// awaits are no-ops, so the common fully-synchronous warm start pays nothing. UI-thread only.
     /// </summary>
     private Task? _warmStartGate;
-
-    /// <summary>
-    /// Gate for dispatching the recording hotkey to <see cref="ToggleRecordAsync"/>.
-    /// Starting is included so the user can cancel a model download via hotkey.
-    /// Transcribing/Enhancing are included so the press is logged then ignored —
-    /// pipeline cancellation goes through the MiniRecorder stop button.
-    /// </summary>
-    public bool CanProcessHotkeyAction => RecordingState is RecordingState.Idle or RecordingState.Recording or RecordingState.Starting or RecordingState.Transcribing or RecordingState.Enhancing;
 
     /// <summary>
     /// Set a prompt override for the next recording (called by prompt-specific hotkeys).
@@ -533,7 +529,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// user cancels. The image dropdowns are filtered per the resolved provider+model.
     /// </summary>
     // The token is the PIPELINE's (F20): Stop during "Waiting for image options..." cancels
-    // it, and the subscriber (App.ShowEnhancementOptionsDialogAsync) registers a Hide() on it
+    // it, and the subscriber (EnhancementOptionsDialog) registers a Hide() on it
     // so the open dialog dismisses instead of the Stop click being a silent no-op.
     public event Func<RedoContext, CancellationToken, Task<EnhancementDialogSelection?>>? ShowImageOptionsPickerRequested;
 
@@ -719,7 +715,6 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             var outcome = await _localModels.PrepareAsync(modelName, language, CancellationToken.None);
             if (outcome == Services.Transcription.PrepareOutcome.Loaded)
             {
-                IsModelLoaded = true;
                 sw.Stop();
                 Logger.Debug("Local model preloaded in {ElapsedMs}ms", sw.ElapsedMilliseconds);
             }
@@ -772,6 +767,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             Logger.Information("Hotkey pressed during {State} — ignored (use stop button to cancel)", RecordingState);
             _hotkeyService.InvalidateRecordingGesture("hotkey ignored while pipeline busy");
             _pendingPromptOverride = null; // PRM-10: this press records nothing, so its prompt must not reach the next dictation.
+            if (!IsWaitingForImageOptions) // PILL-13: that pill already names what it waits for.
+                BusyPressIgnored?.Invoke("Still working on the last one");
         }
         else if (RecordingState == RecordingState.Idle)
         {
@@ -839,14 +836,18 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// </summary>
     public bool CanSkipCurrentEnhancement => _enhancementSkipCts is not null;
 
+    /// <summary>PILL-15: a skip now ends in a paste; false when this run keeps or only copies its text.</summary>
+    public bool SkipPastesPlainText { get; private set; }
+
     /// <summary>Sole mutator for <see cref="_enhancementSkipCts"/> — raises PropertyChanged for
     /// <see cref="CanSkipCurrentEnhancement"/> so App can (re)publish the pipeline pill when skip
     /// capability BEGINS (Skip-class stop handle) and ENDS (a new Cancel-class handle, so a press
     /// captured under Skip is rejected — Codex r2 #2). The change fires on the pipeline thread;
     /// App marshals to the UI thread.</summary>
-    private void SetEnhancementSkipCts(CancellationTokenSource? cts)
+    private void SetEnhancementSkipCts(CancellationTokenSource? cts, bool skipPastes = false)
     {
         _enhancementSkipCts = cts;
+        SkipPastesPlainText = skipPastes;
         OnPropertyChanged(nameof(CanSkipCurrentEnhancement));
     }
 
@@ -1267,7 +1268,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // REL-20: the held recording this job's redo pairs with on completion; null = none.
         string? PairWithHeldWav = null,
         // HIS-11: the dictation's microphone, persisted by BuildImageRow; default where nothing was recorded.
-        Services.Audio.RecordedCaptureDevice CaptureDevice = default);
+        Services.Audio.RecordedCaptureDevice CaptureDevice = default,
+        // UI-70: the text was just spoken, so it goes to Home when no History row holds it; false for typed text and redos.
+        bool IsSpoken = false);
 
     /// <summary>
     /// A finished job's presentation, waiting for the pipeline to be idle. OWNS the fresh-copy
@@ -1285,13 +1288,6 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         public required RedoContext RedoContext { get; init; }
         /// <summary>REL-20: the held recording this redo pairs with; null = none.</summary>
         public string? PairWithHeldWav { get; init; }
-        /// <summary>Null = leave <see cref="MainViewModel.LastTranscription"/> untouched.</summary>
-        public required string? LastTranscriptionText { get; init; }
-        public required int? HistoryId { get; init; }
-        /// <summary>True (success) assigns HistoryId even when null — the success paths
-        /// deliberately clear a stale id when history is disabled; false (failure or
-        /// partial) assigns nothing, so the id stays with the text it names (HIS-22).</summary>
-        public required bool AssignHistoryIdUnconditionally { get; init; }
         /// <summary>HIS-4 blunt wipe rule (owner decision 2026-07-29):
         /// <see cref="_imageHistoryWipeStamp"/> captured ONCE when this completion's job
         /// STARTED. The apply gate discards the completion if any image-covering bulk
@@ -1315,13 +1311,12 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// HIS-4: bumped by every bulk History delete whose scope covers images. Each image
     /// job captures it ONCE at start; the apply gate discards a completion whose job
     /// started before the last wipe — the BLUNT rule (owner decision 2026-07-29), so a
-    /// wiped row's id can never be published and its reference claims never re-pinned.
+    /// wiped row's reference claims are never re-pinned.
     /// THREAD-SAFETY (diff r9): the bump happens in App's event handler on the RAISING
     /// pool thread via <see cref="NoteImageHistoryWipeCommitted"/> — inside the delete's
     /// awaited settlement, so a UI freeze that expires the bounded retirement callback
     /// can no longer skip it — hence Interlocked/Volatile access; reads stay on the UI
-    /// thread. Deliberately synchronous state, never an await-based re-validation — see
-    /// the recorded declination in <see cref="ApplyPendingImageCompletionIfCurrent"/>.
+    /// thread. Deliberately synchronous state, never an await-based re-validation.
     /// </summary>
     private long _imageHistoryWipeStamp;
 
@@ -1336,7 +1331,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// Monotonic presentation epoch (UI thread only). Advanced by EVERY terminal pipeline
     /// presentation — plain success/decline, cancel, abort-to-idle, and both arms — so a
     /// pending image completion older than the latest presentation is discarded instead of
-    /// overwriting it (Codex plan rounds 2–3: LastTranscription/redo recency). Post ERR-PERSIST
+    /// overwriting it (Codex plan rounds 2–3: redo recency). Post ERR-PERSIST
     /// controller refactor its ONLY remaining role is that image-completion recency gate — the
     /// pill's own staleness rejection is now the controller's opaque PillHandle.
     /// </summary>
@@ -1429,6 +1424,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// </summary>
     public event Action<string>? PipelineNoticeRequested;
 
+    /// <summary>PILL-13: raised when a press is ignored because the last dictation is still processing. Arg: the notice text.</summary>
+    public event Action<string>? BusyPressIgnored;
+
     /// <summary>AUD-1: one-shot amber notice when a recording proceeded on the system default
     /// although a device is pinned (unplugged/disabled/timeout/activation-retry). Latch lives
     /// in the selection service; claims are per device id per app run.</summary>
@@ -1453,7 +1451,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// <summary>
     /// Gate a resolved image model before ANY resource transfer. Returns true to proceed; on refusal
     /// it disposes the reservation (<c>TryReserve</c> demands Start-or-Dispose), presents a terminal
-    /// Warning, returns the pipeline to Idle, and returns false.
+    /// Warning, returns the pipeline to Idle, and returns false. For a new image during a dictation it only raises a notice (IMG-46).
     /// <para>Callers MUST treat false as HANDLED — for the voice path that means returning
     /// <c>true</c> from <c>TryRunImageGenerationAsync</c>, or the image prompt would fall through and
     /// paste as plain dictation.</para>
@@ -1484,16 +1482,24 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             _enhancement.ClearPersistedImageModel(provider);
 
         reservation.Dispose();
+        // IMG-46: a new image confirmed while a dictation runs must not end that dictation's state.
+        if (resolution.Source == Helpers.ImageModelSource.PickerSelection && RecordingState != RecordingState.Idle)
+        {
+            PipelineNoticeRequested?.Invoke(Helpers.ImageModelGate.RefusalMessage(provider.ToString()));
+            return false;
+        }
         EmitMiniRecorderError(Helpers.ImageModelGate.RefusalMessage(provider.ToString()), MiniRecorderTone.Warning);
         RecordingState = RecordingState.Idle;
         IsMiniRecorderVisible = true;
         return false;
     }
 
+    internal const string ImageJobRunningNotice = "An image is already generating";
+
     private void RequestImageJobRefusalNotice()
     {
         Logger.Information("Image request refused — a background image generation is already running");
-        ImageJobNoticeRequested?.Invoke("An image is already generating");
+        ImageJobNoticeRequested?.Invoke(ImageJobRunningNotice);
     }
 
     /// <summary>Run <paramref name="action"/> on a FRESH dispatcher turn (inline fallback for
@@ -1637,10 +1643,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         }
 
         // HIS-4: a completion whose job ran through a bulk History delete must not
-        // publish a possibly-dead id or arm a redo that re-pins deleted rows' reference
+        // arm a redo that re-pins deleted rows' reference
         // claims — the BLUNT rule discards it outright (owner decision 2026-07-29).
-        // Judged by the SYNCHRONOUS wipe stamp — never an awaited History query (the
-        // recorded declination below). Disposing releases the fresh-copy claims; the
+        // Judged by the SYNCHRONOUS wipe stamp — never an awaited History query. Disposing releases the fresh-copy claims; the
         // release-time cleanup + sweep then remove the row-less copies.
         if (Helpers.ImageJobPresentationGate.IsStaleAfterBulkDelete(
             pending.WipeStampAtJobStart, global::System.Threading.Volatile.Read(ref _imageHistoryWipeStamp)))
@@ -1654,27 +1659,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         _pendingImageCompletion = null;
         try
         {
-            if (pending.LastTranscriptionText != null)
-            {
-                LastTake = null;
-                LastDictation = null;
-                LastTranscription = pending.LastTranscriptionText;
-            }
-            // RECORDED DECLINATION (owner, 2026-07-28): the id landing here is NOT
-            // re-validated against History, even though IMG-4b's incremental commits let
-            // the user delete a just-appeared row before the job ends (so this id can
-            // already be gone). Re-validating it was implemented and dropped — the
-            // validation query is an await, and every fence for it (id-only, then id +
-            // text epoch) still let a stale continuation erase a NEWER completion's
-            // state, because both text paths publish their text before their id and
-            // equal-value publications don't advance a change-hook epoch. The residual
-            // is cosmetic and self-healing: Home may point at a deleted row until the
-            // next dictation or delete (whose own sync clears it). Do not re-add without
-            // solving the publication-versioning problem at its source.
-            // HIS-22: the id moves only with the text, so a failure row never stands for an older dictation.
-            if (pending.AssignHistoryIdUnconditionally)
-                _lastTranscriptionHistoryId = pending.HistoryId;
-
+            // UI-70: Home keeps the last dictation; ShowSpokenImageWords is the one way an image request reaches it.
             StatusText = pending.StatusText;
             IsMiniRecorderVisible = true;
             // ArmRedo advances the epoch and re-establishes the armed live claims — only
@@ -1688,6 +1673,22 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         {
             pending.Dispose();
         }
+    }
+
+    /// <summary>UI-70: spoken image words that no History row holds go to Home, unless a newer dictation is there.</summary>
+    private void KeepSpokenImageWords(string text, Helpers.DictationText? onHomeWhenSpoken)
+    {
+        _spokenImageWords.Keep(text, onHomeWhenSpoken);
+        EnqueueUiTurn(ShowSpokenImageWords);
+    }
+
+    private void ShowSpokenImageWords()
+    {
+        if (_spokenImageWords.Take(RecordingState == RecordingState.Idle, LastDictation) is not { } words) return;
+        LastTake = null;
+        _lastTranscriptionHistoryId = null;
+        LastDictation = null; // no word correction and no "Another version" on an image prompt
+        LastTranscription = words;
     }
 
     /// <summary>
@@ -1709,6 +1710,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // identical: no progress text, the same paste tail, the same presentations.
         Services.AIEnhancement.ImageGenerationResult? lastGeneration = null;
         LastCommittedItem? lastCommitted = null;
+        var inHistory = false;
+        var dictationAtJobStart = LastDictation; // UI-70: one published while the job runs is newer than these words
         // HIS-4, the BLUNT wipe rule (owner decision 2026-07-29): the stamp is captured
         // ONCE at job start; the apply gate discards the completion if any image-covering
         // bulk delete ran since. No per-row correlation — over-discard by design.
@@ -1817,7 +1820,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                         req.References, req.TranscriptionModelName, req.Language,
                         req.WasPushToTalk, req.IsNewGeneration,
                         lastCommitted, result.Failure,
-                        marker?.MarkerRowId, marker?.RearmSelections, terminalRearm, copyDerived);
+                        marker?.RearmSelections, terminalRearm, copyDerived);
                     QueueImageCompletionPresentation(new PendingImageCompletion
                     {
                         Epoch = _presentationEpoch,
@@ -1825,9 +1828,6 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                         Tone = composition.Tone,
                         RedoContext = composition.RedoContext,
                         PairWithHeldWav = req.PairWithHeldWav,
-                        LastTranscriptionText = composition.LastTranscriptionText,
-                        HistoryId = composition.HistoryId,
-                        AssignHistoryIdUnconditionally = composition.AssignHistoryIdUnconditionally,
                         WipeStampAtJobStart = wipeStampAtJobStart,
                         Claims = claims,
                     });
@@ -1849,6 +1849,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                         completedCount, total);
                     PresentImageJobCancelled();
                 },
+                rowInHistory: () => inHistory = true,
                 ct: ct);
         }
         finally
@@ -1856,6 +1857,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // Nothing to release here: no focus element rides the job, and the reference lease
             // joined the executor's claims list at entry and lives or dies with that single
             // owner (Codex round 3 — a second alias double-disposes).
+            if (req.IsSpoken && !inHistory)
+                KeepSpokenImageWords(req.Text, dictationAtJobStart);
         }
     }
 
@@ -1897,15 +1900,11 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // message only, no stack. The provider client already logged the reason and body
         // one line above, so `ex.ToString()` was dumping ~6 identical frames PER failed
         // version — 24 for an all-failed 4-version run (owner, 2026-07-28: "unnecessary
-        // stack traces"). The predicate matches the image path's existing one (see
-        // Helpers.ImageJobFailureLog) — ProviderApiException derives from
-        // HttpRequestException, so typed provider errors are covered — plus
-        // OperationCanceledException, which reaches here only as a NON-caller cancel
+        // stack traces"). OperationCanceledException reaches here only as a NON-caller cancel
         // (a caller cancel returned above): that is an HTTP timeout, exactly the
         // provider noise the Warning policy exists to keep out of Sentry events.
         catch (Exception ex) when (count > 1 &&
-            ex is HttpRequestException or InvalidOperationException or TimeoutException
-                or OperationCanceledException or Helpers.InvalidApiKeyFormatException)
+            (Helpers.ProviderFailure.IsNoise(ex) || ex is OperationCanceledException))
         {
             logger.Warning("Image generation item {Item}/{Count} failed: {LocalException}",
                 item, count, $"{ex.GetType().Name}: {ex.Message}");
@@ -2285,6 +2284,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         Logger.Information("The kept recording was cleared by the user");
         OnPropertyChanged(nameof(LastTake)); // Home re-reads what is still open
     }
+
+    /// <summary>IMG-43: for the tray menu.</summary>
+    internal bool ImageGenerationOn => _enhancement.ImageGenerationOn;
 
     public void RequestNewImageGeneration() => _redoRetry.RequestNewImageGeneration();
 
@@ -3664,6 +3666,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             _recordingRule = null;
             _recordingModelSnapshot = null;
             _recordingLanguageOverride = null;
+            RecordingLanguageLabel = null;
         }
         var ruleBox = new global::System.Runtime.CompilerServices.StrongBox<Helpers.RecordingRule?>();
 
@@ -3675,10 +3678,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         var promptOverrideAtClaim = _pendingPromptOverride;
 
         // Preflight kicked (and its slot ASSIGNED) here, in the synchronous UI-thread prefix
-        // before the flip (Kimi diff r3 #2): assigning after the recorder await ran on a pool
-        // continuation while every reader/clearer assumes UI-thread state — and the field is a
-        // nullable ValueTuple, so even the write wasn't atomic. Bonus: the model load starts a
-        // few ms earlier. StopAndTranscribeAsync awaits this task before it consumes the
+        // before the flip (Kimi diff r3 #2): assigned after the recorder await, a stop or a discard
+        // running meanwhile on the UI thread would find the slot still empty. Bonus: the model
+        // load starts a few ms earlier. StopAndTranscribeAsync awaits this task before it consumes the
         // snapshot fields; the forget-continuation observes faults on the paths nobody awaits.
         var preflight = RunRecordingPreflightAsync(
             startupCts, startupToken, targetProcessId, () => promptOverrideAtClaim, ruleBox);
@@ -3780,6 +3782,23 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         _deviceLedger.Note(warmRecordingPath, claim.ResolutionInfo.DeviceTag, claim.ResolutionInfo.EndpointId);
     }
 
+    /// <summary>LNG-3: called before the model load, so the pill names the language while that still runs.</summary>
+    private void PublishRecordingLanguageLabel(
+        CancellationTokenSource startupCts, CancellationToken startupToken, string model, string language)
+    {
+        lock (_preflightPublishGate)
+        {
+            // Superseded: the label belongs to the newer recording.
+            if (startupToken.IsCancellationRequested
+                || (_modelDownloadCts != null && !ReferenceEquals(_modelDownloadCts, startupCts)))
+                return;
+            RecordingLanguageLabel = Helpers.HotkeyBinding.TryParse(
+                _settings.GetString(AppDefaults.SwitchLanguageHotkeyModifier, ""), out _, out _)
+                ? Helpers.MiniRecorderTargetLabel.LanguageCode(model, language)
+                : null;
+        }
+    }
+
     /// <summary>
     /// The recording pre-flight, extracted VERBATIM from <see cref="StartRecordingAsync"/>
     /// (AUD-6): App-Mode detect → PRM-5 language resolution → model snapshot → local model
@@ -3810,7 +3829,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         {
             var (language, source) = Helpers.TranscriptionLanguageResolver.Resolve(
                 retryLanguage: null, effectivePrePrompt: null, appModeLanguage: mode?.LanguageOverride, globalLanguage: globalLanguage);
-            return new Helpers.RecordingRule(known, mode, RuleModel(mode), language, source, anyLocalRuleAtStart);
+            return new Helpers.RecordingRule(known, mode, RuleModel(mode), language, source, anyLocalRuleAtStart,
+                Helpers.AppRuleModelGuard.NoEnhancement(known, mode, snapshotAtPress));
         }
         if (ruleBox != null)
             ruleBox.Value = ProvisionalRule(noAppByDesign, null);
@@ -3825,8 +3845,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             detection = new(null, Known: false);
         var detectedAppMode = detection.Mode;
         // TRN-118: the detected rule reaches the box before any check below can end the preflight.
+        var detected = ProvisionalRule(detection.Known || noAppByDesign, detectedAppMode);
         if (ruleBox != null)
-            ruleBox.Value = ProvisionalRule(detection.Known || noAppByDesign, detectedAppMode);
+            ruleBox.Value = detected;
 
         // Superseded-session guard: the await above yielded the UI thread; a
         // newer hotkey press during that yield could have replaced
@@ -3841,9 +3862,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         startupToken.ThrowIfCancellationRequested();
 
         // Everything below computes into LOCALS; the shared snapshot fields are written ONCE, at
-        // the locked publish at the end (Codex diff r2 — no SynchronizationContext means these
-        // continuations run on the pool, and a mid-run field write can race the UI thread's
-        // next-recording reset).
+        // the locked publish at the end (Codex diff r2 — the next recording's reset can run at any
+        // await here, and a mid-run field write would then land in that recording).
         var appMode = detectedAppMode;
 
         // PRM-5: resolve the recording's speech-recognition language HERE, before the local
@@ -3853,11 +3873,12 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // The pre-recognition prompt priority is hotkey → App-Mode-linked → globally active;
         // trigger words are matched in the TRANSCRIPT, so they cannot participate. Reusing
         // PromptRunSnapshot.Resolve keeps that priority table in one already-pinned place.
-        var startPrompts = Helpers.PromptRunSnapshot.Capture(_enhancement.GetPrompts(), resolvePendingPromptOverride());
+        var startPrompts = Helpers.PromptRunSnapshot.Capture(_enhancement.GetPrompts(), resolvePendingPromptOverride(), detected.NoEnhancement,
+            imagesOff: !_enhancement.ImageGenerationOn);
         var (resolvedStartPrompt, resolvedStartPromptSource) = startPrompts.Resolve(
             triggerFired: false,
             triggerPrompt: null,
-            appModePrompt: startPrompts.FindById(appMode?.LinkedEnhancementId));
+            appModePrompt: startPrompts.FindById(detected.NoEnhancement ? null : appMode?.LinkedEnhancementId));
         var (startPrompt, startPromptSource) = Helpers.TranscriptionLanguageResolver.ForRecognition(
             resolvedStartPrompt, resolvedStartPromptSource, _enhancement.IsEnabled);
         // The GLOBAL language is read HERE too, so the resolved value is concrete. Leaving
@@ -3895,19 +3916,14 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // Determine which model to use: App Mode override takes priority over settings.
         // The stop path reads the published SNAPSHOT rather than asking the registry to re-read
         // Settings, so preparation and transcription cannot diverge (see _recordingModelSnapshot).
-        var rule = new Helpers.RecordingRule(
-            Known: detection.Known || noAppByDesign,
-            AppMode: appMode,
-            Model: RuleModel(appMode),
-            Language: startLanguage,
-            LanguageSource: startLanguageSource,
-            AnyLocalRuleAtStart: anyLocalRuleAtStart);
+        var rule = detected with { Language = startLanguage, LanguageSource = startLanguageSource };
         // TRN-118: written before the model load, so a failed load still leaves the stop this recording's rule.
         if (ruleBox != null)
             ruleBox.Value = rule;
         var selectedModel = rule.Model
             ?? _settings.GetString(AppDefaults.SelectedModelName, AppDefaults.DefaultWhisperModel);
         var isCloudModel = Models.CloudModels.IsCloudModel(selectedModel);
+        PublishRecordingLanguageLabel(startupCts, startupToken, selectedModel, startLanguage);
 
         // For local models: always call EnsureModelLoadedAsync so the correct model is loaded.
         // LoadModelAsync already short-circuits when the same path is already loaded (idempotent),
@@ -4246,6 +4262,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         var deliveredViaImage = false;
         // REL-68: what this run made of its take; heard stays null for a run that never judged it (cancelled, too short).
         TakeHeard? heard = null;
+        string? usedLanguage = null; // LNG-5
         var rewrite = TakeRewrite.NotRun;
         var pasted = TakePaste.No;
         var unconfirmed = false;
@@ -4365,7 +4382,12 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // (Codex plan review round 2 + diff review). The `??` is a defensive floor only — a
             // retry context persisted by an older build can carry null.
             var languageOverride = retry != null ? retry.LanguageOverride : _recordingLanguageOverride;
-            var linkedEnhancementId = retry != null ? retry.LinkedEnhancementId
+            var noEnhancement = retry?.NoEnhancement ?? rule?.NoEnhancement
+                ?? Helpers.AppRuleModelGuard.NoEnhancement(known: false, mode: null, _appModeManager.SnapshotConfigs());
+            if (noEnhancement)
+                Logger.Information("App Mode: no text enhancement for this dictation (APM-7)");
+            var linkedEnhancementId = noEnhancement ? null
+                : retry != null ? retry.LinkedEnhancementId
                 : string.IsNullOrEmpty(appModeConfig?.LinkedEnhancementId) ? null : appModeConfig.LinkedEnhancementId;
 
             // Push-to-talk mode drives send-enter-after-paste (and redo contexts). A
@@ -4468,7 +4490,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                     _standingCapture.NotifyRecordingWasDigitallySilent();
 
                 var blockedContext = TranscriptionRetryContext.Build(
-                    recordingPath, modelOverride, languageOverride, linkedEnhancementId,
+                    recordingPath, modelOverride, languageOverride, linkedEnhancementId, noEnhancement,
                     hotkeyOverride, _targetWindowHandle, PasteTarget?.Pid ?? 0, wasPushToTalk,
                     consumedRetry: retry, armFromNoSpeechBlock: true);
                 // Publish the candidate BEFORE any observable callback (Codex diff
@@ -4517,7 +4539,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // a Retry from the ordinary block does, instead of re-running a gate that already said
             // no and, on a Whisper/cloud pick in the picker, blocking a second time.
             retryCandidate = TranscriptionRetryContext.Build(
-                recordingPath, modelOverride, languageOverride, linkedEnhancementId,
+                recordingPath, modelOverride, languageOverride, linkedEnhancementId, noEnhancement,
                 hotkeyOverride, _targetWindowHandle, PasteTarget?.Pid ?? 0, wasPushToTalk,
                 consumedRetry: retry, armFromNoSpeechBlock: noSpeechDeferredToEngine);
 
@@ -4635,16 +4657,11 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // the hotkey/retry override all read it, so a settings edit mid-transcription
             // (which rebuilds the cache and can mutate cached prompt objects) can't make
             // them disagree. EnhancementViewModel mutates cached objects → deep clone.
-            var promptRun = Helpers.PromptRunSnapshot.Capture(_enhancement.GetPrompts(), hotkeyOverride);
+            var promptRun = Helpers.PromptRunSnapshot.Capture(_enhancement.GetPrompts(), hotkeyOverride, noEnhancement,
+                imagesOff: !_enhancement.ImageGenerationOn);
             hotkeyOverride = promptRun.HotkeyOverride; // all downstream uses the frozen clone
             var hintTerms = Helpers.HintTermComposition.Compose(vocabContext.Terms, promptRun.Candidates);
             var imageGateTerms = Helpers.HintTermComposition.Compose(vocabContext.Terms, promptRun.Candidates, withYielding: false);
-            // The tokenizer vocab stamp is now inert on every shipped path — no transport
-            // budgets a Whisper prompt since TRN-11 — but FromTerms still requires one and
-            // Deepgram/ElevenLabs read Terms directly, so the default stamp is passed
-            // rather than the signature changed. Removing the parameter would reach into
-            // WhisperPromptTokenizer and its golden-pinned rank files, which is a
-            // deletion, not this fix.
             var transcriptionHints = Models.TranscriptionHints.FromTerms(hintTerms);
             // The exact terms a GENERATIVE recognizer could echo back (PRM-4). Captured
             // from the RESOLVED transcriber's transport, never a later registry lookup.
@@ -4684,14 +4701,17 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 lostChunks = decode.LostChunks;
                 return decode.Text;
             }
+            var languageListener = Helpers.UsedLanguage.Listen(); // LNG-5
             string rawText = await Helpers.OperationTiming.TimeTranscriptionAsync(attemptModel, recordingPath,
                 () => Services.Transcription.TranscriptionConnectRetry.ExecuteAsync(
                     token => noSpeechDeferredToEngine && transcriber is Services.Transcription.INoSpeechAwareTranscriber aware
                         ? aware.TranscribeSuspectedNoSpeechAsync(recordingPath, language, transcriptionHints, token)
                         : transcriber is Services.Transcription.IDecodeLossReportingTranscriber reporting
                             ? DecodeNotingLossAsync(reporting, token)
-                            : decodeProgress != null && transcriber is Services.Transcription.IProgressReportingTranscriber stepped
-                            ? stepped.TranscribeAsync(recordingPath, language, transcriptionHints, diarize: false, modelName: null, decodeProgress, token)
+                            // TRN-125: another job may have loaded its own model since this one was prepared.
+                            : transcriber is Services.Transcription.IProgressReportingTranscriber stepped
+                            ? _localModels.TranscribePreparedAsync(attemptModel, language, t => stepped.TranscribeAsync(
+                                recordingPath, language, transcriptionHints, diarize: false, attemptModel, decodeProgress, t), token)
                             : transcriber.TranscribeAsync(recordingPath, language, transcriptionHints, diarize: false, token),
                     onRetrying: () =>
                     {
@@ -4700,6 +4720,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                     },
                     ct),
                 ct);
+            ct.ThrowIfCancellationRequested(); // TRN-130: a cancel that lands after the decode ended still drops its text
+            usedLanguage = Helpers.UsedLanguage.Describe(attemptModel, requestedLanguage, languageListener.Detected);
 
             // RAW recognizer output, before the text pipeline — the request-side trace
             // entries (prompt/keyterms) get their return leg here. Carries the
@@ -4756,7 +4778,16 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // to a German recording on the default engine (self-review, correctness lens). The
             // history row keeps recording the effective value; the filler gate wants the intent.
             Logger.Information("Transcription received ({Length} chars)", rawText.Length);
-            var text = _textPipeline.Run(rawText, requestedLanguage);
+            var changes = new Helpers.TextChanges(rawText); // ENH-55
+            // DCT-14: with a lost chunk this is not the whole dictation.
+            var (text, isSnippet) = _textPipeline.RunDictation(rawText, requestedLanguage, changes, wholeDictation:
+                Helpers.SnippetMatch.IsWholeDictation(lostChunks, noSpeechDeferredToEngine, Helpers.OperationTiming.TryReadWavSeconds(recordingPath)));
+            if (isSnippet)
+            {
+                // Without a prompt to choose from, no AI step below can run on the saved text.
+                promptRun = Helpers.PromptRunSnapshot.Capture([], null, noEnhancement: true);
+                (hotkeyOverride, linkedEnhancementId) = (null, null);
+            }
 
             // DELIBERATELY the plain whitespace check, NOT the content rule used above. The
             // difference is provenance, and it is the whole reason the two guards differ.
@@ -4945,6 +4976,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 HandleBlockedLikelyEcho();
                 return;
             }
+            if (isSnippet) Logger.Information("Snippet matched ({Length} chars)", text.Length);
 
             void HandleBlockedLikelyEcho()
             {
@@ -4958,7 +4990,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 // SkipEchoGate. No AI, clipboard, picker, or Enter runs either way.
                 if (echoRetryCandidate != null && File.Exists(echoRetryCandidate.WavPath))
                 {
-                    StatusText = "Possible prompt echo — Retry to transcribe anyway";
+                    StatusText = "Possibly misheard — Retry to transcribe anyway";
                     keepWavForRetry = true;
                     _wavLedger.Track(echoRetryCandidate.WavPath);
                     // The retry pill owns the message (ArmRetry captures StatusText
@@ -4969,7 +5001,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 }
                 else
                 {
-                    EmitMiniRecorderError("Possible prompt echo — nothing pasted", MiniRecorderTone.Warning);
+                    EmitMiniRecorderError("Possibly misheard — nothing pasted", MiniRecorderTone.Warning);
                 }
                 ResetHotkeyState?.Invoke();
             }
@@ -4981,6 +5013,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             if (detection.ShouldOverridePrompt && !string.IsNullOrWhiteSpace(detection.ProcessedText))
             {
                 text = detection.ProcessedText;
+                changes.Note(Helpers.TextChanges.TriggerWords, text);
                 Logger.Information("Prompt trigger detected; processedLength={Length} userTerm={Prompt}",
                     text.Length, Helpers.LogValueSanitizer.SingleLine(detection.OverridePrompt?.Title ?? "(unknown)"));
             }
@@ -4992,7 +5025,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 if (appModePrompt != null)
                     Logger.Information("App Mode linked enhancement: userTerm={Prompt}", Helpers.LogValueSanitizer.SingleLine(appModePrompt.Title));
                 else
-                    Logger.Warning("App Mode linked enhancement ID '{Id}' not found (prompt may have been deleted)",
+                    Logger.Warning("App Mode linked enhancement ID '{Id}' not usable (deleted, or image generation is off)",
                         linkedEnhancementId);
             }
 
@@ -5055,12 +5088,13 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             var imageRefused = false; // PRV-7: the words are delivered as a plain dictation, with the reason
             // Image generation flow — dispatches a BACKGROUND job (IMG-BG) and returns; the
             // pipeline goes Idle while the image generates, so recording stays available.
-            if (ImageGenerationFeature.IsEnabled && prompt?.IsImageGeneration == true &&
+            if (prompt?.IsImageGeneration == true &&
                 (_enhancement.IsEnabled || detection.ShouldOverridePrompt || hotkeyOverride != null || appModePrompt != null))
             {
                 var transcriptionModelNameForImage = attemptModel;
                 imageRefused = Helpers.LocalOnlyMode.IsOn(_settings);
-                var handledByImageBranch = !imageRefused && await TryRunImageGenerationAsync(
+                // IMG-43: read again, because the snapshot is older than the transcription.
+                var handledByImageBranch = !imageRefused && _enhancement.ImageGenerationOn && await TryRunImageGenerationAsync(
                     text, rawText, prompt, transcriptionModelNameForImage, language, wasPushToTalk, recordingSeconds, captureDevice, ct,
                     onDispatched: () =>
                     {
@@ -5070,6 +5104,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                         (heard, rewrite) = (lostChunks > 0 ? TakeHeard.Partly : TakeHeard.Yes, TakeRewrite.Image);
                     },
                     pairWithHeldWav: recordingPath);
+                if (handledByImageBranch && !deliveredViaImage) KeepSpokenImageWords(text, LastDictation); // UI-70: no job took them
                 if (handledByImageBranch) return;
                 imageRefused |= Helpers.LocalOnlyMode.IsOn(_settings); // PRV-7: switched on while the options dialog was open
                 // IMG-BG: the ONLY fall-through is a REFUSAL (a background image job is
@@ -5104,6 +5139,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // LAI-32: set when a built-in model's first-use check refused this dictation; the follow-up finishes it later.
             Services.AIEnhancement.LocalEngine.BuiltInModelWarmingUpException? firstUseWarming = null;
             IReadOnlyList<string>? enhancementTerms = null;
+            string? sentToModelLabel = null; // HIS-28: the model the text is handed to; stays null while nothing was sent
 
             // An image-generation intent must never be run as a text enhancement — the pure gate
             // reproduces MainViewModel's shouldEnhance and suppresses it for image intents (covers
@@ -5127,7 +5163,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 // used to depend on it: a late flip would rotate the handle mid-Enhancing and reject
                 // a stop press the user had already begun.
                 using var enhancementSkipCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                SetEnhancementSkipCts(enhancementSkipCts);
+                SetEnhancementSkipCts(enhancementSkipCts,
+                    skipPastes: retry?.KeepText != true && _targetWindowHandle != IntPtr.Zero);
                 RecordingState = RecordingState.Enhancing;
                 StatusText = "Enhancing...";
                 try
@@ -5141,12 +5178,15 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                     // skip aborts the fetch along with the enhancement it feeds.
                     var enhancementVocab = await _customVocabulary.GetVocabularyContextAsync(enhancementSkipCts.Token);
                     enhancementTerms = enhancementVocab.Terms;
+                    // HIS-28: with no await before the call, so a provider switched while the AI runs never renames the one that got the text.
+                    sentToModelLabel = GetEnhancementModelLabel(prompt);
                     enhancedText = await Helpers.SkippableRewrite.RunAsync(
                         token => _enhancement.EnhanceAsync(text, prompt, enhancementVocab.Terms, ct: token), enhancementSkipCts.Token);
                     // Defensive only: the service throws on an empty reply (ENH-57); a punctuation-only reply stays valid.
                     if (!string.IsNullOrWhiteSpace(enhancedText))
                     {
                         text = enhancedText;
+                        changes.Note(Helpers.TextChanges.AiRewrite(prompt?.Title), text);
                         Logger.Information("Transcription enhanced ({Length} chars)", enhancedText.Length);
                     }
                 }
@@ -5170,13 +5210,12 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 }
                 catch (Exception ex)
                 {
-                    // ENH-15 adds InvalidApiKeyFormatException, and this site is why it is not
+                    // ENH-15 adds InvalidApiKeyFormatException to IsNoise, and this site is why it is not
                     // optional: BEFORE the pre-send guard existed, a malformed stored key failed at
                     // SEND as HttpRequestException, which this list already covered. Introducing the
-                    // typed exception without adding it here would have REGRESSED the very incident
+                    // typed exception without adding it there would have REGRESSED the very incident
                     // the change fixes, into one Sentry event per utterance (Kimi diff review).
-                    if (ex is HttpRequestException or InvalidOperationException or TimeoutException
-                        or Helpers.InvalidApiKeyFormatException)
+                    if (Helpers.ProviderFailure.IsNoise(ex))
                         Logger.Warning("AI enhancement failed, using unenhanced text: {ErrorType}: {ErrorMessage}",
                             ex.GetType().Name, ex.Message);
                     else
@@ -5204,7 +5243,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 }
             }
 
-            LastDictation = Helpers.DictationText.Create(preEnhancementText, text);
+            _lastTranscriptionHistoryId = null; // this text has no row yet; the old id would let a delete clear it
+            LastDictation = Helpers.DictationText.Create(preEnhancementText, text) with { Changes = changes };
             LastTranscription = text;
             takeText = new(text, LastDictation, null);
             heard = lostChunks > 0 ? TakeHeard.Partly : TakeHeard.Yes;
@@ -5223,7 +5263,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             if (enterHold != Helpers.EnterHold.None)
                 Logger.Information("Enter-after-paste held: {EnterHold} (PST-26)", enterHold);
             var withholdPaste = Helpers.EnterAfterPaste.WithholdPaste(enhancementFailed, enhancementSkipped, prompt);
-            var textToPaste = Helpers.TrailingSpace.Append(text, appendSpace && !willSendEnter);
+            var textToPaste = Helpers.TrailingSpace.Append(text, appendSpace && !willSendEnter && !isSnippet);
 
             // Hide mini recorder BEFORE pasting so it doesn't interfere with focus
             IsMiniRecorderVisible = false;
@@ -5346,7 +5386,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                         DurationSeconds = recordingSeconds,
                         ModelName = modelName,
                         EnhancementModelName = enhancedText != null || enhancementFailed
-                            ? GetEnhancementModelLabel(prompt) : null,
+                            ? sentToModelLabel ?? GetEnhancementModelLabel(prompt) : null,
+                        MadeOnThisPc = Helpers.OnThisPcLabel.Prove(modelName, isRetry: retry != null, aiRan: shouldEnhance, sentToModelLabel),
                         Language = language,
                         ReferenceImagePath = referencePath,
                         CaptureDeviceName = captureDevice.Name,
@@ -5359,7 +5400,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
 
             // IMG-BG epoch fence: a PLAIN completion (no arm below) is a terminal presentation
             // too — an older pending image completion must not overwrite this dictation's
-            // "Done"/LastTranscription (Codex plan round 3).
+            // "Done" (Codex plan round 3).
             MarkTerminalPresentation();
             RecordingState = RecordingState.Idle;
             // Only claim success when the paste actually landed; on a declined paste
@@ -5434,6 +5475,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 // "Done" redo would otherwise clear the pill and hide the decline (PILL-3).
                 var (redoStatus, redoToneResolved) = ResolvePostPasteRedoPresentation(
                     pasteLanded, clipboardFallbackMessage, clipboardFallbackTone);
+                if (pasteLanded)
+                    (redoStatus, redoToneResolved) = Helpers.ChangedNumbers.Mark(
+                        (redoStatus, redoToneResolved), prompt, preEnhancementText, enhancedText);
                 StatusText = redoStatus;
                 ArmRedo(new RedoContext(
                     RawText: preEnhancementText,
@@ -5651,8 +5695,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // because they all flow through this finally.
             ReleaseCapturedFocusedElement(CapturedFocusOwner.Recording);
             // REL-68: after the disposition, which decides whether this take is still there.
-            var report = heard is { } verdict ? new LastTakeReport(verdict, rewrite, pasted) : null;
-            if (report != null) LastTake = report;
+            var report = heard is { } verdict ? new LastTakeReport(verdict, rewrite, pasted, usedLanguage) : null;
+            if (report != null && !deliveredViaImage) LastTake = report; // UI-70: an image leaves Home's text, so its facts stay too
             _redoRetry.SettleTake(new(recordingPath, (deliveredRecording != null && !withheld) || deliveredViaImage, report, takeText));
         }
         // C3: the single-flight lease releases via `using var` at method-end (outer scope) —
@@ -5799,11 +5843,9 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// Ensure the selected LOCAL model is downloaded and loaded — Whisper or Parakeet; the runtime
     /// seam decides which engine, this method never does. Supports cancellation
     /// and reports download progress via events.
-    /// When <paramref name="modelNameOverride"/> is provided, loads that specific model
-    /// instead of reading from settings (used by App Mode).
     /// </summary>
     private async Task EnsureModelLoadedAsync(
-        CancellationToken ct, string? modelNameOverride = null, string? languageOverride = null)
+        CancellationToken ct, string modelName, string? languageOverride = null)
     {
         // Canonicalized ONCE at the top: settings and App Mode overrides carry whichever Parakeet
         // bundle spelling was current when written (TRN-29 flip), and everything below — the
@@ -5811,9 +5853,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // catalog `.First()` — must see the active row's name. Without this, the repair path
         // threw "Sequence contains no matching element" on an upgrader's un-rewritten selection
         // and the user saw "Recording failed" with no in-app route back (self-review, config lens).
-        var selectedName = Models.ParakeetCatalog.CanonicalName(
-            modelNameOverride
-            ?? _settings.GetString(AppDefaults.SelectedModelName, AppDefaults.DefaultWhisperModel))!;
+        var selectedName = Models.ParakeetCatalog.CanonicalName(modelName)!;
 
         // The language this attempt will recognise with — resolved before preparing so the model
         // loads with it and TranscribeAsync doesn't trigger a second 2-8s rebuild (PRM-5).
@@ -5841,7 +5881,6 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
 
         if (outcome == Services.Transcription.PrepareOutcome.Loaded)
         {
-            IsModelLoaded = true;
             return;
         }
 
@@ -5881,17 +5920,11 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             var modelInfo = Models.PredefinedModels.Models
                 .First(m => string.Equals(m.Name, selectedName, StringComparison.OrdinalIgnoreCase));
 
-            IsDownloadingModel = true;
-            DownloadModelName = modelInfo.DisplayName;
             SetPreflightStatus($"Downloading {modelInfo.DisplayName}...");
 
             // Inline on the download thread, so a member fraction cannot queue behind the install's 1.0; the pill marshals itself.
             var displayName = modelInfo.DisplayName;
-            var progress = new SynchronousProgress<double>(p =>
-            {
-                DownloadProgress = p;
-                DownloadProgressUpdated?.Invoke(p, displayName);
-            });
+            var progress = new SynchronousProgress<double>(p => DownloadProgressUpdated?.Invoke(p, displayName));
 
             // The download is registered with the other callers downloading this model (Express
             // setup, the Models page), and the pill shows the shared progress: when one of them is
@@ -5911,9 +5944,11 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 try { cardCancel.Cancel(); }
                 catch (ObjectDisposedException) { }   // the download ended as Cancel was pressed
             });
-            using var running = downloads.Listen(modelInfo.Name, progress.Report);
+            var download = ++_modelDownload;
+            IsDownloadingModel = true;
             try
             {
+                using var running = downloads.Listen(modelInfo.Name, progress.Report);
                 try
                 {
                     await _modelDownloader.DownloadModelAsync(modelInfo, new SynchronousProgress<double>(relay.Report), cardCancel.Token);
@@ -5929,17 +5964,13 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                     throw new Services.Transcription.SpeechModelNotReadyException(
                         Services.Transcription.SpeechModelNotReadyReason.DownloadFailed, ex);
                 }
-                // Only persist model name if this is a user-initiated download, not an App Mode override
-                if (modelNameOverride == null)
-                {
-                    _settings.SetString(AppDefaults.SelectedModelName, modelInfo.Name);
-                    App.Services.GetRequiredService<ModelManagementViewModel>().SelectedModelName = modelInfo.Name;
-                }
             }
             finally
             {
-                IsDownloadingModel = false;
-                DownloadModelName = "";
+                if (download == _modelDownload)
+                {
+                    IsDownloadingModel = false;
+                }
             }
         }
 
@@ -5974,7 +6005,6 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             throw new Services.Transcription.SpeechModelNotReadyException(
                 Services.Transcription.SpeechModelNotReadyReason.NotLoadedAfterDownload);
         }
-        IsModelLoaded = true;
     }
 
     /// <param name="captureSessionId">The recorder session this recording is watching, or 0 when
@@ -6302,6 +6332,8 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // PRV-7: checked again after the dialog, so the words are still delivered as a plain dictation.
         if (Helpers.LocalOnlyMode.IsOn(_settings))
             return false;
+        if (!_enhancement.ImageGenerationOn) // IMG-43: the same, as a redo does
+            return false;
 
         // Reserve the slot — the options dialog may have sat open while another entry point
         // (tray / History) started a job, so this can still lose after the entry check above.
@@ -6364,6 +6396,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 ReferenceLease: referenceLease,
                 PairWithHeldWav: pairWithHeldWav,
                 DurationSeconds: recordingSeconds,
+                IsSpoken: true,
                 CaptureDevice: captureDevice);
 
             // Pipeline exit state BEFORE Start (Codex diff review round 2): a PRE-CANCELLED
@@ -6386,6 +6419,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
             // nothing stranded). After a successful Start the job body owns them instead.
             reservation.Dispose();
             referenceLease?.Dispose();
+            KeepSpokenImageWords(text, LastDictation); // UI-70: a Stop before the job starts writes no row either
             throw;
         }
 
@@ -6520,7 +6554,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// composer then widened internal exception text to ~78 composed units).</para>
     /// </summary>
     internal static ProviderPillText ProviderPillSafeText(
-        Exception ex, string unauthorizedMessage, string? quotaMessage = null)
+        Exception ex, string unauthorizedMessage, string? quotaMessage = null, string? filterMessage = null)
     {
         // 0. REL-22: a 401 the provider labelled as credit exhaustion in a STRUCTURED field. Must
         //    precede branch 1, which would otherwise call a valid key invalid (ElevenLabs answers an
@@ -6563,19 +6597,15 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         if (ex is HttpRequestException { HttpRequestError: HttpRequestError.ConfigurationLimitExceeded })
             return new ProviderPillText("Response too large", DefaultPillMaxCodeUnits);
 
-        // REL-64: the framework's transport text ("No such host is known. (host:443)") is not pill copy.
-        if (ex is HttpRequestException
-            {
-                HttpRequestError: HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError
-                    or HttpRequestError.SecureConnectionError or HttpRequestError.ProxyTunnelError,
-            })
-            return new ProviderPillText(UnreachableProviderMessage, DefaultPillMaxCodeUnits);
+        if (ex is Services.Http.NetworkFilterException filtered) // NET-16
+            return new ProviderPillText(filterMessage ?? filtered.PillMessage, DefaultPillMaxCodeUnits);
 
         // 4. Statusless failures keep today's message. NOT because "no status means no response" —
         //    that would be false, e.g. GeminiImageClient derives a statusless throw from a SUCCESSFUL
         //    response's finish reason (Codex diff review round 3, 2026-07-26). It is simply that these
         //    messages are app- or SDK-authored rather than a server-supplied status line, so this
         //    branch preserves existing behaviour instead of neutralising it — at the app cap.
+        //    REL-64: an unreachable host is the exception; UserFacingMessage gives it app copy.
         return new ProviderPillText(
             Helpers.ProviderApiException.UserFacingMessage(ex), DefaultPillMaxCodeUnits);
     }
@@ -6612,9 +6642,6 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// this number only decides how much text is OFFERED to the layout.
     /// </summary>
     internal const int ProviderMessageMaxCodeUnits = 110;
-
-    /// <summary>REL-64 the pill reason when a provider's host cannot be reached; fits the 26-unit fallback reason budget.</summary>
-    internal const string UnreachableProviderMessage = "Can't reach AI provider";
 
     // The four pill surfaces. Each owns its own 401 copy (which screen holds THAT key) and its own
     // formatting, because only three of them render the string directly.
@@ -6653,7 +6680,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         // precedent: this composer prepends "{k} of {n} generated — " (~19 units), so the
         // long "…— check AI Enhancement" form would have its actionable half truncated
         // away at the 55-unit app budget.
-        var sel = ProviderPillSafeText(ex, "Invalid API key", OutOfCreditsMessageShort);
+        var sel = ProviderPillSafeText(ex, "Invalid API key", OutOfCreditsMessageShort, Services.Http.NetworkFilterException.ShortMessage);
         return TruncateForMiniRecorder(
             $"{completed} of {total} generated — {sel.Text}", "Image generation failed", sel.MaxCodeUnits);
     }
@@ -6669,22 +6696,16 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         IReadOnlyList<ReferenceImageSelection>? RearmSelections, string? Thinking = null, string? Format = null);
 
     /// <summary>A composed terminal presentation, ready to materialize into
-    /// <see cref="PendingImageCompletion"/> — status, tone, History assignment,
-    /// LastTranscription carry, and the COMPLETE redo context.</summary>
+    /// <see cref="PendingImageCompletion"/> — status, tone and the COMPLETE redo context.</summary>
     internal sealed record BatchCompletionComposition(
-        string StatusText, MiniRecorderTone Tone,
-        int? HistoryId, bool AssignHistoryIdUnconditionally,
-        string? LastTranscriptionText, RedoContext RedoContext);
+        string StatusText, MiniRecorderTone Tone, RedoContext RedoContext);
 
     /// <summary>
     /// The post-side-effect composer (IMG-3): runs AFTER the terminal action's side
-    /// effects (paste / failed-marker write), so the marker row's id can feed the
-    /// composition without circularity. Pure — the full output matrix is gate-test
+    /// effects (paste / failed-marker write). Pure — the full output matrix is gate-test
     /// pinned. Rules: status/tone per stop reason (paste-derived at N=1;
     /// <c>ImageBatchPolicy</c> app copy otherwise; provider text only through
-    /// <see cref="ComposeBatchImageFailureStatus"/>); HistoryId = marker id else last
-    /// committed (Completed assigns UNCONDITIONALLY — success clears a stale id even
-    /// when null, today's rule); LastTranscription only on Completed or a Local only refusal; the redo context
+    /// <see cref="ComposeBatchImageFailureStatus"/>); the redo context
     /// always carries the batch count. References: PROVIDER failures take the marker
     /// step's re-arm VERBATIM including null (authoritative fail-closed sanitation, no
     /// fallback — see the inline rule); non-provider stops fall back
@@ -6702,7 +6723,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         string? transcriptionLanguage,
         bool wasPushToTalk, bool isNewGeneration,
         LastCommittedItem? lastCommitted, Exception? failure,
-        int? failedMarkerRowId, IReadOnlyList<ReferenceImageSelection>? failedMarkerRearm,
+        IReadOnlyList<ReferenceImageSelection>? failedMarkerRearm,
         IReadOnlyList<ReferenceImageSelection>? terminalPersistRearm,
         (string Status, MiniRecorderTone Tone)? copyDerived)
     {
@@ -6730,8 +6751,6 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
 
         var isCompleted = reason == Helpers.ImageBatchRunner.BatchStop.Completed;
         var isProviderFailure = reason == Helpers.ImageBatchRunner.BatchStop.ProviderFailure;
-        // PRV-7: Local only also refuses the image redo, so the words go to Home, with their own row id (HIS-22).
-        var publishesText = isCompleted || failure is Helpers.LocalOnlyException;
         // Provider failures take the marker step's re-arm AS-IS — fully authoritative,
         // INCLUDING null (Codex diff r2+r3; today's single-image rule verbatim): null can
         // mean "every reference was dead/dropped by sanitation", and NO fallback is safe —
@@ -6747,11 +6766,6 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         return new BatchCompletionComposition(
             StatusText: status,
             Tone: tone,
-            HistoryId: isProviderFailure
-                ? failedMarkerRowId ?? lastCommitted?.HistoryId
-                : lastCommitted?.HistoryId,
-            AssignHistoryIdUnconditionally: publishesText,
-            LastTranscriptionText: publishesText ? text : null,
             RedoContext: new RedoContext(
                 RawText: text,
                 EnhancedText: isCompleted ? Models.Entities.TranscriptionRecord.ImageGeneratedMarker : null,
@@ -6785,7 +6799,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
     /// ("Invalid API key — check AI Enha… — pasted transcription").</para>
     /// </summary>
     internal static ProviderPillText ProviderPillReasonForEnhancementFallback(Exception ex)
-        => ProviderPillSafeText(ex, "Invalid API key", OutOfCreditsMessageShort);
+        => ProviderPillSafeText(ex, "Invalid API key", OutOfCreditsMessageShort, Services.Http.NetworkFilterException.ShortMessage);
 
     /// <summary>
     /// LAI-17 (owner, 2026-10-18): the tone of an enhancement-fallback redo pill. A reply the app
@@ -6946,6 +6960,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
                 : "Provider rejected the request",
         HttpRequestException { HttpRequestError: HttpRequestError.ConfigurationLimitExceeded }
             => "Response too large",
+        Services.Http.NetworkFilterException filtered => filtered.PillMessage, // NET-16
         HttpRequestException => "Network error — check your connection",
         TimeoutException => "Transcription timed out",
         // InvalidOperationException was "API error" until the 2026-07-25 copy review: jargon,
@@ -7006,6 +7021,22 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         }
     }
 
+    /// <summary>UI-63: at start the last transcription is only in History; loads it unless a dictation finished first.</summary>
+    public async Task LoadLastTranscriptionAsync()
+    {
+        try
+        {
+            var text = await Task.Run(() => Helpers.LastTranscriptionFromHistory.ReadAsync(_historyService, _settings, _textPipeline));
+            if (text is null || !string.IsNullOrEmpty(LastTranscription)) return;
+            (LastDictation, LastTranscription, _lastTranscriptionHistoryId) = (text.Dictation, text.Transcription, text.HistoryId);
+            await SyncLastTranscriptionWithHistoryAsync(); // the row may have been deleted meanwhile
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning(ex, "Failed to load the last transcription from history");
+        }
+    }
+
     public async Task SyncLastTranscriptionWithHistoryAsync()
     {
         var historyId = _lastTranscriptionHistoryId;
@@ -7015,7 +7046,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         try
         {
             var existing = await _historyService.GetByIdAsync(historyId.Value);
-            if (existing != null)
+            if (existing != null || _lastTranscriptionHistoryId != historyId) // a newer text took over during the read
                 return;
 
             _lastTranscriptionHistoryId = null;
@@ -7038,6 +7069,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         set
         {
             LastTake = null; // REL-68: a redo's text is not the last take's
+            _lastTranscriptionHistoryId = null; // its own row comes later
             LastTranscription = value;
         }
     }
@@ -7075,7 +7107,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         _wavLedger.Track(take.Id);
         // Not ArmRetry: that would mark a terminal presentation, and an older take must not hold back a newer image.
         _redoCoordinator.ArmRetry(take.Context, take.Tone, take.PillText, restored: true);
-        if (withText && LastTake != null) // null: a redo or an image put its own text on Home since
+        if (withText && LastTake != null) // null: a redo or spoken image words took Home since
         {
             if (take.Text is { } text)
             {
@@ -7096,6 +7128,7 @@ public partial class MainViewModel : ObservableObject, IRedoRetryHost
         => PasteWithOptionalEnterAsync(textToPaste, willSendEnter, targetWindow, focusedElement, fallbackFocusedElement);
     Task<bool> IRedoRetryHost.SetClipboardForPasteAsync(string text) => _clipboard.SetClipboardForPasteAsync(text);
     void IRedoRetryHost.RequestImageJobRefusalNotice() => RequestImageJobRefusalNotice();
+    void IRedoRetryHost.ShowPipelineNotice(string message) => PipelineNoticeRequested?.Invoke(message);
     bool IRedoRetryHost.GateImageModelOrRefuse(Helpers.ImageModelResolution resolution, AIProvider provider,
         Services.AIEnhancement.ImageGenerationJobService.JobReservation reservation)
         => GateImageModelOrRefuse(resolution, provider, reservation);

@@ -59,6 +59,9 @@ public static class AppDefaults
     public const string RecordingDeviceId = "recordingDeviceId";
     public const string RecordingDeviceName = "recordingDeviceName";
 
+    // HIS-8: History's preview beside the list; NOT in Defaults (absent = below), so a backup never carries this machine's layout.
+    public const string HistorySideBySide = "historySideBySide";
+
     /// <summary>
     /// AUD-6: keep a standing microphone capture running (RAM-only ring, nothing persisted
     /// before the hotkey) so recording starts the instant the hotkey is pressed. Default ON
@@ -126,6 +129,7 @@ public static class AppDefaults
     public const string PasteLastHotkeyModifier = "pasteLastHotkeyModifier";
     public const string RedoLastHotkeyModifier = "redoLastHotkeyModifier";
     public const string GenerateImageHotkeyModifier = "generateImageHotkeyModifier";
+    public const string SwitchLanguageHotkeyModifier = "switchLanguageHotkeyModifier";
 
     // Model
     public const string SelectedModelName = "selectedModelName";
@@ -547,6 +551,8 @@ public static class AppDefaults
     public const string AiEnhancementEnabled = "aiEnhancementEnabled";
     /// <summary>PRV-7: refuses cloud speech, cloud AI, images and a Local server on another computer (<see cref="LocalOnlyMode"/>).</summary>
     public const string LocalOnly = "localOnly";
+    /// <summary>IMG-43: shows image generation; stored at the first start, read only through <see cref="VoiceWink.Services.AIEnhancement.ImageGenerationFeature"/>.</summary>
+    public const string ImageGenerationEnabled = "imageGenerationEnabled";
     public const string AiProvider = "aiProvider";
     public const string AiImageProvider = "aiImageProvider";
     public const string AiModelPrefix = "aiModel_";
@@ -650,6 +656,7 @@ public static class AppDefaults
         [PasteLastHotkeyModifier] = "",
         [RedoLastHotkeyModifier] = "",
         [GenerateImageHotkeyModifier] = "",
+        [SwitchLanguageHotkeyModifier] = "",
         [FillerWords] = DefaultFillerWords,
         [SelectedModelName] = DefaultWhisperModel,
         [IsDiarizationEnabled] = false,
@@ -673,6 +680,7 @@ public static class AppDefaults
         [BuiltInThinkingEnabled] = false,
         [AiEnhancementEnabled] = false,
         [LocalOnly] = false,
+        [ImageGenerationEnabled] = true, // undecided reads as on; a new install stores off at its first start
         [AiProvider] = "OpenAI",
         [AiImageProvider] = "OpenAI",
         [LastActivePromptId] = "",

@@ -15,7 +15,7 @@ public enum SpeechModelNotReadyReason
     /// <summary>Its on-demand download failed on the network or the model source (TRN-118.1).</summary>
     DownloadFailed,
 
-    /// <summary>Another model was loaded between a file job's prepare and its decode (TRN-118).</summary>
+    /// <summary>Another model was loaded between a job's prepare and its decode (TRN-118, TRN-125).</summary>
     ModelChanged,
 }
 
@@ -33,7 +33,7 @@ public sealed class SpeechModelNotReadyException : InvalidOperationException
         {
             SpeechModelNotReadyReason.DownloadCancelled => DownloadCancelledMessage,
             SpeechModelNotReadyReason.AppRuleUnknown => AppRuleUnknownMessage,
-            SpeechModelNotReadyReason.DownloadFailed => DownloadFailedMessage,
+            SpeechModelNotReadyReason.DownloadFailed => (inner as Http.NetworkFilterException)?.ModelDownloadPillMessage ?? DownloadFailedMessage,
             SpeechModelNotReadyReason.ModelChanged => ModelChangedMessage,
             _ => NotLoadedMessage,
         }, inner)

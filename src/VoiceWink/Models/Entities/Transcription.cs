@@ -96,6 +96,9 @@ public class TranscriptionRecord
     /// <summary>HIS-11: that microphone's <c>CaptureDeviceTag</c> (the logs' <c>dev=</c> value); null when unknown or nothing was recorded.</summary>
     public string? CaptureDeviceTag { get; set; }
 
+    /// <summary>HIS-28: true when making this entry sent nothing anywhere (<c>OnThisPcLabel.Prove</c>); null when that is not proven, older rows included.</summary>
+    public bool? MadeOnThisPc { get; set; }
+
     /// <summary>Sentinel EnhancedText value for successful image generations.</summary>
     public const string ImageGeneratedMarker = "[Image generated]";
     /// <summary>Sentinel EnhancedText value for failed image generations.</summary>

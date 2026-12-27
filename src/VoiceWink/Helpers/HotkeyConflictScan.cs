@@ -1,12 +1,13 @@
 namespace VoiceWink.Helpers;
 
-/// <summary>The four hotkey roles the app binds. Adding one here is what forces every surface to see it.</summary>
+/// <summary>The five hotkey roles the app binds. Adding one here is what forces every surface to see it.</summary>
 internal enum HotkeyRole
 {
     Recording,
     PasteLast,
     RedoLast,
     GenerateImage,
+    SwitchLanguage,
 }
 
 /// <summary>One prompt's hotkey, as a conflict scan needs to see it.</summary>
@@ -47,7 +48,7 @@ internal readonly record struct HotkeyCollision(
 ///
 /// <para>So the lists are gone. A surface no longer has one — it asks here. A screen cannot hold an
 /// incomplete enumeration of roles if it holds no enumeration, and <c>HotkeyConflictScanTests</c>
-/// asserts every <see cref="HotkeyRole"/> member is reachable, so adding a fifth role fails a test
+/// asserts every <see cref="HotkeyRole"/> member is reachable, so adding a sixth role fails a test
 /// rather than silently going unchecked on three screens.</para>
 ///
 /// <para><b>Which predicate applies where is deliberate and was itself a Blocker</b> (round 1):
@@ -68,6 +69,7 @@ internal static class HotkeyConflictScan
         HotkeyRole.PasteLast => AppDefaults.PasteLastHotkeyModifier,
         HotkeyRole.RedoLast => AppDefaults.RedoLastHotkeyModifier,
         HotkeyRole.GenerateImage => AppDefaults.GenerateImageHotkeyModifier,
+        HotkeyRole.SwitchLanguage => AppDefaults.SwitchLanguageHotkeyModifier,
         _ => throw new ArgumentOutOfRangeException(nameof(role), role, "Unmapped hotkey role"),
     };
 
@@ -78,6 +80,7 @@ internal static class HotkeyConflictScan
         HotkeyRole.PasteLast => "your paste-last hotkey",
         HotkeyRole.RedoLast => "your redo-last hotkey",
         HotkeyRole.GenerateImage => "your generate-image hotkey",
+        HotkeyRole.SwitchLanguage => "your switch-language hotkey",
         _ => throw new ArgumentOutOfRangeException(nameof(role), role, "Unnamed hotkey role"),
     };
 
@@ -142,7 +145,7 @@ internal static class HotkeyConflictScan
 /// Every hotkey currently bound, as one value. The input to <see cref="HotkeyConflictScan"/>.
 /// </summary>
 /// <remarks>
-/// Roles are held in a map keyed by the enum rather than four named fields, so enumeration is
+/// Roles are held in a map keyed by the enum rather than five named fields, so enumeration is
 /// STRUCTURAL: <see cref="AllRoles"/> comes from the enum itself and a new role cannot be missed by
 /// a scan loop. That is the property the four hand-written lists this replaces did not have.
 /// </remarks>
@@ -166,7 +169,7 @@ internal sealed class HotkeyBindingSnapshot
     /// <summary>The binding for a role, or null when unbound.</summary>
     public string? this[HotkeyRole role] => _roles.TryGetValue(role, out var value) ? value : null;
 
-    /// <summary>Build from a settings reader — the one place the four keys are read together.</summary>
+    /// <summary>Build from a settings reader — the one place the five keys are read together.</summary>
     public static HotkeyBindingSnapshot FromSettings(
         Func<string, string, string> getString,
         IReadOnlyList<PromptHotkey>? prompts = null)

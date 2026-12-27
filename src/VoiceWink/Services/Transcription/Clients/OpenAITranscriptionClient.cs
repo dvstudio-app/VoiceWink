@@ -19,7 +19,7 @@ namespace VoiceWink.Services.Transcription.Clients;
 public sealed class OpenAITranscriptionClient : ITranscriptionService
 {
     private static ILogger Logger => Log.ForContext<OpenAITranscriptionClient>();
-    private const string BaseUrl = "https://api.openai.com/v1/audio/transcriptions";
+    internal const string BaseUrl = "https://api.openai.com/v1/audio/transcriptions";
 
     private readonly HttpClient _http;
     private readonly string _apiKey;
@@ -37,11 +37,6 @@ public sealed class OpenAITranscriptionClient : ITranscriptionService
         Helpers.OpenAITranscriptionParameters.SupportsKeywords(_model)
             ? HintTransportKind.StructuredKeywords
             : HintTransportKind.None;
-
-    /// <summary>Stays null: <c>keywords[]</c> is a discrete field with its own budget, so nothing
-    /// here is sized with the Whisper tokenizer. Stamping a Whisper vocabulary for this client
-    /// would be meaningless, not merely unused.</summary>
-    public string? GenerativeModelId => null;
 
     public OpenAITranscriptionClient(HttpClient http, string apiKey, string model = "gpt-transcribe")
     {

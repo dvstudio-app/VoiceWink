@@ -10,8 +10,8 @@ namespace VoiceWink.Helpers;
 /// <list type="bullet">
 /// <item><c>EffectiveTranscriptionLanguage</c> — English-only weights cannot honour a pinned
 /// language, and running them with one is wrong OUTPUT, not a missing dialog;</item>
-/// <item><c>WhisperPromptTokenizer.VocabFor</c> — the <c>.en</c> family uses a different rank table
-/// (gpt2 vs multilingual), and the two produce different token counts for the same text;</item>
+/// <item><c>ModelLanguageSupport</c> — English-only weights must never be offered as able to
+/// recognise another language;</item>
 /// <item>whoever restores an <c>.en</c> row. Deleting the rule would make that restoration silently
 /// wrong in both of the above, which is why it is kept rather than removed with the rows.</item>
 /// </list>

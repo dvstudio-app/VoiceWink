@@ -9,10 +9,7 @@ namespace VoiceWink.Services.Maintenance;
 /// registry of <see cref="IMaintenanceStatusSource"/> instances that
 /// aggregates their reports on demand.
 ///
-/// <para>Registered as a singleton in DI (<c>App.xaml.cs</c>). Subsystems
-/// that want to contribute blocker state inject <see cref="IMaintenanceGate"/>
-/// and call <see cref="Register"/> from their constructor, typically
-/// holding the returned handle for the app lifetime.</para>
+/// <para>Registered as a singleton in DI (<c>App.xaml.cs</c>); <see cref="MaintenanceSourcesWiring"/> registers the sources.</para>
 /// </summary>
 internal sealed class MaintenanceGate : IMaintenanceGate
 {

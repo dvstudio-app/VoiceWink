@@ -283,6 +283,9 @@ public sealed class SettingsService : IDisposable, ISettingsAccess
     /// </summary>
     public bool IsPersistenceSuppressed => Volatile.Read(ref _persistenceSuppressed) != 0;
 
+    /// <summary>SET-8: true while the settings file is protected because it could not be read, so no change is saved.</summary>
+    public bool IsFileUnreadable => Volatile.Read(ref _loadFailedProtectFile) != 0;
+
     /// <summary>
     /// Permanently quiesce persistence for this instance: cancel any pending debounced save,
     /// wait for an in-flight timer-triggered save to finish, then make every future

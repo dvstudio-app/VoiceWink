@@ -8,7 +8,7 @@ namespace VoiceWink.Helpers;
 /// </summary>
 public static class BackupImportSummary
 {
-    public static string Describe(ImportExportService.ImportResult result, BackupParts parts)
+    public static string Describe(ImportExportService.ImportResult result, BackupParts parts, bool imagesHidden = false)
     {
         var lines = new List<string>();
         if (parts.HasFlag(BackupParts.Settings))
@@ -18,10 +18,13 @@ public static class BackupImportSummary
             lines.Add(result.SettingsRefused > 0 ? $"{applied}, {result.SettingsRefused} refused." : $"{applied}.");
         }
 
+        if (imagesHidden) // IMG-43: or what the backup brought would look lost
+            lines.Add("Image generation is off, so image enhancements are hidden. Turn it on under AI Enhancement.");
+
         if (result.DictionaryFailed)
             lines.Add("The Dictionary couldn't be imported. Nothing was added to it.");
         else if (result.Dictionary is { } d)
-            lines.Add($"Dictionary: {d.WordsAdded} word(s) and {d.RulesAdded} replacement(s) added, {d.AlreadyPresent} already here.");
+            lines.Add($"Dictionary: {d.WordsAdded} word(s), {d.RulesAdded} replacement(s) and {d.SnippetsAdded} snippet(s) added, {d.AlreadyPresent} already here.");
 
         if (result.DictionarySkipped > 0)
             lines.Add($"{result.DictionarySkipped} damaged Dictionary entr{(result.DictionarySkipped == 1 ? "y was" : "ies were")} skipped.");

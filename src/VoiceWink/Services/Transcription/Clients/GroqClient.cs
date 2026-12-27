@@ -12,7 +12,7 @@ namespace VoiceWink.Services.Transcription.Clients;
 public sealed class GroqClient : ITranscriptionService
 {
     private static ILogger Logger => Log.ForContext<GroqClient>();
-    private const string BaseUrl = "https://api.groq.com/openai/v1/audio/transcriptions";
+    internal const string BaseUrl = "https://api.groq.com/openai/v1/audio/transcriptions";
 
     private readonly HttpClient _http;
     private readonly string _apiKey;

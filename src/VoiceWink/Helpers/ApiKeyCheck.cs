@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace VoiceWink.Helpers;
 
@@ -12,16 +13,17 @@ public enum ApiKeyCheckOutcome
     /// <summary>The provider refused the key. Never saved.</summary>
     Invalid,
 
-    /// <summary>No answer about the key (network, timeout, rate limit, server error). Saved with a warning.</summary>
+    /// <summary>No answer about the key (network, timeout, access denied, rate limit, server error). Saved with a warning.</summary>
     Unverified
 }
 
 /// <summary>
 /// A key check's verdict plus what it was decided on, for the log line. <see cref="Reason"/> is a
 /// closed vocabulary (the constants on <see cref="ApiKeyCheck"/>) — never response text, never key
-/// material. Public only because it rides the public <see cref="Services.Transcription.ITranscriptionService"/>.
+/// material. <c>UserText</c> is what a page may show for an unverified key (ENH-2): never log it.
+/// Public only because it rides the public <see cref="Services.Transcription.ITranscriptionService"/>.
 /// </summary>
-public readonly record struct ApiKeyCheckResult(ApiKeyCheckOutcome Outcome, int? HttpStatus, string Reason);
+public readonly record struct ApiKeyCheckResult(ApiKeyCheckOutcome Outcome, int? HttpStatus, string Reason, string? UserText = null);
 
 /// <summary>
 /// The ONE rule for reading a provider's answer to a key check (2026-10-10). Before it, a check
@@ -29,8 +31,8 @@ public readonly record struct ApiKeyCheckResult(ApiKeyCheckOutcome Outcome, int?
 /// the key on any throw — so ElevenLabs, which answers a bad key with HTTP 400 and a structured
 /// <c>authentication_error</c>, had a pasted key ID saved as "Could not validate — key saved".
 ///
-/// <para>The rule: a 2xx accepts, every 4xx refuses except 408 and 429, and only a network
-/// failure, a timeout, a rate limit or a 5xx leaves the key unverified (saved with a warning). A
+/// <para>The rule: a 2xx accepts, every 4xx refuses except 403, 408 and 429, and only a network
+/// failure, a timeout, a 403, a rate limit or a 5xx leaves the key unverified (saved with a warning). A
 /// probe that deliberately sends an incomplete request (ElevenLabs' speech-to-text check) names
 /// the exact rejection a VALID key gets for it; nothing else counts as passing — an incomplete
 /// request can also be rejected before the key is looked at (measured: an empty multipart form
@@ -46,6 +48,7 @@ internal static class ApiKeyCheck
 
     internal const string ReasonAccepted = "accepted";
     internal const string ReasonRejected = "rejected";
+    internal const string ReasonForbidden = "forbidden";
     internal const string ReasonAuthError = "auth-error";
     internal const string ReasonPostAuthRejection = "post-auth-rejection";
     internal const string ReasonClientError = "client-error";
@@ -57,6 +60,10 @@ internal static class ApiKeyCheck
     internal const string ReasonClientFault = "client-fault";
     internal const string ReasonLocalOnly = "local-only";
 
+    /// <summary>NET-17: does this status refuse the KEY? For speech, AI and image keys alike.</summary>
+    /// <remarks>Not a 403: providers answer that for a refused network, a region or a missing permission, and none does for a wrong key (measured 2026-12-26).</remarks>
+    internal static bool IsKeyRefusal(HttpStatusCode? status) => status == HttpStatusCode.Unauthorized;
+
     /// <summary>
     /// Pure verdict over a response. <paramref name="isExpectedPostAuthRejection"/> is the probe's
     /// own positive evidence that a 4xx came AFTER the key was accepted; null for probes that
@@ -66,7 +73,7 @@ internal static class ApiKeyCheck
     {
         if (status is >= 200 and < 300)
             return new(ApiKeyCheckOutcome.Valid, status, ReasonAccepted);
-        if (status is (int)HttpStatusCode.Unauthorized or (int)HttpStatusCode.Forbidden)
+        if (IsKeyRefusal((HttpStatusCode)status))
             return new(ApiKeyCheckOutcome.Invalid, status, ReasonRejected);
         if (status == (int)HttpStatusCode.RequestTimeout)
             return new(ApiKeyCheckOutcome.Unverified, status, ReasonTimeout);
@@ -76,6 +83,8 @@ internal static class ApiKeyCheck
         {
             if (IsAuthErrorBody(body))
                 return new(ApiKeyCheckOutcome.Invalid, status, ReasonAuthError);
+            if (status == (int)HttpStatusCode.Forbidden)
+                return new(ApiKeyCheckOutcome.Unverified, status, ReasonForbidden);
             if (isExpectedPostAuthRejection?.Invoke(body) == true)
                 return new(ApiKeyCheckOutcome.Valid, status, ReasonPostAuthRejection);
             return new(ApiKeyCheckOutcome.Invalid, status, ReasonClientError);
@@ -88,8 +97,8 @@ internal static class ApiKeyCheck
     /// <summary>
     /// Sends one key-check request under <see cref="Deadline"/> and classifies the answer. Never
     /// throws except when <paramref name="ct"/> itself is cancelled: a transport failure or a
-    /// timeout is <see cref="ApiKeyCheckOutcome.Unverified"/>. The body is read only for a 4xx,
-    /// size-limited, and never leaves this method.
+    /// timeout is <see cref="ApiKeyCheckOutcome.Unverified"/>. The body is read only for a 4xx or
+    /// 5xx, size-limited; only an unverified answer's own error message leaves this method, as UserText.
     /// </summary>
     public static Task<ApiKeyCheckResult> CheckApiKeyAsync(this HttpClient http, HttpRequestMessage request,
         Func<string?, bool>? isExpectedPostAuthRejection = null, CancellationToken ct = default)
@@ -106,7 +115,7 @@ internal static class ApiKeyCheck
             using var response = await http.SendAsync(request, deadline.Token).ConfigureAwait(false);
             var status = (int)response.StatusCode;
             string? body = null;
-            if (status is >= 400 and < 500)
+            if (status >= 400)
             {
                 // The body decides between a valid and an invalid key, so a body that cannot be read
                 // decides nothing. HttpClient has normally buffered it already (both rows in
@@ -124,7 +133,10 @@ internal static class ApiKeyCheck
                     return new(ApiKeyCheckOutcome.Unverified, status, ReasonNetwork);
                 }
             }
-            return Classify(status, body, isExpectedPostAuthRejection);
+            var result = Classify(status, body, isExpectedPostAuthRejection);
+            return result.Outcome == ApiKeyCheckOutcome.Unverified
+                ? result with { UserText = ProviderErrorMessage.Extract(body) }
+                : result;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -132,20 +144,35 @@ internal static class ApiKeyCheck
         }
         catch (LocalOnlyException)
         {
-            return new(ApiKeyCheckOutcome.Unverified, null, ReasonLocalOnly);
+            return new(ApiKeyCheckOutcome.Unverified, null, ReasonLocalOnly, LocalOnlyMode.Reason);
         }
-        catch (HttpRequestException)
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
-            return new(ApiKeyCheckOutcome.Unverified, null, ReasonNetwork);
-        }
-        catch (IOException)
-        {
-            return new(ApiKeyCheckOutcome.Unverified, null, ReasonNetwork);
+            return new(ApiKeyCheckOutcome.Unverified, null, ReasonNetwork, ProviderApiException.UserFacingMessage(ex));
         }
     }
 
+    /// <summary>ENH-2: the status line of a key saved without an answer about it, on Models and in setup.</summary>
+    internal static string KeySavedText(string? userText)
+        => userText == LocalOnlyMode.Reason ? LocalOnlyMode.KeySavedText
+            : string.IsNullOrEmpty(userText) ? "Could not validate — key saved"
+            : $"Could not validate — key saved\n{userText}";
+
+    // The fixed start of a provider's keys says nothing about this key, and "proj" also stands in "project".
+    private static readonly Regex FixedKeyStart = new(@"^(?:sk-(?:proj-|svcacct-|ant-api\d\d-|or-v1-)?|sk_|[gc]sk[-_])");
+
+    /// <summary>ENH-2: <paramref name="text"/>, or <paramref name="fallback"/> when it repeats any 4 characters in a row of the key.</summary>
+    internal static string WithoutKey(string text, string key, string fallback)
+    {
+        var secret = FixedKeyStart.Replace(ApiKeyFormat.Normalize(key), "");
+        for (var i = 0; i + 4 <= secret.Length; i++)
+            if (text.Contains(secret.Substring(i, 4), StringComparison.Ordinal))
+                return fallback;
+        return text;
+    }
+
     /// <summary>
-    /// A structured "this key is not valid" answer on a non-401/403 status. ElevenLabs' shape
+    /// A structured "this key is not valid" answer on a status other than 401. ElevenLabs' shape
     /// (measured 2026-10-10: HTTP 400, <c>detail.type = "authentication_error"</c>,
     /// <c>detail.code = "invalid_api_key"</c>, <c>detail.status</c> = <c>"invalid_api_key"</c> for a
     /// made-up key and <c>"api_key_id_used_as_api_key"</c> for a key ID) and the OpenAI-style
@@ -183,7 +210,7 @@ internal static class ApiKeyCheck
             }
             return true;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) // ENH-2: GetString() throws the second on a lone \ud800
         {
             return false;
         }

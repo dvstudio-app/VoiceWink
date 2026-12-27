@@ -428,13 +428,11 @@ public sealed class AIEnhancementService
         return isImage ? ImageModelFor(provider) : TextModelFor(provider);
     }
 
-    private string ResolveModel(CustomPrompt? prompt) => ResolveModelForPrompt(prompt);
-
     /// <summary>
     /// IMG-BG: the exact NONBLANK IMAGE model the generation paths will use for
     /// <paramref name="provider"/> — an explicit prompt override wins, else the provider's
     /// persisted image model, else the provider default (the same blank fallback
-    /// <c>GenerateImage*Async</c> applies internally). <paramref name="provider"/> is
+    /// <c>GenerateImageWithModel*Async</c> applies internally). <paramref name="provider"/> is
     /// AUTHORITATIVE for the lookup (Codex diff round 4): routing a null/odd prompt through
     /// <see cref="ResolveModelForPrompt"/> would resolve the TEXT model — a chat model id in
     /// an image request. The background job captures this at dispatch and passes it as the
@@ -1197,7 +1195,7 @@ public sealed class AIEnhancementService
     {
         // PRV-7: first, so a missing model or key never hides the refusal.
         ThrowIfLocalOnly(ParseProviderOverride(prompt?.ProviderOverride) ?? SelectedProvider);
-        var model = ResolveModel(prompt);
+        var model = ResolveModelForPrompt(prompt);
         ThrowIfModelUnusable(prompt, model);
 
         prompt ??= PredefinedPrompts.Default;
@@ -1513,7 +1511,7 @@ public sealed class AIEnhancementService
     /// <summary>
     /// A keyless user-run server that refused the connection — nothing is listening at the address.
     /// Connection REFUSED only (a SocketException underneath): a TLS failure, the offline pre-flight
-    /// and a mid-response reset are other facts with their own text.
+    /// and a mid-response reset are other facts with other text.
     /// </summary>
     private static bool IsLocalServerRefused(AIProvider provider, Exception ex)
         => provider == AIProvider.LocalServer
@@ -1753,75 +1751,6 @@ public sealed class AIEnhancementService
     internal bool IsImageCapableProvider(AIProvider provider) => _providers.SupportsImageGeneration(provider);
 
     /// <summary>
-    /// Generate an image from a text description. Returns PNG image bytes.
-    /// Routes to the provider descriptor's image generation client.
-    /// With a <paramref name="reference"/> selection (ENH-6), the file is validated +
-    /// read here (once, late) and rides the request per-provider (OpenAI edits /
-    /// Gemini inline part / OpenRouter unified API).
-    /// </summary>
-    public async Task<ImageGenerationResult> GenerateImageAsync(
-        string description,
-        CustomPrompt? prompt = null,
-        IReadOnlyList<Models.ReferenceImageSelection>? references = null,
-        CancellationToken ct = default)
-    {
-        var imageProvider = ParseProviderOverride(prompt?.ProviderOverride) ?? SelectedImageProvider;
-        ThrowIfLocalOnly(imageProvider);
-        var descriptor = _providers.Get(imageProvider);
-        if (!descriptor.SupportsImageGeneration)
-            throw new InvalidOperationException(
-                $"Image generation is not supported by {AIProviderDisplay.Label(imageProvider)}. Switch to OpenAI, Gemini, or OpenRouter.");
-
-        var model = ResolveModel(prompt);
-        if (string.IsNullOrWhiteSpace(model))
-            model = DefaultImageModelFor(imageProvider);
-
-        var config = BuildConfig(model, imageProvider, forImage: true);
-        if (string.IsNullOrEmpty(config.ApiKey))
-            throw new InvalidOperationException(NoImageKeyMessage(imageProvider));
-        ThrowIfOffline(config);
-
-        var referenceImages = await ReadReferenceImagesAsync(references, ct).ConfigureAwait(false);
-
-        // IMG-2: normalize the requested options against the RESOLVED model's capabilities
-        // BEFORE the request log line — the log, the provider request, the result's
-        // Effective record, and (via it) History/redo all tell one consistent story.
-        // IMG-5: with AskImageSize off there is no picker fetch, so this may be the first thing
-        // that ever needs a snapshot. Single-flight + fail-soft (see EnsureImageCapabilitiesAsync).
-        // Deliberately still AFTER the reference read: IMG-6 briefly hoisted it so a per-model count
-        // gate could be resolved, which changed error precedence (a broken reference file no longer
-        // failed first) and put a network fetch ahead of every local read. The count gate is no
-        // longer per-model, so the original ordering stands.
-        await EnsureImageCapabilitiesAsync(imageProvider, ct).ConfigureAwait(false);
-        var effective = Helpers.ImageOptions.NormalizeForModel(
-            imageProvider, model, prompt?.ImageAspect, prompt?.ImageSizeTier, prompt?.ImageQuality,
-            ImageCapabilitiesFor(imageProvider, model), FirstReferenceSize(referenceImages),
-            prompt?.ImageThinking, prompt?.ImageFormat);
-        foreach (var adjustment in effective.Adjustments)
-            Logger.Information("Image option adjusted for {Model}: {Adjustment}", model, adjustment);
-        var referencesDescription = ReferenceLogFormat.Describe(referenceImages);
-        Logger.Information("Image generation: provider={Provider}, model={Model}, aspect={Aspect}, tier={Tier}, quality={Quality}, thinking={Thinking}, format={Format}, references={References}, descriptionLength={DescriptionLength}",
-            imageProvider, model, effective.Aspect ?? "auto", effective.SizeTier ?? "auto", effective.Quality ?? "auto",
-            effective.Thinking ?? "auto", effective.Format ?? "auto", referencesDescription, description.Length);
-        Helpers.PromptTraceLog.Write(Helpers.PromptTraceOp.ImageGeneration,
-            new Helpers.TraceMeta(Provider: imageProvider.ToString(), Model: model),
-            $"image generation · {imageProvider} · {model}",
-            ("prompt", description),
-            ("aspect", effective.Aspect ?? "auto"),
-            ("size tier", effective.SizeTier ?? "auto"),
-            ("quality", effective.Quality ?? "auto"),
-            ("thinking", effective.Thinking ?? "auto"),
-            ("format", effective.Format ?? "auto"),
-            ("references", referencesDescription));
-
-        var bytes = await Helpers.OperationTiming.TimeImageAsync(imageProvider.ToString(), model,
-            () => descriptor.GenerateImageAsync(
-                _httpFactory, config, description, effective.Aspect, effective.SizeTier, effective.Quality,
-                effective.Thinking, effective.Format, referenceImages, ct), ct).ConfigureAwait(false);
-        return ClassifyGeneratedImage(bytes, referenceImages, effective);
-    }
-
-    /// <summary>
     /// The ONE place a generated payload becomes an <see cref="ImageGenerationResult"/>: classify the
     /// bytes once, here, and carry the answer downstream so the saver names the file truthfully.
     ///
@@ -1829,8 +1758,8 @@ public sealed class AIEnhancementService
     /// <c>RejectUnstorableFormat</c> but <c>GeminiImageClient</c> sniffs nothing at all — it trusts
     /// the declared mime. Classifying per client left Gemini writing WebP bytes into <c>.png</c>
     /// names and its SVG unrejected. This boundary sits above both, so all three provider routes get
-    /// one answer. Both <see cref="ImageGenerationResult"/> construction sites call this; adding a
-    /// third without it would silently reopen that gap.</para>
+    /// one answer. Building an <see cref="ImageGenerationResult"/> anywhere else would
+    /// silently reopen that gap.</para>
     ///
     /// <para>SVG stays rejected here as well as at dispatch — the client check is retained as
     /// defence in depth, and there is no drift risk because both layers ask the same helper.</para>
@@ -2230,6 +2159,12 @@ public sealed class AIEnhancementService
         return _cachedPrompts = ReadStoredPrompts() ?? new List<CustomPrompt>(PredefinedPrompts.All);
     }
 
+    /// <summary>IMG-43: whether image generation is shown and can run.</summary>
+    internal bool ImageGenerationOn => ImageGenerationFeature.IsOn(_settings);
+
+    /// <summary>IMG-43: the prompts that can run now; show or run from this list, but save only <see cref="GetPrompts"/>.</summary>
+    internal IReadOnlyList<CustomPrompt> GetUsablePrompts() => ImageGenerationFeature.Usable(GetPrompts(), _settings);
+
     /// <summary>ENH-39/HKY-17: raised on the writing thread after the stored prompt list changed outside the AI Enhancement view model.</summary>
     public event EventHandler? PromptsReplaced;
 
@@ -2313,7 +2248,7 @@ public sealed class AIEnhancementService
 
     public CustomPrompt? GetActivePrompt()
     {
-        return GetPrompts().FirstOrDefault(p => p.IsActive);
+        return GetUsablePrompts().FirstOrDefault(p => p.IsActive);
     }
 
 
@@ -2390,7 +2325,7 @@ public sealed class AIEnhancementService
         catch (Exception ex)
         {
             // TryFetch already converts provider failures into its tuple; what lands here
-            // is the 401/403 rethrow or cancellation. Neither may surface — the dialog
+            // is the 401 rethrow or cancellation. Neither may surface — the dialog
             // that kicked this is already showing a usable list.
             Logger.Warning("Background model-list refresh failed for {Provider}: {ErrorType}",
                 provider, ex.GetType().Name);
@@ -2416,7 +2351,7 @@ public sealed class AIEnhancementService
     /// models (ENH-1 — e.g. Gemini's EU geo-block 400 used to collapse into a silent
     /// empty dropdown beside a green "Key valid"). Contract:
     /// <list type="bullet">
-    /// <item>401/403 still THROW — key-invalid semantics belong to the caller.</item>
+    /// <item>401 still THROWS — key-invalid semantics belong to the caller.</item>
     /// <item>Caller-requested cancellation propagates as OperationCanceledException.</item>
     /// <item>Every other failure → (empty, error) where error is UI-DESTINED text
     /// (<see cref="Helpers.ProviderApiException.UserMessage"/> when available, else the
@@ -2465,9 +2400,8 @@ public sealed class AIEnhancementService
             ThrowIfOffline(config);
 
             // OpenRouter's catalogs are public and answer ANY key (measured 2026-10-10), so the list
-            // below cannot judge one: check the candidate on OpenRouter's key endpoint first. Only
-            // here, on the save path — catalog reads (capability hydration, page loads) stay
-            // independent of it, so a key-endpoint outage cannot block the public catalog.
+            // below cannot judge one: check the candidate on OpenRouter's key endpoint first. Catalog
+            // reads stay independent of it, so a key-endpoint outage cannot block the public catalog.
             if (provider == AIProvider.OpenRouter)
                 await Providers.OpenAICompatibleModelFetch.EnsureOpenRouterKeyAcceptedAsync(_httpFactory, config, ct).ConfigureAwait(false);
 
@@ -2477,8 +2411,7 @@ public sealed class AIEnhancementService
             // Display policy only — deliberately NO CaptureImageCapabilities and NO cache store.
             return (DisplayList(provider, fetched, query, showAll), fetched.RawCount, null);
         }
-        catch (HttpRequestException ex) when (ex.StatusCode is global::System.Net.HttpStatusCode.Unauthorized
-                                                  or global::System.Net.HttpStatusCode.Forbidden)
+        catch (HttpRequestException ex) when (Helpers.ApiKeyCheck.IsKeyRefusal(ex.StatusCode))
         {
             Logger.Warning("Candidate API key rejected ({Status}) for {Provider}", ex.StatusCode, provider);
             throw; // callers distinguish an auth failure from a provider outage
@@ -2489,26 +2422,32 @@ public sealed class AIEnhancementService
         }
         catch (Exception ex)
         {
-            if (ex is HttpRequestException or InvalidOperationException or TimeoutException
-                or Helpers.InvalidApiKeyFormatException)
+            if (Helpers.ProviderFailure.IsNoise(ex))
                 Logger.Warning("Candidate key validation failed for {Provider}: {ErrorType}: {ErrorMessage}",
                     provider, ex.GetType().Name, ex.Message);
             else
                 Logger.Warning(ex, "Candidate key validation failed for {Provider}", provider);
-            var error = ex is OperationCanceledException
-                ? $"{AIProviderDisplay.Label(provider)}: no response (timed out)"
-                : IsLocalServerRefused(provider, ex)
-                    // LAI-1: a user-run server that is not running refuses the connection; say
-                    // so in the user's terms rather than as a socket error.
-                    ? LocalServerUnreachableMessage
-                    : Helpers.ProviderApiException.UserFacingMessage(ex);
-            return (new List<string>(), 0, error);
+            return (new List<string>(), 0, ModelFetchErrorText(provider, ex, candidateKey));
         }
     }
 
+    /// <summary>Why a model fetch failed, for the page: never any part of the key (ENH-2), and never null, which callers read as "the provider answered".</summary>
+    private static string ModelFetchErrorText(AIProvider provider, Exception ex, string key)
+    {
+        var error = ex is OperationCanceledException
+            ? Helpers.ProviderApiException.TimedOutMessage(AIProviderDisplay.Label(provider))
+            : IsLocalServerRefused(provider, ex)
+                // LAI-1: a user-run server that is not running refuses the connection; say
+                // so in the user's terms rather than as a socket error.
+                ? LocalServerUnreachableMessage
+                : Helpers.ProviderApiException.UserFacingMessage(ex);
+        return Helpers.ApiKeyCheck.WithoutKey(error, key, ex is Helpers.ProviderApiException ? ex.Message : "");
+    }
+
+    /// <summary>NET-17: <paramref name="checkKey"/> also asks OpenRouter about the stored key, because its public list answers any key.</summary>
     public async Task<(List<string> Models, int RawCount, string? Error)> TryFetchAvailableModelsAsync(
         Providers.ModelCatalogQuery query = Providers.ModelCatalogQuery.Text,
-        bool showAll = false, AIProvider? providerOverride = null, CancellationToken ct = default)
+        bool showAll = false, AIProvider? providerOverride = null, CancellationToken ct = default, bool checkKey = false)
     {
         var provider = providerOverride ?? SelectedProvider;
         // IMG-10b: epoch captured BEFORE the HTTP call, checked at store time — a fetch in
@@ -2520,9 +2459,11 @@ public sealed class AIEnhancementService
         int epochAtStart;
         lock (_modelListLock)
             epochAtStart = ModelListEpoch(provider, isImage);
+        var requestKey = "";
         try
         {
             var config = BuildConfig(SelectedModel, provider, forImage: isImage);
+            requestKey = config.ApiKey ?? "";
             if (string.IsNullOrEmpty(config.ApiKey) && RequiresApiKey(provider))
                 return (new List<string>(), 0, null);
             ThrowIfOffline(config);
@@ -2560,10 +2501,28 @@ public sealed class AIEnhancementService
                     // from mutable (both diff reviewers, round 2).
                     _modelListCache[(provider, query, showAll)] = global::System.Array.AsReadOnly(display.ToArray());
             }
-            return (display, fetched.RawCount, null);
+            string? keyError = null;
+            if (checkKey && provider == AIProvider.OpenRouter)
+            {
+                try
+                {
+                    // The "ai" client waits up to 5 minutes; the list is already here.
+                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    limit.CancelAfter(Helpers.ApiKeyCheck.Deadline);
+                    await Providers.OpenAICompatibleModelFetch.EnsureOpenRouterKeyAcceptedAsync(_httpFactory, config, limit.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested
+                    && !Helpers.ApiKeyCheck.IsKeyRefusal((ex as HttpRequestException)?.StatusCode))
+                {
+                    // The list is good; only the key stays unverified.
+                    Logger.Warning("Stored key check failed for {Provider}: {ErrorType}: {ErrorMessage}",
+                        provider, ex.GetType().Name, ex.Message);
+                    keyError = ModelFetchErrorText(provider, ex, requestKey);
+                }
+            }
+            return (display, fetched.RawCount, keyError);
         }
-        catch (HttpRequestException ex) when (ex.StatusCode is global::System.Net.HttpStatusCode.Unauthorized
-                                                  or global::System.Net.HttpStatusCode.Forbidden)
+        catch (HttpRequestException ex) when (Helpers.ApiKeyCheck.IsKeyRefusal(ex.StatusCode))
         {
             Logger.Warning("API key rejected ({Status}) for {Provider}", ex.StatusCode, provider);
             throw; // Let callers distinguish auth failures from other errors
@@ -2588,21 +2547,14 @@ public sealed class AIEnhancementService
             // LOG-1: network/provider-shaped failures log type + message only — the
             // full stack added nothing for a handled fetch failure and flooded the
             // file log during outages. Unexpected types keep the stack.
-            if (ex is HttpRequestException or InvalidOperationException or TimeoutException or OperationCanceledException)
+            if (Helpers.ProviderFailure.IsNoise(ex) || ex is OperationCanceledException)
                 Logger.Warning("Failed to fetch models for {Provider}: {ErrorType}: {ErrorMessage}",
                     provider, ex.GetType().Name, ex.Message);
             else
                 Logger.Warning(ex, "Failed to fetch models for {Provider}", provider);
             // HttpClient timeouts surface as TaskCanceledException WITHOUT ct being
             // signalled — an unreachable/stalling provider deserves an error line too.
-            var error = ex is OperationCanceledException
-                ? $"{AIProviderDisplay.Label(provider)}: no response (timed out)"
-                : IsLocalServerRefused(provider, ex)
-                    // LAI-1: a user-run server that is not running refuses the connection; say
-                    // so in the user's terms rather than as a socket error.
-                    ? LocalServerUnreachableMessage
-                    : Helpers.ProviderApiException.UserFacingMessage(ex);
-            return (new List<string>(), 0, error);
+            return (new List<string>(), 0, ModelFetchErrorText(provider, ex, requestKey));
         }
     }
 
@@ -2704,7 +2656,7 @@ public sealed class AIEnhancementService
 
     /// <summary>
     /// Generate an image with a specific model override. Does not change the persisted
-    /// SelectedImageModel setting. Used by the redo feature.
+    /// SelectedImageModel setting. The one entry for a single image, first runs and redos alike.
     /// </summary>
     public Task<ImageGenerationResult> GenerateImageWithModelAsync(
         string description,
@@ -2767,8 +2719,8 @@ public sealed class AIEnhancementService
             ? await batchContext.ReadAsync(ct).ConfigureAwait(false)
             : await ReadReferenceImagesAsync(references, ct).ConfigureAwait(false);
 
-        // IMG-2: same normalization as the primary path — see GenerateImageAsync.
-        // Same hydration as the primary path, and after the read for the same reason.
+        // IMG-2: normalized before the log line, so the log, the request and Effective agree.
+        // IMG-5: hydrated after the read, so a broken reference fails before any network fetch.
         await EnsureImageCapabilitiesAsync(imageProvider, ct).ConfigureAwait(false);
         var effective = Helpers.ImageOptions.NormalizeForModel(
             imageProvider, modelId, prompt?.ImageAspect, prompt?.ImageSizeTier, prompt?.ImageQuality,

@@ -27,8 +27,8 @@ namespace VoiceWink.Helpers;
 /// — press the retry hotkey while browsing History and it is — and restoring to it would be a
 /// no-op that only muddies the intent. <see cref="CapturePreDialog"/> stores nothing in that case.</para>
 ///
-/// <para>Locked rather than documented as UI-thread-only: the capture and release sites are App's
-/// three dialog handlers, and "they are all on the UI thread" is a claim about callers this type
+/// <para>Locked rather than documented as UI-thread-only: the capture and release sites are in
+/// App's one picker host, and "it always runs on the UI thread" is a claim about callers this type
 /// cannot enforce. Uncontended in practice.</para>
 /// </summary>
 internal sealed class PickerForegroundHolder
@@ -45,8 +45,8 @@ internal sealed class PickerForegroundHolder
     /// <summary>Record the foreground as it stands right now, immediately before the dialog takes
     /// it. Stores nothing for a zero handle or for our own window.
     ///
-    /// <para>Overwrites any previous capture. The three picker sites are serialised by
-    /// <c>_enhancementPickerActive</c>, so an overwrite means an unreleased earlier dialog, and
+    /// <para>Overwrites any previous capture. The picker host captures inside the
+    /// main window's dialog slot, so an overwrite means an unreleased earlier dialog, and
     /// last-writer-wins keeps the CURRENT dialog's window — the one the user is looking past.</para></summary>
     internal void CapturePreDialog(IntPtr hwnd, bool foregroundIsOurOwnProcess)
     {

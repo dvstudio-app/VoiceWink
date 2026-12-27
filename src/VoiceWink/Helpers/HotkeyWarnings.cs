@@ -116,7 +116,7 @@ internal static class HotkeyWarnings
             ? $"{rowTitle}: choose a key. Until you do, it stays off."
             : $"{rowTitle}: choose a key. Until you do, it stays {HotkeyKeyDisplay.Describe(storedBinding)}.";
 
-    /// <summary>The advisory for a bare-modifier trigger, or null when the key carries none.</summary>
+    /// <summary>The advisory for a trigger bound on its own, or null when the key carries none.</summary>
     internal static string? BareKeyWarning(KeyCode trigger, bool anyAltGrLayout) => trigger switch
     {
         KeyCode.VcLeftShift or KeyCode.VcRightShift
@@ -129,6 +129,10 @@ internal static class HotkeyWarnings
             => "Shortcuts pressed with Right Ctrl won't work while it is your hotkey — Left Ctrl still does.",
         KeyCode.VcRightAlt when anyAltGrLayout
             => "Right Alt types characters like € and @ on your keyboard layout — those stop working while it is your hotkey.",
+        MouseHotkeyButtons.Back
+            => "The Back button won't work in other apps while it is your hotkey.",
+        MouseHotkeyButtons.Forward
+            => "The Forward button won't work in other apps while it is your hotkey.",
         _ => null
     };
 }

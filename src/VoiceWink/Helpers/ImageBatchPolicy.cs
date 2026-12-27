@@ -84,9 +84,9 @@ internal static class ImageBatchPolicy
 
     /// <summary>
     /// The terminal work a finished batch selects. Side-effect selection ONLY — the
-    /// complete presentation (status/tone/ids/redo context) is composed AFTER those
-    /// side-effects ran (<c>MainViewModel.ComposeBatchCompletion</c>), so the marker
-    /// row's id can feed the composition without circularity.
+    /// complete presentation (status/tone/redo context) is composed AFTER those
+    /// side-effects ran (<c>MainViewModel.ComposeBatchCompletion</c>), so their
+    /// outcomes can feed the composition without circularity.
     /// </summary>
     internal enum BatchTerminalAction
     {

@@ -209,9 +209,9 @@ internal static class ImageBytesFormat
     }
 
     /// <summary>
-    /// User-facing copy for the one rejected kind. App-authored, ≤55 code units.
+    /// User-facing copy for the one rejected kind. App-authored, ≤36 code units: a batch pill puts its count in front (UI-60).
     /// </summary>
-    internal const string SvgRejectedMessage = "Model returned SVG — not a supported image";
+    internal const string SvgRejectedMessage = "SVG unsupported — use another model";
 
     /// <summary>
     /// The extension a payload of this kind is PERSISTED under — the single source of truth shared by

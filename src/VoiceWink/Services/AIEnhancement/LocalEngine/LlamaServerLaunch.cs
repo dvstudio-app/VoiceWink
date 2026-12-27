@@ -28,7 +28,7 @@ internal enum LlamaLaunchMode
 /// <item><c>--alias local</c>: API responses echo the alias instead of the model PATH.</item>
 /// <item><c>--no-webui --offline</c>: no bundled web page, and no network fetch even if a model URL
 /// arrived some other way.</item>
-/// <item><c>-np 1 -c 8192</c>: one slot, an 8k context (the design plan's cleanup budget).</item>
+/// <item><c>-np 1 -c 16384</c>: one slot, <see cref="ContextSize"/>.</item>
 /// <item><c>--jinja --reasoning off --chat-template-kwargs {"enable_thinking":false}</c>: thinking
 /// OFF on the command line unless the call asks for it (LAI-24's switch: <c>on</c> and <c>true</c>,
 /// nothing else changes). The server confirms the state it runs (<c>thinking = 0|1</c>); any other
@@ -45,7 +45,8 @@ internal static class LlamaServerLaunch
     /// <summary>The alias API responses carry in place of the model path.</summary>
     internal const string ModelAlias = "local";
 
-    internal const int ContextSize = 8192;
+    // shortcut: a cleanup over about 4,800 English words is still refused; split the text if a PC can rewrite more within the time limit (LAI-42).
+    internal const int ContextSize = 16384;
 
     /// <summary>A fresh per-child API key: 32 random bytes, base64url. Never logged, never persisted.</summary>
     internal static string NewApiKey()

@@ -7,7 +7,7 @@ namespace VoiceWink.Views.Dialogs;
 /// <summary>
 /// The shipped third-party licence manifest, in the app (UI-22). Built on
 /// <see cref="WhatsNewDialog"/>'s shape — code-behind, presentation-only, the shared
-/// <see cref="AppTheme.CreateDialogScroller(UIElement, double)"/> — because the owner asked for
+/// <see cref="AppTheme.CreateDialogScroller(ContentDialog, UIElement, double, string)"/> — because the owner asked for
 /// "a dialogue similar to the What's New dialogue" instead of the Notepad launch that shipped in
 /// PR #935. The caller owns reading the file and the failure path; this type only renders.
 /// </summary>
@@ -35,13 +35,13 @@ public sealed class ThirdPartyNoticesDialog : ContentDialog
         XamlRoot = root;
 
         // The package tables need more than the template's 548 epx. Same local-resource technique,
-        // and the same never-shrink rule, as the ContentDialogMaxHeight override in App.xaml.cs.
+        // and the same never-shrink rule, as the ContentDialogMaxHeight override in EnhancementOptionsDialog.cs.
         var windowWidth = root?.Size.Width ?? 0;
         if (windowWidth > 0)
             Resources["ContentDialogMaxWidth"] =
                 Math.Max(DefaultMaxWidth, Math.Min(PreferredMaxWidth, windowWidth - 48.0));
 
-        Content = AppTheme.CreateDialogScroller(NoticesMarkdownRenderer.Render(markdown), 460);
+        Content = AppTheme.CreateDialogScroller(this, NoticesMarkdownRenderer.Render(markdown), 460, (string)Title);
         AppTheme.CentreCommandButton(this); // the lone button sits in the right half otherwise
     }
 }

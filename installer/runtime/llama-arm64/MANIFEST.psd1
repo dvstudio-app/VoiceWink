@@ -25,7 +25,7 @@
     #
     # Consumers: the x64 manifest's list, each reading this file for the ARM64 directory -
     #   scripts/check-vcredist-payload.ps1 step 4d, scripts/check-pack-signatures.ps1,
-    #   scripts/check-llama-server-spawn.ps1, scripts/check-publish-payload.ps1 (Build equality),
+    #   scripts/check-llama-server-spawn.ps1, scripts/check-publish-payload.ps1 (Build and Commit equality),
     #   src/VoiceWink/Services/AIEnhancement/LocalEngine/LlamaServerPayload.cs (the Arm64 set).
     #
     # BUMP PROCEDURE: bump TOGETHER with the x64 manifest (Build and Commit must be equal - one

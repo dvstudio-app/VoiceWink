@@ -50,6 +50,9 @@ internal static class MiniRecorderTimings
     /// <summary>HKY-11: the "Cancelled" pill after a recording is cancelled — a confirmation, not news.</summary>
     public const int CancelledSeconds = 2;
 
+    /// <summary>PILL-13: the notice for a press while busy; short, because it covers the clock and "Keep the plain text".</summary>
+    public const double BusyPressSeconds = 2.5;
+
     /// <summary>PILL-14: the pill after a recording under half a second is discarded.</summary>
     public const double TooShortSeconds = 1.5;
 

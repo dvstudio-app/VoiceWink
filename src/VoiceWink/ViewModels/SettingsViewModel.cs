@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 using VoiceWink.Helpers;
+using VoiceWink.Services.AIEnhancement;
 using VoiceWink.Services.Input;
 using VoiceWink.Services.System;
 
@@ -30,6 +31,7 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private string _pasteLastHotkeyModifier;
     [ObservableProperty] private string _redoLastHotkeyModifier;
     [ObservableProperty] private string _generateImageHotkeyModifier;
+    [ObservableProperty] private string _switchLanguageHotkeyModifier;
     [ObservableProperty] private bool _isSoundFeedbackEnabled;
     [ObservableProperty] private bool _isSystemMuteEnabled;
     [ObservableProperty] private double _audioResumptionDelay;
@@ -56,6 +58,12 @@ public partial class SettingsViewModel : ObservableObject
     /// <summary>Builds the Settings dialog's microphone test recorder (AUD-50); null where none is wired.</summary>
     internal Func<Services.Audio.MicrophoneCheckRecorder>? MicrophoneCheckFactory { get; }
 
+    /// <summary>NET-16: the Diagnostics card's connection check; null where none is wired.</summary>
+    internal Services.Http.ConnectionCheck? ConnectionCheck { get; }
+    private readonly ClipboardService? _clipboard;
+
+    internal async Task<bool> CopyTextAsync(string text) => _clipboard is not null && await _clipboard.SetClipboardAsync(text);
+
     public SettingsViewModel(
         SettingsService settings,
         HotkeyService hotkeyService,
@@ -65,9 +73,13 @@ public partial class SettingsViewModel : ObservableObject
         Services.Updates.IUpdateScheduler? updateScheduler = null,
         Func<bool>? altGrLayoutProbe = null,
         Services.AIEnhancement.AIEnhancementService? enhancement = null,
-        Func<Services.Audio.MicrophoneCheckRecorder>? microphoneCheckFactory = null)
+        Func<Services.Audio.MicrophoneCheckRecorder>? microphoneCheckFactory = null,
+        Services.Http.ConnectionCheck? connectionCheck = null,
+        ClipboardService? clipboard = null)
     {
         MicrophoneCheckFactory = microphoneCheckFactory;
+        ConnectionCheck = connectionCheck;
+        _clipboard = clipboard;
         _settings = settings;
         _enhancement = enhancement;
         _hotkeyService = hotkeyService;
@@ -84,6 +96,7 @@ public partial class SettingsViewModel : ObservableObject
         _pasteLastHotkeyModifier = _settings.GetString(AppDefaults.PasteLastHotkeyModifier, "");
         _redoLastHotkeyModifier = _settings.GetString(AppDefaults.RedoLastHotkeyModifier, "");
         _generateImageHotkeyModifier = _settings.GetString(AppDefaults.GenerateImageHotkeyModifier, "");
+        _switchLanguageHotkeyModifier = _settings.GetString(AppDefaults.SwitchLanguageHotkeyModifier, "");
         _isSoundFeedbackEnabled = _settings.GetBool(AppDefaults.IsSoundFeedbackEnabled, true);
         _isSystemMuteEnabled = _settings.GetBool(AppDefaults.IsSystemMuteEnabled, true);
         _audioResumptionDelay = _settings.GetDouble(AppDefaults.AudioResumptionDelay, 0.0);
@@ -107,6 +120,7 @@ public partial class SettingsViewModel : ObservableObject
         PasteLastHotkeyModifier = _settings.GetString(AppDefaults.PasteLastHotkeyModifier, "");
         RedoLastHotkeyModifier = _settings.GetString(AppDefaults.RedoLastHotkeyModifier, "");
         GenerateImageHotkeyModifier = _settings.GetString(AppDefaults.GenerateImageHotkeyModifier, "");
+        SwitchLanguageHotkeyModifier = _settings.GetString(AppDefaults.SwitchLanguageHotkeyModifier, "");
         IsSoundFeedbackEnabled = _settings.GetBool(AppDefaults.IsSoundFeedbackEnabled, true);
         IsSystemMuteEnabled = _settings.GetBool(AppDefaults.IsSystemMuteEnabled, true);
         AudioResumptionDelay = _settings.GetDouble(AppDefaults.AudioResumptionDelay, 0.0);
@@ -143,6 +157,7 @@ public partial class SettingsViewModel : ObservableObject
         HotkeyRole.PasteLast => PasteLastHotkeyModifier,
         HotkeyRole.RedoLast => RedoLastHotkeyModifier,
         HotkeyRole.GenerateImage => GenerateImageHotkeyModifier,
+        HotkeyRole.SwitchLanguage => SwitchLanguageHotkeyModifier,
         _ => throw new ArgumentOutOfRangeException(nameof(role), role, "Unmapped hotkey role"),
     };
 
@@ -155,6 +170,7 @@ public partial class SettingsViewModel : ObservableObject
             case HotkeyRole.PasteLast: PasteLastHotkeyModifier = value; break;
             case HotkeyRole.RedoLast: RedoLastHotkeyModifier = value; break;
             case HotkeyRole.GenerateImage: GenerateImageHotkeyModifier = value; break;
+            case HotkeyRole.SwitchLanguage: SwitchLanguageHotkeyModifier = value; break;
             default: throw new ArgumentOutOfRangeException(nameof(role), role, "Unmapped hotkey role");
         }
     }
@@ -193,6 +209,13 @@ public partial class SettingsViewModel : ObservableObject
         _settings.SetString(AppDefaults.GenerateImageHotkeyModifier, value);
         _hotkeyService.ReloadHotkeys();
         Logger.Information("Generate-image hotkey changed to: {Key}", value);
+    }
+
+    partial void OnSwitchLanguageHotkeyModifierChanged(string value)
+    {
+        _settings.SetString(AppDefaults.SwitchLanguageHotkeyModifier, value);
+        _hotkeyService.ReloadHotkeys();
+        Logger.Information("Switch-language hotkey changed to: {Key}", value);
     }
 
     // UI-11: the GPU acceleration toggle lives on the Models page now, and its whole operation —
@@ -367,6 +390,14 @@ public partial class SettingsViewModel : ObservableObject
     /// <summary>PRV-7: false when the choice lasts only until the app closes.</summary>
     internal bool SetLocalOnly(bool on) => LocalOnlyMode.Set(_settings, on);
 
+    internal bool ImageGenerationOn => ImageGenerationFeature.IsOn(_settings);
+
+    /// <summary>IMG-43: whether an import just brought image enhancements or an image hotkey that the switch hides.</summary>
+    internal bool HidesImagesFrom(ImportExportService.BackupFile backup) =>
+        !ImageGenerationOn
+        && (backup.SettingsToApply.ContainsKey(AppDefaults.CustomPrompts) || backup.SettingsToApply.ContainsKey(AppDefaults.GenerateImageHotkeyModifier))
+        && ImageGenerationFeature.UsedInSettings(_settings) == true;
+
     [RelayCommand]
     public void ResetAllSettings()
     {
@@ -379,6 +410,7 @@ public partial class SettingsViewModel : ObservableObject
         PasteLastHotkeyModifier = (string)AppDefaults.Defaults[AppDefaults.PasteLastHotkeyModifier];
         RedoLastHotkeyModifier = (string)AppDefaults.Defaults[AppDefaults.RedoLastHotkeyModifier];
         GenerateImageHotkeyModifier = (string)AppDefaults.Defaults[AppDefaults.GenerateImageHotkeyModifier];
+        SwitchLanguageHotkeyModifier = (string)AppDefaults.Defaults[AppDefaults.SwitchLanguageHotkeyModifier];
         IsSoundFeedbackEnabled = (bool)AppDefaults.Defaults[AppDefaults.IsSoundFeedbackEnabled];
         IsSystemMuteEnabled = (bool)AppDefaults.Defaults[AppDefaults.IsSystemMuteEnabled];
         AudioResumptionDelay = (double)AppDefaults.Defaults[AppDefaults.AudioResumptionDelay];
@@ -460,6 +492,8 @@ public partial class SettingsViewModel : ObservableObject
         // absence IS the default (top-center), so reset means removing the keys.
         _settings.Remove(AppDefaults.MiniRecorderPosFractionX);
         _settings.Remove(AppDefaults.MiniRecorderPosFractionY);
+
+        _settings.Remove(AppDefaults.HistorySideBySide); // HIS-8: app-managed too
 
         // Pinned recording device (AUD-1) — app-managed (NOT in Defaults);
         // absence IS the default (system default mic), so reset removes the keys.

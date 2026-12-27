@@ -4,11 +4,12 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using SharpHook.Native;
+using VoiceWink.Controls;
 
 namespace VoiceWink.Helpers;
 
 /// <summary>
-/// The row for one hotkey role: a modifier picker beside a key picker, presented as one value.
+/// The row for one hotkey role: a box that takes the hotkey as pressed (HKY-5), and behind a button a modifier picker beside a key picker.
 /// Used by the Settings page and — since HKY-8 — by the onboarding wizard.
 /// </summary>
 /// <remarks>
@@ -62,9 +63,10 @@ namespace VoiceWink.Helpers;
 /// pickers optionally STACK under the text instead of sitting beside it, and the text optionally
 /// carries a second line. Both are layout-only and both default to the Settings shape, so that page
 /// is untouched. Narrowing the pickers was refused: the modifier box is pinned at 148 because the
-/// owner read "No modifie" at 120.</para>
+/// owner read "No modifie" at 120. Since HKY-5 the capture box stands in that place and the pickers
+/// open below it in both layouts; they still offer every binding, also those a press cannot reach.</para>
 ///
-/// <para>WinUI-3 constraint: <see cref="ComboBox"/>, <see cref="Border"/>, <see cref="Grid"/>,
+/// <para>WinUI-3 constraint: <see cref="ComboBox"/>, <see cref="Border"/>, <see cref="FlowPanel"/>,
 /// <see cref="StackPanel"/> and <see cref="TextBlock"/> only — all already rendered by this page
 /// in a CLI-launched build. No templated control the app does not already use. The one template
 /// TOUCH is the key list's scroll reset, which READS a <see cref="ScrollViewer"/> out of the open
@@ -83,6 +85,7 @@ internal sealed class HotkeyBindingEditor
     private readonly ComboBox _modifierCombo;
     private readonly ComboBox _keyCombo;
     private readonly bool _includeNone;
+    private readonly HotkeyCaptureBox _capture;
 
     /// <summary>Suppresses <see cref="ValueChanged"/> while the control rewrites itself.</summary>
     private bool _updating;
@@ -91,7 +94,15 @@ internal sealed class HotkeyBindingEditor
     public Border Root { get; }
 
     /// <summary>The current canonical binding string; empty when unbound.</summary>
-    public string Value { get; private set; } = string.Empty;
+    public string Value
+    {
+        get;
+        private set
+        {
+            field = value;
+            _capture.Show(value);
+        }
+    } = string.Empty;
 
     /// <summary>Raised only when the user produces a VALID, complete binding.</summary>
     public event Action<string>? ValueChanged;
@@ -143,7 +154,7 @@ internal sealed class HotkeyBindingEditor
     /// An optional second line under the title. Null — the Settings shape — renders nothing.
     /// </param>
     /// <param name="stackPickers">
-    /// Place the pickers BELOW the text rather than beside it. For narrow hosts; see the layout
+    /// Place the capture box BELOW the text rather than beside it. For narrow hosts; see the layout
     /// paragraph in the type's remarks.
     /// </param>
     public HotkeyBindingEditor(
@@ -154,6 +165,7 @@ internal sealed class HotkeyBindingEditor
         bool stackPickers = false)
     {
         _includeNone = includeNone;
+        _capture = new HotkeyCaptureBox(title, KeyComboWidth);
 
         // 148: wide enough for "No modifier" and "Ctrl + Shift" beside the chevron — at 120 the
         // owner's first live look read "No modifie" (2026-08-30).
@@ -232,6 +244,7 @@ internal sealed class HotkeyBindingEditor
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+            TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center
         };
 
@@ -253,32 +266,54 @@ internal sealed class HotkeyBindingEditor
             };
         }
 
-        var pickers = new StackPanel
+        var pickers = new FlowPanel
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = PickerSpacing,
+            HorizontalSpacing = PickerSpacing,
+            VerticalSpacing = PickerSpacing,
             HorizontalAlignment = stackPickers ? HorizontalAlignment.Left : HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = stackPickers ? new Thickness(0, 10, 0, 0) : new Thickness(0)
+            Margin = new Thickness(0, 8, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Children = { _modifierCombo, _keyCombo }
         };
-        pickers.Children.Add(_modifierCombo);
-        pickers.Children.Add(_keyCombo);
+        Button toggle = null!;
+        toggle = AppTheme.CreateIconButton("\uE70D", string.Empty, (_, _) =>
+        {
+            pickers.Visibility = pickers.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+            LabelToggle(toggle, title, pickers.Visibility == Visibility.Visible);
+            // Hiding an unfinished edit drops it, or its note would describe pickers nobody sees.
+            if (pickers.Visibility == Visibility.Collapsed && IsIncomplete) SetValue(Value);
+        });
+        LabelToggle(toggle, title, open: false);
+
+        _capture.Captured += canonical =>
+        {
+            var changed = canonical != Value;
+            SetValue(canonical);
+            if (changed) ValueChanged?.Invoke(canonical);
+        };
 
         UIElement body;
         if (stackPickers)
         {
-            body = new StackPanel { Children = { text, pickers } };
+            var box = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = PickerSpacing,
+                Margin = new Thickness(0, 10, 0, 0),
+                Children = { _capture.Root, toggle }
+            };
+            body = new StackPanel { Children = { text, box } };
         }
         else
         {
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            Grid.SetColumn(text, 0);
-            Grid.SetColumn(pickers, 1);
-            grid.Children.Add(text);
-            grid.Children.Add(pickers);
-            body = grid;
+            body = new FlowPanel
+            {
+                HorizontalSpacing = PickerSpacing,
+                VerticalSpacing = PickerSpacing,
+                StretchItems = true,
+                PushAfterFirst = true,
+                Children = { text, _capture.Root, toggle }
+            };
         }
 
         Root = new Border
@@ -289,8 +324,16 @@ internal sealed class HotkeyBindingEditor
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(16, 12, 16, 12),
             Margin = new Thickness(0, 0, 0, 8),
-            Child = body
+            Child = new StackPanel { Children = { body, _capture.Message, pickers } }
         };
+    }
+
+    private static void LabelToggle(Button toggle, string title, bool open)
+    {
+        var label = open ? "Hide the list" : "Choose from a list";
+        AppTheme.SetIconLabel(toggle, label);
+        // One such button per row, so the spoken name says whose list it is.
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, $"{title}, {char.ToLowerInvariant(label[0])}{label[1..]}");
     }
 
     /// <summary>
@@ -398,13 +441,6 @@ internal sealed class HotkeyBindingEditor
             if (nested is not null) return nested;
         }
         return null;
-    }
-
-    /// <summary>Enable or disable both pickers together.</summary>
-    public void SetEnabled(bool enabled)
-    {
-        _modifierCombo.IsEnabled = enabled;
-        _keyCombo.IsEnabled = enabled;
     }
 
     /// <summary>

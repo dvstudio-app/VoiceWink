@@ -95,6 +95,7 @@ internal static class ParakeetEphemeralChild
     /// <see cref="Outcome.Faulted"/>; a cancellation on <paramref name="ct"/> is <see cref="Outcome.Cancelled"/>.</param>
     /// <param name="healthBudgetOverride">Test seam only: the health budget is 30 s wall-clock,
     /// and the never-healthy branch is untestable at that cost. Production callers pass nothing.</param>
+    /// <param name="verifySignature">Test seam only: the signature half of the spawn gate.</param>
     internal static async Task<Result> RunAsync(
         string label,
         IParakeetServerLauncher launcher,
@@ -105,7 +106,8 @@ internal static class ParakeetEphemeralChild
         ParakeetLaunchMode mode,
         Func<IParakeetServerChild, Uri, CancellationToken, Task<bool>> body,
         CancellationToken ct,
-        TimeSpan? healthBudgetOverride = null)
+        TimeSpan? healthBudgetOverride = null,
+        Func<string, AuthenticodeSignature.Verdict>? verifySignature = null)
     {
         IParakeetServerChild? child = null;
         var outcome = Outcome.Faulted;
@@ -156,20 +158,10 @@ internal static class ParakeetEphemeralChild
 
         async Task<(Outcome, bool)> RunCoreAsync()
         {
-            // The caller may have been cancelled while resolving its inputs — do not even hash after it.
-            ct.ThrowIfCancellationRequested();
-
-            var gate = ParakeetSpawnGate.Check(exePath, expectedExeSha256);
-            if (!gate.Spawnable)
+            if (!await MaySpawnAsync().ConfigureAwait(false))
             {
-                // {LocalException}: the reason can embed a certificate subject (see ParakeetServerProcess).
-                Logger.Warning("{Label}: refusing to spawn - {LocalException}", label, LogValueSanitizer.SingleLine(gate.RefusalReason));
                 return (Outcome.GateRefused, false);
             }
-
-            // Hashing 59 MB takes real time; a hotkey pressed during it must not cost a ~1 GB
-            // child that dies one line later.
-            ct.ThrowIfCancellationRequested();
 
             child = launcher.TryLaunch(exePath, ggufPath, mode);
             if (child is null)
@@ -185,7 +177,8 @@ internal static class ParakeetEphemeralChild
             string? pin = null; // TRN-68: the adapter token the CURRENT child was spawned with
             // The per-await bound the production loop carries: without it a listening-but-silent
             // child parks this task on the named client's 5-minute timeout and the budget never fires.
-            using (var health = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            var health = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            try
             {
                 health.CancelAfter(healthBudget);
                 try
@@ -202,10 +195,8 @@ internal static class ParakeetEphemeralChild
                         }
                         // TRN-68: the child's OWN rows decide, before health (the same rule the resident
                         // spawn applies). Kill-and-CONFIRM the integrated-adapter child, then spawn the
-                        // pinned one under the SAME health budget: the rows print in the child's first
-                        // few hundred ms, so the pinned child normally has nearly the whole budget; rows
-                        // that arrive late leave it less, and the worst case is a NeverHealthy warm-up
-                        // (no verdict, no mark this launch) — a stated residual, not a hazard. The
+                        // pinned one under a health budget of its own, as the resident spawn does (LAI-46: the
+                        // file check before it must not use the budget up). The
                         // confirm wait is the same synchronous RetireWait the resident Retire pays, so a
                         // recording admitted during it can be delayed by up to that wait. An
                         // unconfirmed exit ends the run: the child is handed back for the TRN-57
@@ -238,7 +229,14 @@ internal static class ParakeetEphemeralChild
                                     return (Outcome.RespawnBlocked, false);
                                 }
                                 child.Dispose();
-                                ct.ThrowIfCancellationRequested(); // a cancelled warm-up must not pay the pinned spawn
+                                child = null; // a refused or cancelled respawn leaves nothing for the finally to kill
+                                // A new source, not a later deadline: the old one may already have fired in the wait above.
+                                health.Dispose();
+                                health = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                if (!await MaySpawnAsync().ConfigureAwait(false))
+                                {
+                                    return (Outcome.GateRefused, false);
+                                }
                                 child = launcher.TryLaunch(exePath, ggufPath, mode, pin);
                                 if (child is null)
                                 {
@@ -246,6 +244,8 @@ internal static class ParakeetEphemeralChild
                                     return (Outcome.LaunchFailed, false);
                                 }
                                 baseUri = null;
+                                spawnedUtc = DateTime.UtcNow;
+                                health.CancelAfter(healthBudget);
                                 continue;
                             }
                         }
@@ -267,6 +267,10 @@ internal static class ParakeetEphemeralChild
                     // The bound fired mid-await — same disposition as walking out of the loop.
                 }
             }
+            finally
+            {
+                health.Dispose();
+            }
             if (!healthy)
             {
                 // Explicitly NOT "baseUri is null": a child whose port is known but which never
@@ -280,6 +284,23 @@ internal static class ParakeetEphemeralChild
             // the capture, hence the `!`.
             var succeeded = await body(child!, baseUri!, ct).ConfigureAwait(false);
             return (Outcome.Ran, succeeded);
+        }
+
+        // Before EVERY launch, the pinned respawn included (LAI-46), and off the caller's thread.
+        async Task<bool> MaySpawnAsync()
+        {
+            // The caller may have been cancelled while resolving its inputs — do not even hash after it.
+            ct.ThrowIfCancellationRequested();
+            var gate = await Task.Run(() => ParakeetSpawnGate.Check(exePath, expectedExeSha256, verifySignature)).ConfigureAwait(false);
+            // Hashing 59 MB takes real time; a hotkey pressed during it must not cost a ~1 GB
+            // child that dies one line later.
+            ct.ThrowIfCancellationRequested();
+            if (!gate.Spawnable)
+            {
+                // {LocalException}: the reason can embed a certificate subject (see ParakeetServerProcess).
+                Logger.Warning("{Label}: refusing to spawn - {LocalException}", label, LogValueSanitizer.SingleLine(gate.RefusalReason));
+            }
+            return gate.Spawnable;
         }
     }
 }

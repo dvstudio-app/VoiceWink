@@ -97,7 +97,7 @@ public sealed class LocalModelPreparer
         return result;
     }
 
-    /// <summary>TRN-118: decodes a file on the model already prepared for it; if another was loaded since, prepares it once more, then refuses.</summary>
+    /// <summary>TRN-118, TRN-125: decodes on the model already prepared for this file or dictation; if another was loaded since, prepares it once more, then refuses.</summary>
     public async Task<string> TranscribePreparedAsync(
         string modelName, string? language, Func<CancellationToken, Task<string>> decode, CancellationToken ct)
     {
@@ -109,7 +109,7 @@ public sealed class LocalModelPreparer
         catch (Exception ex) when (ex is SpeechModelNotReadyException { Reason: SpeechModelNotReadyReason.ModelChanged }
             or Helpers.GpuSelfTestRefusedException { Kind: Helpers.GpuSelfTestRefusedException.Reason.Unstable })
         {
-            Serilog.Log.Information("Another speech model was loaded before the file's decode; loading {Model} again (TRN-118)", modelName);
+            Serilog.Log.Information("Another speech model was loaded before this decode; loading {Model} again (TRN-118)", modelName);
             if (await PrepareAsync(modelName, language, ct).ConfigureAwait(false) != PrepareOutcome.Loaded)
                 throw;
         }

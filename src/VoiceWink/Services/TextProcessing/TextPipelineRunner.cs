@@ -21,17 +21,20 @@ public sealed class TextPipelineRunner
     private readonly FillerWordManager _fillerWordManager;
     private readonly TranscriptionTextFormatter _textFormatter;
     private readonly WordReplacementService _wordReplacement;
+    private readonly SnippetService? _snippets;
 
     public TextPipelineRunner(
         TranscriptionOutputFilter outputFilter,
         FillerWordManager fillerWordManager,
         TranscriptionTextFormatter textFormatter,
-        WordReplacementService wordReplacement)
+        WordReplacementService wordReplacement,
+        SnippetService? snippets = null)
     {
         _outputFilter = outputFilter;
         _fillerWordManager = fillerWordManager;
         _textFormatter = textFormatter;
         _wordReplacement = wordReplacement;
+        _snippets = snippets;
     }
 
     /// <summary>
@@ -45,9 +48,38 @@ public sealed class TextPipelineRunner
     /// attempt, which would re-apply the English list to a German recording. Null when the
     /// caller has none. Only the filler stage reads it (<see cref="FillerWordManager.EffectiveWords"/>);
     /// null and <c>auto</c> both mean "unknown, apply".</param>
-    public string Run(string rawText, string? language = null)
+    /// <param name="changes">ENH-55: told the text after each stage, so it can name those that changed it.</param>
+    public string Run(string rawText, string? language = null, Helpers.TextChanges? changes = null)
+        => FormatAndReplace(MachineClean(rawText, language, changes), rawText, changes);
+
+    /// <summary>DCT-14: <see cref="Run"/> for a dictation; when the whole dictation is a snippet's trigger phrase, the saved text instead.</summary>
+    /// <param name="wholeDictation">False when part of the recording was lost, so what is left cannot be the trigger.</param>
+    public (string Text, bool IsSnippet) RunDictation(
+        string rawText, string? language = null, Helpers.TextChanges? changes = null, bool wholeDictation = true)
     {
-        var text = MachineClean(rawText, language);
+        var snippets = wholeDictation ? _snippets?.Load() : null;
+        if (snippets is not { Count: > 0 }) return (Run(rawText, language, changes), false);
+
+        // Compared after each stage: noise tags must be gone first, and a filler word or a mishearing a rule corrects may still be in the way.
+        var text = _outputFilter.Filter(rawText);
+        changes?.Note(Helpers.TextChanges.Brackets, text);
+        if (Saved() is { } afterTags) return (afterTags, true);
+        text = _fillerWordManager.Filter(text, language);
+        changes?.Note(Helpers.TextChanges.FillerWords, text);
+        if (Saved() is { } afterFillers) return (afterFillers, true);
+        text = FormatAndReplace(text, rawText, changes);
+        return Saved() is { } afterRules ? (afterRules, true) : (text, false);
+
+        string? Saved()
+        {
+            if (!snippets.TryGetValue(Helpers.SnippetMatch.Key(text), out var saved)) return null;
+            changes?.Note(Helpers.TextChanges.Snippet, saved);
+            return saved;
+        }
+    }
+
+    private string FormatAndReplace(string text, string? rawText, Helpers.TextChanges? changes)
+    {
         try
         {
             text = _textFormatter.Format(text);
@@ -56,6 +88,7 @@ public sealed class TextPipelineRunner
         {
             Logger.Warning(ex, "Text formatting failed, continuing with unformatted text");
         }
+        changes?.Note(Helpers.TextChanges.LineBreaks, text);
 
         // ── The machine/user boundary ───────────────────────────────────────────────────────
         // Everything above is MACHINE-owned: the transcriber's output, then three stages that
@@ -87,12 +120,19 @@ public sealed class TextPipelineRunner
         {
             Logger.Warning(ex, "Word replacement failed, continuing with unmodified text");
         }
+        changes?.Note(Helpers.TextChanges.Replacements, text);
         return text;
     }
 
     /// <summary>The removal-only stages (output filter, then filler words) without the formatter or the user's word replacements — what the trigger-image gate checks, so a leading "um" no longer hides the trigger while a replacement-made trigger still fails (IMG-29).</summary>
-    public string MachineClean(string rawText, string? language = null)
-        => _fillerWordManager.Filter(_outputFilter.Filter(rawText), language);
+    public string MachineClean(string rawText, string? language = null, Helpers.TextChanges? changes = null)
+    {
+        var text = _outputFilter.Filter(rawText);
+        changes?.Note(Helpers.TextChanges.Brackets, text);
+        text = _fillerWordManager.Filter(text, language);
+        changes?.Note(Helpers.TextChanges.FillerWords, text);
+        return text;
+    }
 
     /// <summary>The terms plus each term's <see cref="MachineClean"/> form, so a filler cut out of a hint ("C" from "C++") cannot leave a fragment that passes as a new word (IMG-29).</summary>
     public IReadOnlyList<string> WithMachineCleanedTerms(IReadOnlyList<string> terms, string? language = null)

@@ -45,10 +45,9 @@ namespace VoiceWink.Services.Licensing;
 /// correctness lens). Two accepted residuals, both fail-CLOSED and both the same class as LIC-11's:
 /// a forward clock fault while the app runs stamps a far-future last-seen; and a trial STARTED
 /// under a backdated clock is measured from that start once the clock is corrected. Recovery for
-/// either is manual and clears BOTH legs with the app closed — <see cref="FirstRunTattoo.ClearAll"/>
-/// for the registry store plus the two settings keys; <see cref="FirstRunTattoo.ClearAll"/> alone
-/// leaves the settings leg, which re-seeds the registry at the next launch, and a running instance
-/// re-persists its snapshot at the next hourly write.</para>
+/// either is manual (docs/runbooks/support-licensing.md §9) and clears BOTH legs with the app closed:
+/// one leg left behind re-seeds the other at the next launch, and a running instance still holds the
+/// old values and writes them back.</para>
 ///
 /// <para><b>Legacy migration — the owner's policy (a), confirmed 2026-09-06.</b> Pre-PR-A releases
 /// cleared the trial stamp at activation and at deactivation and never wrote the durable store, so a

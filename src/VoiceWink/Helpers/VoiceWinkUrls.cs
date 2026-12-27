@@ -5,7 +5,7 @@ namespace VoiceWink.Helpers;
 /// when the LemonSqueezy merchant profile or marketing site is restructured.
 ///
 /// <para>The <c>voicewink.app</c> marketing domain is the stable surface. The
-/// <c>/</c>, <c>/buy</c>, <c>/byok-setup</c> and <c>/microphone-check</c> paths are a frozen contract owned by the
+/// <c>/</c>, <c>/buy</c>, <c>/byok-setup</c>, <c>/microphone-check</c> and <c>/for-it</c> paths are a frozen contract owned by the
 /// <c>voicewink-site</c> web repo — they are baked into every shipped installer and must never
 /// be renamed. (<c>/trial</c> was one of them until LIC-21, 2026-09-06: no build after v1.76.368
 /// emits it, and the site keeps the route answering only for the installers already in the
@@ -69,6 +69,9 @@ internal static class VoiceWinkUrls
 
     /// <summary>Steps for turning off noise cancellation, opened from the microphone test's cut-found card (AUD-52).</summary>
     public const string MicrophoneHelp = "https://voicewink.app/microphone-check?src=app-mic";
+
+    /// <summary>What the app does on a PC, for IT teams, behind About's Help card (SITE-5); the link shares the <c>app</c> tag.</summary>
+    public const string ForIt = "https://voicewink.app/for-it?src=app";
 
     /// <summary>Support contact (REL-3 "Report a problem"). Routed via the DV Studio domain.</summary>
     public const string SupportEmail = "support@dvstudio.app";

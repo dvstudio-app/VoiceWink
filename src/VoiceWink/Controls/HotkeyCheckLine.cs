@@ -55,13 +55,14 @@ internal sealed class HotkeyCheckLine
     internal void SetActive(bool active)
     {
         _active = active;
+        HotkeyCapture.EndAny(); // a cached step is left without its box being unloaded
         _hotkeys.CheckPassThrough.Gate = active ? ForegroundOwnership.IsForegroundOurs : null;
         Restart();
     }
 
     /// <summary>Whether this key press is the hotkey being checked, which must not also open a drop-down or press a button.</summary>
     internal bool Takes(global::Windows.System.VirtualKey key)
-        => _active && _binding is { } binding && (int)key == HotkeyService.MapKeyCodeToVk(binding.Trigger)
+        => _active && !HotkeyCapture.InProgress && _binding is { } binding && (int)key == HotkeyService.MapKeyCodeToVk(binding.Trigger)
            && HotkeyModifierMatch.IsSatisfiedBy(binding, _hotkeys.KeyDownProbe, _altGrLayout);
 
     private void Restart()
@@ -73,7 +74,7 @@ internal sealed class HotkeyCheckLine
 
     private void Poll()
     {
-        if (!ForegroundOwnership.IsForegroundOurs())
+        if (HotkeyCapture.InProgress || !ForegroundOwnership.IsForegroundOurs())
         {
             _watch.Reset(_binding);
             return;

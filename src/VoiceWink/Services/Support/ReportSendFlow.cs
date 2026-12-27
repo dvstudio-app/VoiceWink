@@ -33,13 +33,15 @@ public enum ReportSendOutcome
     /// <summary>The bundle could not be written — or, on a retry, is no longer on disk —
     /// fail-closed, no email launched.</summary>
     BundleFailed,
+    /// <summary>REL-66: the user closed the dialog before the hand-off; this run's bundle was deleted and no email launched.</summary>
+    Abandoned,
 }
 
 /// <summary>
 /// What one step of the send returned: the outcome plus the bundle path the caller must carry into
 /// the next step. <see cref="BundlePath"/> is null when no attachment was requested, when the
-/// bundle was never built, when it was found missing, and after a MAPI hand-off (the file is
-/// deleted then) — so a non-null path always means "a kept bundle exists at this path and
+/// bundle was never built, when it was found missing, and after a MAPI hand-off or an abandoned
+/// send (the file is deleted then) — so a non-null path always means "a kept bundle exists at this path and
 /// something still has to happen to it".
 /// </summary>
 public readonly record struct ReportSendResult(ReportSendOutcome Outcome, string? BundlePath);
@@ -100,7 +102,7 @@ public sealed class ReportSendFlow
             try { File.Delete(path); }
             catch (Exception ex)
             {
-                Logger.Warning(ex, "Report bundle could not be deleted after hand-off; the 7-day "
+                Logger.Warning(ex, "Report bundle could not be deleted; the 7-day "
                     + "Reports sweep will remove it");
             }
         };
@@ -130,6 +132,7 @@ public sealed class ReportSendFlow
     /// budget: appended to the body, the one line that names the build on a no-logs report was
     /// exactly what a long description cut off. MAPI has no budget, so there it is simply appended;
     /// the mailto leg reserves it (<see cref="SupportBundle.BuildMailto(string, string, string, string?)"/>).</para>
+    /// <para><paramref name="abandoned"/> (REL-66) is read off the UI thread before each step that builds or launches; an email app already asked is never called back.</para>
     /// </summary>
     public ReportSendResult Run(
         string recipient,
@@ -138,7 +141,8 @@ public sealed class ReportSendFlow
         SupportBundleOptions? bundleOptions,
         string logsDir,
         string reportsDir,
-        string? footer = null)
+        string? footer = null,
+        Func<bool>? abandoned = null)
     {
         footer ??= string.Empty;
         // REL-25 item 2. An ENTRY line is what makes the three states of "Open Email did nothing"
@@ -150,6 +154,8 @@ public sealed class ReportSendFlow
         Logger.Information("Report send starting: attachment={AttachmentRequested}", bundleOptions != null);
 
         string? zipPath = null;
+        if (Abandoned())
+            return new ReportSendResult(ReportSendOutcome.Abandoned, null);
         if (bundleOptions != null)
         {
             Directory.CreateDirectory(reportsDir);
@@ -168,16 +174,30 @@ public sealed class ReportSendFlow
                 return new ReportSendResult(ReportSendOutcome.BundleFailed, null);
         }
 
+        if (Abandoned())
+            return new ReportSendResult(ReportSendOutcome.Abandoned, null);
         var result = AttemptMapi(recipient, subject, body + footer, zipPath);
         if (result.Outcome == ReportSendOutcome.MapiDeclined && !MapiUsableOnThisHost())
         {
             // Not a decline the user can do anything about: the process never asks a mail client
             // here (REL-27), so a retry offer would be a promise that cannot be kept. Take the
             // fallback directly — the pre-REL-29 behaviour on exactly these machines.
+            if (Abandoned())
+                return new ReportSendResult(ReportSendOutcome.Abandoned, null);
             Logger.Information("Report send: Simple MAPI is refused on this host, so no retry is offered - taking the mailto fallback directly");
             return FallbackToMailto(recipient, subject, body, result.BundlePath, footer);
         }
         return result;
+
+        // Deletes only the bundle this run built, so a zip promised to a retry is out of reach.
+        bool Abandoned()
+        {
+            if (abandoned?.Invoke() != true) return false;
+            Logger.Information("Report send abandoned: the dialog was closed before the hand-off");
+            if (zipPath != null)
+                DeleteBundle(zipPath);
+            return true;
+        }
     }
 
     /// <summary>
@@ -286,7 +306,8 @@ public sealed class ReportSendFlow
                 Logger.Warning("Report send refused: the kept bundle is no longer on disk");
                 return new ReportSendResult(ReportSendOutcome.BundleFailed, null);
             }
-            handedToMapi = SendViaMapi(recipient, subject, body, zipPath, reason => declineReason = reason);
+            // REL-78: the mailto leg converts in BuildMailto; this is the one conversion for both MAPI attempts.
+            handedToMapi = SendViaMapi(recipient, subject, SupportBundle.CrLf(body), zipPath, reason => declineReason = reason);
         }
 
         if (handedToMapi)

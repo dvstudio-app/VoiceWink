@@ -10,6 +10,7 @@ using VoiceWink.Controls;
 using VoiceWink.Helpers;
 using VoiceWink.Services.System;
 using VoiceWink.ViewModels;
+using VoiceWink.Views.Dialogs;
 
 namespace VoiceWink.Views.Pages;
 
@@ -28,6 +29,7 @@ public sealed class DictionaryPage : Page
     private StackPanel? _replacementList;
     private StatusMessage? _statusMessage;
     private readonly UndoOffer _undo = new(); // HIS-26
+    private SnippetsCard? _snippetsCard; // DCT-14
     private TextBlock? _vocabReachLine; // DCT-12: what uses the vocabulary words right now
     // DCT-2: edit-in-place state for the Word Replacements card. The two input boxes double as
     // the editor: Edit on a row loads it here, the Add button reads Save and a Cancel appears
@@ -68,6 +70,9 @@ public sealed class DictionaryPage : Page
             _viewModel.VocabularyWords.CollectionChanged += _vocabCollectionChanged;
             _viewModel.WordReplacements.CollectionChanged += _replacementsCollectionChanged;
             _ = _viewModel.LoadAsync();
+            if (_snippetsCard is null) return;
+            _snippetsCard.IsUnloaded = false;
+            _ = _snippetsCard.LoadAsync();
         };
         this.Unloaded += OnUnloaded;
     }
@@ -105,6 +110,7 @@ public sealed class DictionaryPage : Page
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         _isUnloaded = true;
+        if (_snippetsCard != null) _snippetsCard.IsUnloaded = true;
         _viewModel.VocabularyWords.CollectionChanged -= _vocabCollectionChanged;
         _viewModel.WordReplacements.CollectionChanged -= _replacementsCollectionChanged;
     }
@@ -130,7 +136,7 @@ public sealed class DictionaryPage : Page
             // prompt-stack data and still ride live-dictation hints (see the note above) — and
             // the Models page still states it where it actually bites, on the Deepgram/ElevenLabs
             // rows ("Dictionary is off — only trigger words will be sent.").
-            "Use your vocabulary and word replacements to improve transcriptions.",
+            "Use your vocabulary, word replacements and snippets.",
             settings.GetBool(AppDefaults.DictionaryEnabled, true),
             isOn =>
             {
@@ -149,6 +155,7 @@ public sealed class DictionaryPage : Page
             {
                 AppTheme.CreateSecondaryButton("Export", async (_, _) => await ExportDictionaryAsync()),
                 AppTheme.CreateSecondaryButton("Import", async (_, _) => await ImportDictionaryAsync()),
+                AppTheme.CreateSecondaryButton("Import from Handy", async (_, _) => await ImportFromHandyAsync()), // DCT-17
             },
         };
 
@@ -169,13 +176,14 @@ public sealed class DictionaryPage : Page
             Visibility = Visibility.Collapsed
         };
         _statusMessage = new StatusMessage(statusBlock);
+        _snippetsCard = new SnippetsCard(_viewModel.Snippets, _undo, text => _statusMessage.Show(text), _statusMessage.Clear);
 
         // ── Page layout ───────────────────────────────────────────────
         // DCT-12: replacements work with every model, so they lead unless the speech model takes the words.
         var (first, second) = reach is { Speech: true } ? (vocabCard, replacementsCard) : (replacementsCard, vocabCard);
         var pageContent = new StackPanel
         {
-            Children = { header, enableToggle, transferButtons, first, second, statusBlock }
+            Children = { header, enableToggle, transferButtons, first, second, _snippetsCard.Element, statusBlock }
         };
 
         AppTheme.SetPageScrollContent(this, pageContent);
@@ -226,6 +234,7 @@ public sealed class DictionaryPage : Page
             }
             var result = await _viewModel.ImportAsync(backup);
             _statusMessage?.Clear(); // DCT-11
+            if (_snippetsCard != null) await _snippetsCard.LoadAsync();
             await ShowInfoAsync("Dictionary imported", BackupImportSummary.Describe(result, BackupParts.Dictionary));
         }
         catch (BackupFileRefusedException ex)
@@ -240,6 +249,11 @@ public sealed class DictionaryPage : Page
         }
     }
 
+    private async Task ImportFromHandyAsync()
+    {
+        if (await HandyImport.RunAsync(this, _viewModel, ShowInfoAsync)) _statusMessage?.Clear(); // DCT-11
+    }
+
     private Task ShowInfoAsync(string title, string message)
         => _isUnloaded ? Task.CompletedTask : AppTheme.ShowMessageAsync(XamlRoot, title, message);
 
@@ -251,7 +265,7 @@ public sealed class DictionaryPage : Page
         // Section header
         var sectionHeader = new TextBlock
         {
-            Text = "Custom Vocabulary",
+            Text = "Custom vocabulary",
             FontSize = 17,
             FontWeight = FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
@@ -391,7 +405,7 @@ public sealed class DictionaryPage : Page
         // Section header
         var sectionHeader = new TextBlock
         {
-            Text = "Word Replacements",
+            Text = "Word replacements",
             FontSize = 17,
             FontWeight = FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
@@ -584,7 +598,7 @@ public sealed class DictionaryPage : Page
     }
 
     /// <summary>DCT-12: the boxes stay editable while a save runs, so typing for the next entry survives it.</summary>
-    private static void ClearIfUnchanged(TextBox box, string submitted)
+    internal static void ClearIfUnchanged(TextBox box, string submitted)
     {
         if (box.Text == submitted) box.Text = "";
     }
@@ -695,6 +709,7 @@ public sealed class DictionaryPage : Page
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 FontStyle = Windows.UI.Text.FontStyle.Italic,
+                TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 4)
             });
             return;
@@ -719,6 +734,7 @@ public sealed class DictionaryPage : Page
             Text = word,
             FontSize = 13,
             Foreground = AppTheme.Brush(AppTheme.AccentBlueText),
+            TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center
         };
 
@@ -752,12 +768,18 @@ public sealed class DictionaryPage : Page
         deleteBorder.PointerExited += (_, _) => deleteBorder.Background = AppTheme.TransparentBrush;
         deleteBorder.Tapped += (_, _) => onDelete();
 
-        var pillContent = new StackPanel
+        // UI-74: a long phrase wraps, so its Remove button stays in the card.
+        var pillContent = new Grid
         {
-            Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto }
+            },
             Children = { wordText, deleteBorder }
         };
+        Grid.SetColumn(deleteBorder, 1);
 
         return new Border
         {
@@ -1004,7 +1026,7 @@ public sealed class DictionaryPage : Page
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     //  Compact accent button (smaller than AppTheme.CreateAccentButton)
     // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    private static Button CreateCompactAccentButton(string text)
+    internal static Button CreateCompactAccentButton(string text)
     {
         var btn = AppTheme.CreateCompactButton(text, isAccent: true);
         btn.Height = 34;

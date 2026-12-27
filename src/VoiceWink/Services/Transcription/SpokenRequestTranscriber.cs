@@ -50,15 +50,19 @@ internal sealed class SpokenRequestTranscriber
     /// <summary>Why the selected speech model cannot run now, or null.</summary>
     internal string? Refusal()
     {
-        var check = DictationReadinessService.ReadSpeechModel(_settings, _registry, _downloads, out var cloud, out _);
+        var check = DictationReadinessService.ReadSpeechModel(_settings, _registry, _downloads, out var cloud, out var engineCause, out _);
         if (cloud is null && check != SpeechModelCheck.Unknown && _localModels.TryResolve(SelectedModel()) is null)
             return UnusableModelSelection.PillMessage;
-        var readiness = DictationReadiness.Decide(new(LicenceCheck.Ok, check, cloud, MicrophoneCheck.Ok, ShortcutCheck.Ok, RewriteCheck.Off));
+        var readiness = DictationReadiness.Decide(new(LicenceCheck.Ok, check, cloud, MicrophoneCheck.Ok, ShortcutCheck.Ok, RewriteCheck.Off, engineCause));
         return readiness.IsReady ? null : readiness.Text;
     }
 
+    /// <summary>LNG-3: the language chosen now; a take keeps the one it started with, because the language shortcut works while the form is open.</summary>
+    internal string ChosenLanguage() => _settings.GetString(AppDefaults.SelectedLanguage, "auto");
+
     /// <summary>The words in <paramref name="wavPath"/>; throws only when <paramref name="ct"/> is cancelled.</summary>
-    internal async Task<SpokenRequestText> TranscribeAsync(string wavPath, CancellationToken ct)
+    /// <param name="language"><see cref="ChosenLanguage"/> as the take started.</param>
+    internal async Task<SpokenRequestText> TranscribeAsync(string wavPath, string language, CancellationToken ct)
     {
         // Again after the recording: Local only may have come on while the user spoke (ENH-50b).
         if (Refusal() is { } refusal) return new(refusal, Failed: true);
@@ -69,7 +73,7 @@ internal sealed class SpokenRequestTranscriber
         var elapsed = Stopwatch.StartNew();
         try
         {
-            var result = await RunAsync(model, wavPath, ct).ConfigureAwait(false);
+            var result = await RunAsync(model, wavPath, language, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             LogRun(OperationTiming.Describe(null, ct));
             return result;
@@ -100,7 +104,7 @@ internal sealed class SpokenRequestTranscriber
             model, elapsed.ElapsedMilliseconds, outcome);
     }
 
-    private async Task<SpokenRequestText> RunAsync(string model, string wavPath, CancellationToken ct)
+    private async Task<SpokenRequestText> RunAsync(string model, string wavPath, string language, CancellationToken ct)
     {
         // An instance of its own: the dictation's counts silent recordings in a row and keeps raw copies for debugging.
         var prepared = await new RecordingAudioPreparation { LogPrefix = SpokenRequestRecorder.LogPrefix }.PrepareAsync(wavPath, isRetry: false,
@@ -110,7 +114,7 @@ internal sealed class SpokenRequestTranscriber
         if (prepared.Blocked && !NoSpeechBlockPolicy.EngineDecides(model, prepared.DigitallySilent)) return nothingHeard;
 
         var (requested, effective) = AudioTranscribeLanguage.Resolve(model, _enhancement.IsEnabled,
-            _enhancement.GetActivePrompt(), _settings.GetString(AppDefaults.SelectedLanguage, "auto"));
+            _enhancement.GetActivePrompt(), language);
         var prepareLanguage = effective == "auto" ? null : effective;
         var isCloud = CloudModel(model) is not null;
         if (!isCloud)
@@ -132,7 +136,9 @@ internal sealed class SpokenRequestTranscriber
         var hints = TranscriptionHints.FromTerms((await _vocabulary.GetVocabularyContextAsync(ct).ConfigureAwait(false)).Terms);
         Task<string> Decode(CancellationToken token) => prepared.Blocked && transcriber is INoSpeechAwareTranscriber aware
             ? aware.TranscribeSuspectedNoSpeechAsync(wavPath, effective, hints, token)
-            : transcriber.TranscribeAsync(wavPath, effective, hints, false, token);
+            : transcriber is IProgressReportingTranscriber local // TRN-125: this entry checks the model
+                ? local.TranscribeAsync(wavPath, effective, hints, diarize: false, model, progress: null, token)
+                : transcriber.TranscribeAsync(wavPath, effective, hints, false, token);
         var raw = await TranscriptionConnectRetry.ExecuteAsync(
             token => isCloud ? Decode(token) : _localModels.TranscribePreparedAsync(model, prepareLanguage, Decode, token),
             onRetrying: null, ct).ConfigureAwait(false);

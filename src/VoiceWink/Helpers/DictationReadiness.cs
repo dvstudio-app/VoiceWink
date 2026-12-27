@@ -1,10 +1,12 @@
+using VoiceWink.Services.Transcription;
+
 namespace VoiceWink.Helpers;
 
 /// <summary>UI-53: the licence check; Unknown when the status could not be read.</summary>
 internal enum LicenceCheck { Ok, Blocked, Unknown }
 
-/// <summary>UI-53: the selected speech model's check; NoKey is a cloud model whose provider has no stored key, LocalOnly a cloud model while Local only is on (PRV-7).</summary>
-internal enum SpeechModelCheck { Ok, Downloading, NotDownloaded, NoKey, LocalOnly, Unknown }
+/// <summary>UI-53: the selected speech model's check; NoKey is a cloud model whose provider has no stored key, LocalOnly a cloud model while Local only is on (PRV-7), EngineUnavailable a local model whose engine cannot run in this build or on this processor (UI-68).</summary>
+internal enum SpeechModelCheck { Ok, Downloading, NotDownloaded, NoKey, LocalOnly, EngineUnavailable, Unknown }
 
 /// <summary>UI-53: whether Windows reports a capture device.</summary>
 internal enum MicrophoneCheck { Ok, None, Unknown }
@@ -18,10 +20,11 @@ internal enum RewriteCheck { Off, Ok, NeedsModel, NeedsKey, LocalOnly, Unknown }
 /// <summary>UI-53: the one click that fixes or tests what the status names.</summary>
 internal enum ReadinessFix { None, License, Models, MicrophoneCheck, AiEnhancement, Restart }
 
-/// <summary>UI-53: what dictation needs, each read on its own; <see cref="CloudProvider"/> names the provider when the speech model is a cloud one.</summary>
+/// <summary>UI-53: what dictation needs, each read on its own; <see cref="CloudProvider"/> names the provider when the speech model is a cloud one, <see cref="EngineCause"/> why its engine is unavailable when that is known.</summary>
 internal readonly record struct DictationFacts(
     LicenceCheck Licence, SpeechModelCheck SpeechModel, string? CloudProvider,
-    MicrophoneCheck Microphone, ShortcutCheck Shortcut, RewriteCheck Rewrite);
+    MicrophoneCheck Microphone, ShortcutCheck Shortcut, RewriteCheck Rewrite,
+    ParakeetUnavailableCause? EngineCause = null);
 
 /// <summary>UI-53: the status Home and the tray show: the first thing the user can fix, then what is still on its way, then what could not be checked.</summary>
 internal sealed record DictationReadiness(bool IsReady, string Text, ReadinessFix Fix, string? FixLabel)
@@ -50,6 +53,7 @@ internal sealed record DictationReadiness(bool IsReady, string Text, ReadinessFi
     internal static DictationReadiness Decide(DictationFacts f) =>
         f.Shortcut == ShortcutCheck.Dead ? new(false, HotkeyDeadText, ReadinessFix.Restart, "Restart")
         : f.Licence == LicenceCheck.Blocked ? new(false, LicenceBlockedText, ReadinessFix.License, "Open License")
+        : f.SpeechModel == SpeechModelCheck.EngineUnavailable ? new(false, EngineUnavailableMessage.For(f.EngineCause), ReadinessFix.Models, "Open Models")
         : f.SpeechModel == SpeechModelCheck.NotDownloaded ? new(false, NoModelText, ReadinessFix.Models, "Open Models")
         : f.SpeechModel == SpeechModelCheck.NoKey ? new(false, NoKeyText(f.CloudProvider), ReadinessFix.Models, "Open Models")
         : f.SpeechModel == SpeechModelCheck.LocalOnly ? new(false, LocalOnlySpeechText, ReadinessFix.Models, "Open Models")
@@ -97,7 +101,7 @@ internal sealed record DictationReadiness(bool IsReady, string Text, ReadinessFi
     internal static ReadyNoticeStep NextNoticeStep(bool armed, SpeechModelCheck model, bool ready, bool anyLocalModel) =>
         // A model was there before anything was seen missing: an existing install gets no notice.
         !armed && (anyLocalModel || model == SpeechModelCheck.Ok) ? ReadyNoticeStep.MarkShown
-        : model is SpeechModelCheck.Downloading or SpeechModelCheck.NotDownloaded ? ReadyNoticeStep.Arm
+        : model is SpeechModelCheck.Downloading or SpeechModelCheck.NotDownloaded or SpeechModelCheck.EngineUnavailable ? ReadyNoticeStep.Arm
         : armed && ready ? ReadyNoticeStep.Show
         : ReadyNoticeStep.Wait;
 }

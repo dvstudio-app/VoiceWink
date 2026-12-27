@@ -35,6 +35,7 @@ public partial class DictionaryViewModel : ObservableObject
     private readonly ImportExportService? _backup;
     private readonly SettingsService? _settings;
     private readonly EnhancementViewModel? _enhancement;
+    private readonly SnippetService? _snippets;
 
     public DictionaryViewModel(
         CustomVocabularyService vocabulary,
@@ -43,7 +44,8 @@ public partial class DictionaryViewModel : ObservableObject
         TextPipelineRunner pipeline,
         ImportExportService? backup = null,
         SettingsService? settings = null,
-        EnhancementViewModel? enhancement = null)
+        EnhancementViewModel? enhancement = null,
+        SnippetService? snippets = null)
     {
         _vocabulary = vocabulary;
         _dbFactory = dbFactory;
@@ -52,7 +54,12 @@ public partial class DictionaryViewModel : ObservableObject
         _backup = backup;
         _settings = settings;
         _enhancement = enhancement;
+        _snippets = snippets;
     }
+
+    /// <summary>DCT-14: the snippets, for the page's card.</summary>
+    internal SnippetService Snippets
+        => _snippets ?? throw new InvalidOperationException("Snippets aren't available in this session.");
 
     /// <summary>DCT-12: what the vocabulary words reach with the stored speech model and AI prompt; null when that cannot be read.</summary>
     internal VocabularyReach? CurrentVocabularyReach()

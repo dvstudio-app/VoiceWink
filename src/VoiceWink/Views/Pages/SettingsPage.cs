@@ -1,6 +1,7 @@
 using System.Reflection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Serilog;
 using SharpHook.Native;
 using VoiceWink.Controls;
@@ -22,17 +23,22 @@ public sealed class SettingsPage : Page
 
     private readonly SettingsViewModel _viewModel;
     private Border _shortcutsCard = null!;
+    private Border _historyCleanupCard = null!;
 
     /// <param name="scrollToShortcuts">Open scrolled to the Keyboard shortcuts card — the target of
     /// Home's hotkey link (<c>MainWindow.NavigateToHotkeySettings</c>).</param>
     /// <param name="openMicrophones">Open at the Microphone drop-down with its list open (UI-55).</param>
-    public SettingsPage(bool scrollToShortcuts = false, bool openMicrophones = false)
+    /// <param name="scrollToHistoryCleanup">Open scrolled to the History cleanup card (HIS-27).</param>
+    public SettingsPage(bool scrollToShortcuts = false, bool openMicrophones = false, bool scrollToHistoryCleanup = false)
     {
         RequestedTheme = AppTheme.ElementTheme;
         Background = AppTheme.Brush(AppTheme.ContentBg);
         _viewModel = App.Services.GetRequiredService<SettingsViewModel>();
         BuildUI();
         if (scrollToShortcuts) AppTheme.ScrollToOnLoad(this, () => _shortcutsCard);
+        // Focus lands on the card's last control, the period: a stray key on the switch would turn deletion on.
+        if (scrollToHistoryCleanup) AppTheme.ScrollToOnLoad(this, () => _historyCleanupCard, () =>
+            (FocusManager.FindLastFocusableElement(_historyCleanupCard) as Control)?.Focus(FocusState.Programmatic));
         if (openMicrophones) AppTheme.ScrollToOnLoad(this, () => _microphoneRow, () => _ = OpenMicrophonesAsync());
         Loaded += (_, _) => StartDeviceWatcher();
         Unloaded += (_, _) => StopDeviceWatcher();
@@ -117,6 +123,7 @@ public sealed class SettingsPage : Page
         // ── History cleanup / Your data / Settings backup ─────────────
         // Three cards where "Data Management" used to be one holding three topics.
         var historyCleanupCard = BuildHistoryCleanupCard();
+        _historyCleanupCard = historyCleanupCard; // the History page's auto-delete link scrolls here
         var yourDataCard = BuildYourDataCard();
         var settingsBackupCard = BuildSettingsBackupCard();
 
@@ -126,7 +133,7 @@ public sealed class SettingsPage : Page
         // (About / Legal / Support moved to the dedicated About sidebar page — AboutPage.cs)
 
         // ── General card ─────────────────────────────────────────────────
-        // Theme + the three window/startup behaviours. These four were LOOSE cards leading the
+        // Theme + the startup behaviours. These were LOOSE cards leading the
         // page while everything after them was grouped, so a reader got no orientation until the
         // sixth row (owner asked for a grouping pass, 2026-08-04). "Send Crash Reports" used to
         // sit here too and moved to Diagnostics, where it belongs — it is a privacy consent, and
@@ -163,8 +170,8 @@ public sealed class SettingsPage : Page
                 "built-in model thinking, updates and diagnostics.\n\n" +
                 "It keeps your license, API keys, " +
                 "the AI Enhancement switch and its provider and model choices, " +
-                "enhancements, App Modes, dictionary words and replacements, history entries, " +
-                "the selected speech model and language, the Local only switch, and your crash-report choice. " +
+                "enhancements, App Modes, dictionary words, replacements and snippets, history entries, " +
+                "the selected speech model and language, the Local only and Image generation switches, and your crash-report choice. " +
                 "Enhancement hotkeys that conflict with the default recording hotkey are cleared.",
                 "Reset", destructive: true, this.XamlRoot);
 
@@ -178,11 +185,11 @@ public sealed class SettingsPage : Page
             }
         });
 
-        // Relaunch Wizard + Reset All sit in a single horizontal row.
-        var actionButtons = new StackPanel
+        // Relaunch Wizard + Reset All share a row while both fit.
+        var actionButtons = new FlowPanel
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
+            HorizontalSpacing = 8,
+            VerticalSpacing = 8,
             Margin = new Thickness(0, 8, 0, 0),
             Children = { wizardButton, resetAllButton },
         };
@@ -209,6 +216,7 @@ public sealed class SettingsPage : Page
                 // Roughly descending frequency, and the two cards that can delete user data sit
                 // next to each other instead of one being buried mid-page.
                 header,
+                BuildSearch(),
                 generalCard,
                 shortcutsCard,
                 audioCard,
@@ -219,6 +227,7 @@ public sealed class SettingsPage : Page
                 yourDataCard,
                 settingsBackupCard,
                 diagnosticsCard,
+                BuildAdvancedGroup(settings),
                 actionButtons,
                 versionLabel
             }
@@ -227,14 +236,14 @@ public sealed class SettingsPage : Page
         AppTheme.SetPageScrollContent(this, pageContent);
     }
 
-    /// <summary>Keyboard shortcuts section — the four role hotkey rows (HKY-3: each is a
+    /// <summary>Keyboard shortcuts section — the five role hotkey rows (HKY-3: each is a
     /// modifier picker plus a key picker).</summary>
     private Border BuildKeyboardShortcutsCard()
     {
         var sectionHeader = AppTheme.CreateSectionHeader("Keyboard shortcuts");
         sectionHeader.Margin = new Thickness(0, 0, 0, 12); // No top margin for first card
 
-        // Conflict warning (shared across all four hotkeys)
+        // Conflict warning (shared across all five hotkeys)
         var warningText = new TextBlock
         {
             FontSize = 12,
@@ -245,7 +254,7 @@ public sealed class SettingsPage : Page
         UpdateHotkeyWarning(warningText, _viewModel.HotkeyModifier);
 
         // HKY-3: each row is a HotkeyBindingEditor (modifier picker + key picker presented as one
-        // value). The four rows previously recovered their control by walking the child Grid and
+        // value). The rows previously recovered their control by walking the child Grid and
         // taking the first ComboBox — which a second dropdown would have silently broken.
         //
         // The rows are built by iterating HotkeyRole rather than being listed one by one, so a new
@@ -274,11 +283,15 @@ public sealed class SettingsPage : Page
         foreach (var role in HotkeyBindingSnapshot.AllRoles)
         {
             if (role == HotkeyRole.Recording) continue;
+            if (role == HotkeyRole.GenerateImage && !ImageHotkeyShown) continue;
             content.Children.Add(editors[role].Root);
         }
 
         return AppTheme.CreateCard(content);
     }
+
+    // IMG-43, shortcut: a set image key stays listed while images are off, because the hook still takes that key; hide it once HotkeyService frees the key.
+    private bool ImageHotkeyShown => _viewModel.ImageGenerationOn || !string.IsNullOrEmpty(_viewModel.HotkeyFor(HotkeyRole.GenerateImage));
 
     /// <summary>The Settings row label for a role. Total, so a new role cannot render untitled.</summary>
     private static string RowTitleFor(HotkeyRole role) => role switch
@@ -287,12 +300,13 @@ public sealed class SettingsPage : Page
         HotkeyRole.PasteLast => "Paste last hotkey",
         HotkeyRole.RedoLast => "Redo last hotkey",
         HotkeyRole.GenerateImage => "Generate image hotkey",
+        HotkeyRole.SwitchLanguage => "Switch language hotkey",
         _ => throw new ArgumentOutOfRangeException(nameof(role), role, "Untitled hotkey role"),
     };
 
     /// <summary>
-    /// One hotkey row. All four behave identically apart from which settings property they read
-    /// and write, so the conflict flow lives here once rather than in four near-copies.
+    /// One hotkey row. All five behave identically apart from which settings property they read
+    /// and write, so the conflict flow lives here once rather than in five near-copies.
     /// </summary>
     private HotkeyBindingEditor BuildHotkeyRow(
         string title,
@@ -463,7 +477,7 @@ public sealed class SettingsPage : Page
 
         var soundFeedback = AppTheme.CreateToggleSetting(
             "Sound feedback",
-            "Play beeps when starting/stopping recording",
+            "Plays sounds for start, stop and errors",
             _viewModel.IsSoundFeedbackEnabled,
             v => _viewModel.IsSoundFeedbackEnabled = v);
         StripCardBorder(soundFeedback);
@@ -475,35 +489,10 @@ public sealed class SettingsPage : Page
             v => _viewModel.IsSystemMuteEnabled = v);
         StripCardBorder(muteSystem);
 
-        // Audio resumption delay slider
-        var resumptionLabel = new TextBlock
-        {
-            FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.SubtleText),
-            Text = $"Unmute delay after recording: {_viewModel.AudioResumptionDelay:F1}s",
-            Margin = new Thickness(4, 8, 0, 0)
-        };
-        var resumptionSlider = new Slider
-        {
-            Minimum = 0,
-            Maximum = 3,
-            StepFrequency = 0.1,
-            Value = _viewModel.AudioResumptionDelay,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            Margin = new Thickness(4, 0, 4, 0)
-        };
-        // Not LabeledBy: the label carries the value, which Narrator already reads from the slider (A11Y-4).
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(resumptionSlider, "Unmute delay after recording, in seconds");
-        resumptionSlider.ValueChanged += (_, e) =>
-        {
-            _viewModel.AudioResumptionDelay = Math.Round(e.NewValue, 1);
-            resumptionLabel.Text = $"Unmute delay after recording: {_viewModel.AudioResumptionDelay:F1}s";
-        };
-
         var content = new StackPanel
         {
             Spacing = 4,
-            Children = { sectionHeader, microphoneRow, BuildMicrophoneCheckRow(), instantRecording, soundFeedback, muteSystem, resumptionLabel, resumptionSlider }
+            Children = { sectionHeader, microphoneRow, BuildMicrophoneCheckRow(), instantRecording, soundFeedback, muteSystem }
         };
 
         return AppTheme.CreateCard(content);
@@ -525,20 +514,29 @@ public sealed class SettingsPage : Page
     // AUD-50: the microphone test, the same panel the setup wizard shows, in a dialog.
     private FrameworkElement BuildMicrophoneCheckRow()
     {
+        var button = AppTheme.CreateSecondaryButton(MicrophoneCheckText.SettingsRowButton,
+            async (_, _) => await ShowMicrophoneCheckAsync());
+        AppTheme.SetButtonEnabled(button, _viewModel.MicrophoneCheckFactory != null);
+        return BuildButtonRow(MicrophoneCheckText.SettingsRowTitle, MicrophoneCheckText.SettingsRowDescription, button);
+    }
+
+    /// <summary>A row inside a card: title over description on the left, one button on the right.</summary>
+    private static Grid BuildButtonRow(string title, string description, Button button)
+    {
         var text = new StackPanel
         {
             Children =
             {
                 new TextBlock
                 {
-                    Text = MicrophoneCheckText.SettingsRowTitle,
+                    Text = title,
                     FontSize = 14,
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                     Foreground = AppTheme.Brush(AppTheme.TextPrimary),
                 },
                 new TextBlock
                 {
-                    Text = MicrophoneCheckText.SettingsRowDescription,
+                    Text = description,
                     FontSize = 12,
                     Foreground = AppTheme.Brush(AppTheme.SubtleText),
                     TextWrapping = TextWrapping.Wrap,
@@ -546,10 +544,7 @@ public sealed class SettingsPage : Page
                 },
             },
         };
-        var button = AppTheme.CreateSecondaryButton(MicrophoneCheckText.SettingsRowButton,
-            async (_, _) => await ShowMicrophoneCheckAsync());
         button.VerticalAlignment = VerticalAlignment.Center;
-        AppTheme.SetButtonEnabled(button, _viewModel.MicrophoneCheckFactory != null);
 
         var row = new Grid { ColumnSpacing = 16, Margin = new Thickness(0, 8, 0, 8) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -564,6 +559,18 @@ public sealed class SettingsPage : Page
     {
         if (_viewModel.MicrophoneCheckFactory is not { } factory || _pageUnloaded) return;
         await Dialogs.MicrophoneCheckDialog.OpenAsync(this.XamlRoot, factory);
+    }
+
+    // NET-16: only this button starts the check.
+    private Grid BuildConnectionCheckRow()
+    {
+        var button = AppTheme.CreateSecondaryButton("Check", async (_, _) =>
+        {
+            if (_viewModel.ConnectionCheck is { } check && !_pageUnloaded)
+                await Dialogs.ConnectionCheckDialog.OpenAsync(this.XamlRoot, check, _viewModel.CopyTextAsync);
+        });
+        AppTheme.SetButtonEnabled(button, _viewModel.ConnectionCheck != null);
+        return BuildButtonRow(Dialogs.ConnectionCheckDialog.Title, "Tests whether this PC can reach the addresses VoiceWink uses.", button);
     }
 
     private FrameworkElement BuildMicrophoneRow()
@@ -669,8 +676,6 @@ public sealed class SettingsPage : Page
         // Inset 0 to match the sibling toggle rows, which StripCardBorder normalizes to
         // Padding(0,8,0,8) + Margin(0). This row carried Margin(4,4,4,4), so its title sat 4 px
         // right of "Sound feedback" with a tighter vertical rhythm (owner UAT 2026-08-03).
-        // The card's unmute-delay label/slider keep their own 4 px inset deliberately: that is
-        // the shared label+slider pattern, used identically in a second card.
         return new StackPanel
         {
             Margin = new Thickness(0, 8, 0, 8),
@@ -864,13 +869,6 @@ public sealed class SettingsPage : Page
             v => _viewModel.SpokenLineBreaksEnabled = v);
         StripCardBorder(spokenLineBreaks);
 
-        var trailingSpace = AppTheme.CreateToggleSetting(
-            "Trailing space",
-            "Append a space after pasted text",
-            _viewModel.AppendTrailingSpace,
-            v => _viewModel.AppendTrailingSpace = v);
-        StripCardBorder(trailingSpace);
-
         var removeFillers = AppTheme.CreateToggleSetting(
             "Remove filler words",
             "Remove uh, um and similar sounds.",
@@ -883,6 +881,7 @@ public sealed class SettingsPage : Page
             Text = "Comma-separated list of words to remove from transcriptions",
             FontSize = 12,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 8)
         };
 
@@ -912,7 +911,7 @@ public sealed class SettingsPage : Page
             Spacing = 4,
             Children =
             {
-                sectionHeader, textFormatting, spokenLineBreaks, trailingSpace, removeFillers,
+                sectionHeader, textFormatting, spokenLineBreaks, removeFillers,
                 fillerLabel, fillerBox, resetFillersButton,
             }
         };
@@ -940,34 +939,10 @@ public sealed class SettingsPage : Page
             v => _viewModel.SendEnterAfterPaste = v);
         StripCardBorder(sendEnter);
 
-        // Clipboard restore delay slider
-        var restoreDelayLabel = new TextBlock
-        {
-            FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.SubtleText),
-            Text = $"Clipboard restore delay: {_viewModel.ClipboardRestoreDelay:F1}s",
-            Margin = new Thickness(4, 8, 0, 0)
-        };
-        var restoreDelaySlider = new Slider
-        {
-            Minimum = 0.5,
-            Maximum = 5,
-            StepFrequency = 0.5,
-            Value = _viewModel.ClipboardRestoreDelay,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            Margin = new Thickness(4, 0, 4, 0)
-        };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(restoreDelaySlider, "Clipboard restore delay, in seconds");
-        restoreDelaySlider.ValueChanged += (_, e) =>
-        {
-            _viewModel.ClipboardRestoreDelay = Math.Round(e.NewValue, 1);
-            restoreDelayLabel.Text = $"Clipboard restore delay: {_viewModel.ClipboardRestoreDelay:F1}s";
-        };
-
         var content = new StackPanel
         {
             Spacing = 4,
-            Children = { sectionHeader, restoreClipboard, restoreDelayLabel, restoreDelaySlider, sendEnter }
+            Children = { sectionHeader, restoreClipboard, sendEnter }
         };
 
         return AppTheme.CreateCard(content);
@@ -1067,17 +1042,14 @@ public sealed class SettingsPage : Page
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
             FontSize = 14,
             TextWrapping = TextWrapping.Wrap,
+            HorizontalAlignment = HorizontalAlignment.Left, // only the words toggle the box, not the space after them
             VerticalAlignment = VerticalAlignment.Center,
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(includeMediaCheck, includeMediaLabel);
         includeMediaLabel.Tapped += (_, _) => includeMediaCheck.IsChecked = !(includeMediaCheck.IsChecked ?? false);
-        var includeMediaRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Margin = new Thickness(0, 0, 0, 4),
-            Children = { includeMediaCheck, includeMediaLabel },
-        };
+        var includeMediaRow = AppTheme.CreateStatusLine(includeMediaCheck, includeMediaLabel);
+        includeMediaRow.ColumnSpacing = 8;
+        includeMediaRow.Margin = new Thickness(0, 0, 0, 4);
 
         var exportButton = AppTheme.CreateSecondaryButton("Export data");
         exportButton.Click += async (_, _) => await ExportDataAsync(exportButton, includeMediaCheck.IsChecked == true);
@@ -1087,7 +1059,7 @@ public sealed class SettingsPage : Page
 
         var deleteAllButton = AppTheme.CreateSecondaryButton("Delete all data",
             async (_, _) => await ShowDeleteAllDialogAsync());
-        ToolTipService.SetToolTip(deleteAllButton, "Erases everything VoiceWink keeps on this PC, then quits");
+        ToolTipService.SetToolTip(deleteAllButton, "Erases your VoiceWink data on this PC, then quits");
 
         // The images-folder shortcut + the three data buttons flow in a row, wrapping to the next
         // line when the card is too narrow to fit them all (FlowPanel — no built-in WrapPanel).
@@ -1122,7 +1094,39 @@ public sealed class SettingsPage : Page
             Spacing = 4,
             Children = { privacyHeader, localOnly, localOnlyNotSaved, privacyBlurb, includeMediaRow, dataButtons },
         };
+        AddLogsRow(content);
         return AppTheme.CreateCard(content);
+    }
+
+    /// <summary>PRV-6: what the logs keep, and the Log Viewer's "Clear Logs" here too.</summary>
+    private static void AddLogsRow(StackPanel card)
+    {
+        var result = AppDialog.Note("");
+        result.Visibility = Visibility.Collapsed;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(result, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+
+        var clearButton = AppTheme.CreateSecondaryButton(LogClear.ButtonText, (_, _) =>
+        {
+            var cleared = false;
+            try
+            {
+                cleared = LogClear.Run(AppPaths.LogsDir, App.ClearAndReinitializeLogs);
+                result.Text = cleared ? "Logs cleared." : "Some log files couldn't be deleted. Another app may be using them.";
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning(ex, "Failed to clear log files");
+                result.Text = "Couldn't clear the logs.";
+            }
+            result.Foreground = AppTheme.Brush(cleared ? AppTheme.SubtleText : AppTheme.WarningText);
+            result.Visibility = Visibility.Visible;
+            AppDialog.AnnounceLiveRegion(result);
+        });
+        ToolTipService.SetToolTip(clearButton, LogClear.ButtonTooltip);
+
+        card.Children.Add(BuildButtonRow("Logs",
+            "Kept for the last 14 days you used VoiceWink. May include provider error replies.", clearButton));
+        card.Children.Add(result);
     }
 
     /// <summary>
@@ -1139,7 +1143,7 @@ public sealed class SettingsPage : Page
         var settingsBackupBlurb = new TextBlock
         {
             Text = "Save your preferences and Dictionary to a file, or restore them from one. " +
-                   "Secrets and device-specific settings aren't included.",
+                   "API keys, the license key and device-specific settings aren't included.",
             Foreground = AppTheme.Brush(AppTheme.TextSecondary),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
@@ -1258,7 +1262,8 @@ public sealed class SettingsPage : Page
             // ENH-39: the hook holds a copy of the prompt hotkeys and the import replaced the list; SET-1: a failed import replaced nothing.
             if (parts.HasFlag(BackupParts.Settings)) ((App)App.Current).RegisterPromptHotkeys();
             var importedNothing = BackupImportSummary.ImportedNothing(result);
-            await ShowInfoAsync(importedNothing ? "Nothing imported" : "Backup imported", BackupImportSummary.Describe(result, parts));
+            await ShowInfoAsync(importedNothing ? "Nothing imported" : "Backup imported", BackupImportSummary.Describe(result, parts,
+                imagesHidden: parts.HasFlag(BackupParts.Settings) && _viewModel.HidesImagesFrom(backup)));
             if (parts.HasFlag(BackupParts.Settings) && result.AppliedCount > 0)
             {
                 // SET-3: after the dialog, because a theme change rebuilds the window under it.
@@ -1394,10 +1399,10 @@ public sealed class SettingsPage : Page
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(holdBorder, "Press and hold Space for 3 seconds to confirm");
 
         const string bodyText =
-            "This permanently deletes ALL of your VoiceWink data on this device: settings, " +
+            "This permanently deletes your VoiceWink data on this device: settings, " +
             "API keys, license activation, transcription history, recordings, generated images, " +
             "downloaded models, and logs. VoiceWink will close.";
-        var dialog = AppDialog.Confirm("Delete all my data?", bodyText, "Delete everything", destructive: true, this.XamlRoot);
+        var dialog = AppDialog.Confirm("Delete all my data?", bodyText, "Delete all data", destructive: true, this.XamlRoot);
         dialog.IsPrimaryButtonEnabled = false;
         AppDialog.SetContent(dialog, new StackPanel { Children = { AppDialog.Body(bodyText), holdBorder, status } });
 
@@ -1459,7 +1464,7 @@ public sealed class SettingsPage : Page
             {
                 confirmed = true;
                 StopHold();
-                SetHoldText("Confirmed. Select Delete everything.");
+                SetHoldText("Confirmed. Select Delete all data.");
                 dialog.IsPrimaryButtonEnabled = true;
                 return;
             }
@@ -1537,7 +1542,7 @@ public sealed class SettingsPage : Page
     private Task ShowInfoAsync(string title, string message) => AppTheme.ShowMessageAsync(XamlRoot, title, message);
 
     /// <summary>
-    /// General section — theme plus the three window/startup behaviours. Created 2026-08-04 in the
+    /// General section — theme plus the two startup behaviours. Created 2026-08-04 in the
     /// grouping pass: these were four ungrouped cards at the head of the page, which is why the
     /// page opened with no orientation. Crash reporting deliberately does NOT live here — it is a
     /// privacy consent and moved to Diagnostics, and GPU acceleration moved to the Models page in
@@ -1576,6 +1581,104 @@ public sealed class SettingsPage : Page
             v => settingsSvc.SetBool(AppDefaults.StartMinimized, v));
         StripCardBorder(startMinimized);
 
+        var content = new StackPanel { Spacing = 4 };
+        content.Children.Add(sectionHeader);
+        content.Children.Add(themeCombo);
+        content.Children.Add(launchAtLogin);
+        content.Children.Add(startMinimized);
+        return AppTheme.CreateCard(content);
+    }
+
+    /// <summary>SET-6: finds a setting on any page by name; a result opens its page at the setting.</summary>
+    private StackPanel BuildSearch()
+    {
+        const string name = "Search all settings";
+        var searchBox = new TextBox { PlaceholderText = name, MinHeight = 34, FontSize = 13, VerticalContentAlignment = VerticalAlignment.Center };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(searchBox, name);
+        var summary = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            Margin = new Thickness(0, 8, 0, 8),
+            Visibility = Visibility.Collapsed
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(summary, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        var results = new StackPanel { Spacing = 4 };
+
+        searchBox.TextChanged += (_, _) =>
+        {
+            var found = Find();
+            results.Children.Clear();
+            foreach (var setting in found) results.Children.Add(BuildSearchResult(setting));
+
+            var text = string.IsNullOrWhiteSpace(searchBox.Text) ? ""
+                : found.Count switch { 0 => "No settings found", 1 => "1 setting", var count => $"{count} settings" };
+            if (summary.Text == text) return;
+            summary.Text = text;
+            summary.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (text.Length > 0) AppDialog.AnnounceLiveRegion(summary);
+        };
+        searchBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == global::Windows.System.VirtualKey.Escape && searchBox.Text.Length > 0) searchBox.Text = "";
+            else if (e.Key == global::Windows.System.VirtualKey.Enter && Find() is [var first, ..])
+                App.MainWindowInstance?.NavigateToSetting(first);
+            else return;
+            e.Handled = true;
+        };
+        return new StackPanel { Margin = new Thickness(0, 0, 0, 12), Children = { searchBox, summary, results } };
+
+        List<SettingEntry> Find() => [.. SettingsIndex.Find(searchBox.Text).Where(s => s != SettingsIndex.ImageHotkey || ImageHotkeyShown)];
+    }
+
+    private static Button BuildSearchResult(SettingEntry setting)
+    {
+        var page = SettingsIndex.PageName(setting);
+        var label = new TextBlock
+        {
+            Text = setting.Label,
+            FontSize = 14,
+            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var pageText = new TextBlock
+        {
+            Text = page,
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(pageText, 1);
+        var button = AppTheme.CreateCardButton(new Grid
+        {
+            ColumnSpacing = 12,
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto }
+            },
+            Children = { label, pageText }
+        }, (_, _) => App.MainWindowInstance?.NavigateToSetting(setting));
+        button.HorizontalAlignment = HorizontalAlignment.Stretch;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, $"{setting.Label}, {page}");
+        return button;
+    }
+
+    // A field, because a reset or an import rebuilds the page.
+    private bool _advancedOpen;
+    private Action _applyAdvanced = () => { };
+
+    /// <summary>SET-6: opens the Advanced group for a link or a search result inside it.</summary>
+    internal void OpenAdvanced()
+    {
+        _advancedOpen = true;
+        _applyAdvanced();
+    }
+
+    /// <summary>SET-6: the settings almost nobody changes after the first day, collapsed; never one about privacy, updates or what is kept.</summary>
+    private StackPanel BuildAdvancedGroup(SettingsService settingsSvc)
+    {
         var minimizeToTray = AppTheme.CreateToggleSetting(
             "Minimize to tray",
             "When you minimize the window, hide it to the system tray instead of the taskbar",
@@ -1583,13 +1686,107 @@ public sealed class SettingsPage : Page
             v => settingsSvc.SetBool(AppDefaults.MinimizeToTray, v));
         StripCardBorder(minimizeToTray);
 
-        var content = new StackPanel { Spacing = 4 };
-        content.Children.Add(sectionHeader);
-        content.Children.Add(themeCombo);
-        content.Children.Add(launchAtLogin);
-        content.Children.Add(startMinimized);
-        content.Children.Add(minimizeToTray);
-        return AppTheme.CreateCard(content);
+        var trailingSpace = AppTheme.CreateToggleSetting(
+            "Trailing space",
+            "Append a space after pasted text",
+            _viewModel.AppendTrailingSpace,
+            v => _viewModel.AppendTrailingSpace = v);
+        StripCardBorder(trailingSpace);
+
+        // Audio resumption delay slider
+        var resumptionLabel = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            Text = $"Unmute delay after recording: {_viewModel.AudioResumptionDelay:F1}s",
+            Margin = new Thickness(4, 8, 0, 0)
+        };
+        var resumptionSlider = new Slider
+        {
+            Minimum = 0,
+            Maximum = 3,
+            StepFrequency = 0.1,
+            Value = _viewModel.AudioResumptionDelay,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(4, 0, 4, 0)
+        };
+        // Not LabeledBy: the label carries the value, which Narrator already reads from the slider (A11Y-4).
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(resumptionSlider, "Unmute delay after recording, in seconds");
+        resumptionSlider.ValueChanged += (_, e) =>
+        {
+            _viewModel.AudioResumptionDelay = Math.Round(e.NewValue, 1);
+            resumptionLabel.Text = $"Unmute delay after recording: {_viewModel.AudioResumptionDelay:F1}s";
+        };
+
+        // Clipboard restore delay slider
+        var restoreDelayLabel = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            Text = $"Clipboard restore delay: {_viewModel.ClipboardRestoreDelay:F1}s",
+            Margin = new Thickness(4, 8, 0, 0)
+        };
+        var restoreDelaySlider = new Slider
+        {
+            Minimum = 0.5,
+            Maximum = 5,
+            StepFrequency = 0.5,
+            Value = _viewModel.ClipboardRestoreDelay,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(4, 0, 4, 0)
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(restoreDelaySlider, "Clipboard restore delay, in seconds");
+        restoreDelaySlider.ValueChanged += (_, e) =>
+        {
+            _viewModel.ClipboardRestoreDelay = Math.Round(e.NewValue, 1);
+            restoreDelayLabel.Text = $"Clipboard restore delay: {_viewModel.ClipboardRestoreDelay:F1}s";
+        };
+
+        var card = AppTheme.CreateCard(new StackPanel
+        {
+            Spacing = 4,
+            Children = { minimizeToTray, trailingSpace, resumptionLabel, resumptionSlider, restoreDelayLabel, restoreDelaySlider }
+        });
+
+        var title = new TextBlock
+        {
+            Text = "Advanced",
+            FontSize = 14,
+            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var chevron = new FontIcon
+        {
+            FontSize = 10,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(chevron, 1);
+        var row = AppTheme.CreateCardButton(new Grid
+        {
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto }
+            },
+            Children = { title, chevron }
+        }, (_, _) =>
+        {
+            _advancedOpen = !_advancedOpen;
+            _applyAdvanced();
+        });
+        row.HorizontalAlignment = HorizontalAlignment.Stretch;
+        row.Margin = new Thickness(0, 0, 0, 12);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, "Advanced");
+
+        _applyAdvanced = () =>
+        {
+            card.Visibility = _advancedOpen ? Visibility.Visible : Visibility.Collapsed;
+            chevron.Glyph = _advancedOpen ? "\uE70E" : "\uE70D"; // ChevronUp / ChevronDown
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(row, _advancedOpen ? "Expanded" : "Collapsed");
+        };
+        _applyAdvanced();
+        return new StackPanel { Children = { row, card } };
     }
 
     /// <summary>
@@ -1782,6 +1979,7 @@ public sealed class SettingsPage : Page
         content.Children.Add(crashReporting);
         content.Children.Add(consentError);
         content.Children.Add(openLogViewerButton);
+        content.Children.Add(BuildConnectionCheckRow());
         return AppTheme.CreateCard(content);
     }
 

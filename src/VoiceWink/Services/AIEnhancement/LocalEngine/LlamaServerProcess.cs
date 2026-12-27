@@ -328,7 +328,8 @@ internal sealed class LlamaServerProcess
                 ct.ThrowIfCancellationRequested();
                 // Per SPAWN, the CPU retry included: it can come up to a health budget after the
                 // first check.
-                var verdict = _spawnGate(payloadDir);
+                // LAI-46: off the caller's thread, which can be the window's; the gate is held until it ends.
+                var verdict = await Task.Run(() => _spawnGate(payloadDir)).ConfigureAwait(false);
                 if (!verdict.Spawnable)
                 {
                     // Not charged: nothing was spawned. Sanitized - the reason can carry a certificate
@@ -343,6 +344,7 @@ internal sealed class LlamaServerProcess
                         "llama-server: refusing to spawn ({RefusalKind}) - {LocalException}", kind, LogValueSanitizer.SingleLine(verdict.RefusalReason));
                     return default;
                 }
+                ct.ThrowIfCancellationRequested(); // LAI-46: a cancel during the check loads no model
                 var apiKey = LlamaServerLaunch.NewApiKey();
                 var child = _launcher.TryLaunch(_exePath, modelPath, apiKey, mode, thinking);
                 if (child is null)

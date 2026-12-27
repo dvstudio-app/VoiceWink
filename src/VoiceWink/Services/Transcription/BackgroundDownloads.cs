@@ -118,7 +118,7 @@ public sealed class BackgroundDownloads
     /// Asks every caller downloading <paramref name="key"/> that gave a way to stop, to stop, and
     /// remembers the Cancel for this session: a dictation that needs the model does not start its
     /// download again by itself until someone asks for it (Codex diff r1 — a dictation waiting on the
-    /// model's install lock, or its stop-side retry, would otherwise fetch it again from zero).
+    /// model's install lock, or its stop-side retry, would otherwise start it again).
     /// </summary>
     internal void Cancel(string key)
     {

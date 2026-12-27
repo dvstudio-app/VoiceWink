@@ -14,7 +14,7 @@ namespace VoiceWink.Helpers;
 /// <para><b>Why.</b> <c>tools/reference-payload-memory/</c> measured the old path — bytes →
 /// <c>Convert.ToBase64String</c> (UTF-16) → data URL (UTF-16) → <c>JsonSerializer.Serialize</c>
 /// (UTF-16) → <c>StringContent</c> (UTF-8) — at <b>2,284 MiB</b> peak managed for a 150 MiB
-/// reference set, 15.2x (now 5.0x) the input. The owner chose to fix the cause rather than accept the risk
+/// reference set, 15.2x (now 2.3x, with IMG-8's shared retry body) the input. The owner chose to fix the cause rather than accept the risk
 /// or lower the byte budget.</para>
 ///
 /// <para><b>Wire contract: SEMANTIC equivalence, with exactly ONE permitted delta.</b> Base64's

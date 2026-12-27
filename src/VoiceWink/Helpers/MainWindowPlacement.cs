@@ -70,10 +70,11 @@ public static class MainWindowPlacement
     public const int MinimumHeightDip = 480;
 
     /// <summary>UI-28 the minimum resize size in pixels, capped at a valid work area; a failed scale or work-area read never yields zero.</summary>
-    public static (int Width, int Height) MinimumSize(double scale, int workAreaWidth, int workAreaHeight)
+    /// <param name="extraWidthDip">UI-75: how much wider the sidebar is than at 100% text size, so the page keeps its room; negative counts as none.</param>
+    public static (int Width, int Height) MinimumSize(double scale, int workAreaWidth, int workAreaHeight, double extraWidthDip = 0)
     {
         var effectiveScale = double.IsFinite(scale) && scale > 0 ? scale : 1.0;
-        var width = (int)(MinimumWidthDip * effectiveScale);
+        var width = (int)((MinimumWidthDip + global::System.Math.Max(0, extraWidthDip)) * effectiveScale);
         var height = (int)(MinimumHeightDip * effectiveScale);
         if (workAreaWidth <= 0 || workAreaHeight <= 0)
             return (width, height);

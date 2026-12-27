@@ -31,6 +31,28 @@ internal static class TimeSavedEstimate
         return Math.Max(0, typing - voice);
     }
 
+    /// <summary>UI-62: languages with spaces average well below this many characters per word, the
+    /// space included; a dictation without spaces counts as one word and lands far above it.</summary>
+    // shortcut: reads the lifetime average, so spaces between phrases in Chinese text keep the (too low) time, count per dictation when that must be exact.
+    public const int MaxCharactersPerWord = 15;
+
+    /// <summary>UI-62: false when most of the text has no spaces between words, so the word total means nothing.</summary>
+    public static bool WordsCountable(long totalWords, long totalCharacters) =>
+        totalWords <= 0 || totalCharacters <= totalWords * MaxCharactersPerWord;
+
+    /// <summary>The Metrics card's label; the same "(estimate)" as <see cref="HomeLabel"/> (UI-62).</summary>
+    public const string CardLabel = "Time saved (estimate)";
+
+    /// <summary>What Metrics shows for a figure that needs a word count it does not have (UI-62).</summary>
+    public const string NotCounted = "\u2013";
+
+    /// <summary>The info line on Metrics: what the estimate compares, or why there is none.</summary>
+    public static string MetricsNote(bool countable) =>
+        (countable
+            ? $"Time saved compares typing at {TypingWpm:F0} words a minute with dictation, end-to-end."
+            : "Words and time saved are not shown: most of your text has no spaces between words.") +
+        " Totals are lifetime stats and do not shrink when transcription history is cleared.";
+
     /// <summary>The Metrics card's value: whole minutes under an hour, hours to one decimal above.</summary>
     public static string CardText(double minutes) =>
         minutes < 60 ? $"{minutes:F0} min" : $"{minutes / 60:F1} hrs";
@@ -57,11 +79,18 @@ internal static class TimeSavedEstimate
         return string.Join(" ", parts);
     }
 
-    /// <summary>The line under the figure on Home's card.</summary>
-    public const string HomeLabel = "saved with VoiceWink";
+    /// <summary>The words after the figure on Home's pill.</summary>
+    public const string HomeLabel = "saved with VoiceWink (estimate)";
 
     /// <summary>The tooltip on Home's card: what the estimate assumes, and where the detail is.</summary>
     public static string HomeCardTooltip =>
         $"Estimated: typing at {TypingWpm:F0} words a minute compared with dictating, corrections " +
         $"included. A workday is {WorkdayHours} hours. Opens Metrics.";
+
+    /// <summary>Home's pill: the time saved, or the plain count of dictations where words cannot be counted (UI-62).</summary>
+    public static (string Value, string Label, string Tooltip) HomePill(long totalWords, long totalCharacters, int sessions) =>
+        sessions <= 0 || WordsCountable(totalWords, totalCharacters)
+            ? (HomeValue(Minutes(totalWords, sessions)), HomeLabel, HomeCardTooltip)
+            : (sessions == 1 ? "1 dictation" : $"{sessions:N0} dictations", "with VoiceWink",
+                "Time saved is not shown: most of your text has no spaces between words. Opens Metrics.");
 }

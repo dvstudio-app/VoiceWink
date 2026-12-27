@@ -4,9 +4,9 @@ using System.Text.Json;
 namespace VoiceWink.Helpers;
 
 /// <summary>
-/// ENH-29: does this provider error say "the API key is invalid" on a status other than 401/403?
+/// ENH-29: does this provider error say "the API key is invalid" on a status other than 401?
 ///
-/// <para><b>Why this exists.</b> Every key check in the app treats 401/403 as "this key is
+/// <para><b>Why this exists.</b> Every key check in the app treats a 401 as "this key is
 /// rejected" and every other failure as "the provider is down, the key may be fine — keep it".
 /// Google answers an invalid key with <b>HTTP 400</b> <c>INVALID_ARGUMENT</c>, so a wrong Gemini key
 /// was saved and shown as "Key saved — not verified" where Groq's was refused. A 400 alone cannot be
@@ -50,15 +50,22 @@ internal static class ProviderInvalidKeyClassifier
 
             foreach (var detail in details.EnumerateArray())
             {
-                if (detail.ValueKind == JsonValueKind.Object
-                    && detail.TryGetProperty("reason", out var reason)
-                    && reason.ValueKind == JsonValueKind.String
-                    && string.Equals(reason.GetString(), ApiKeyInvalidReason, StringComparison.Ordinal))
-                    return true;
+                try
+                {
+                    if (detail.ValueKind == JsonValueKind.Object
+                        && detail.TryGetProperty("reason", out var reason)
+                        && reason.ValueKind == JsonValueKind.String
+                        && string.Equals(reason.GetString(), ApiKeyInvalidReason, StringComparison.Ordinal))
+                        return true;
+                }
+                catch (InvalidOperationException)
+                {
+                    // ENH-2: an undecodable entry says nothing; a later one can still refuse the key.
+                }
             }
             return false;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) // ENH-2: GetString() throws the second on a lone \ud800
         {
             return false;
         }

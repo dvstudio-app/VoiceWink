@@ -6,7 +6,7 @@ using VoiceWink.Services.System;
 namespace VoiceWink.Services.Audio;
 
 /// <summary>
-/// Plays start/stop recording sounds.
+/// Plays the start, stop and error sounds.
 /// Uses NAudio WaveOutEvent for fire-and-forget playback at 0.4 volume.
 /// </summary>
 public sealed class SoundFeedbackService : IDisposable
@@ -18,6 +18,7 @@ public sealed class SoundFeedbackService : IDisposable
     private readonly SettingsService _settings;
     private readonly string _startSoundPath;
     private readonly string _stopSoundPath;
+    private readonly string _errorSoundPath;
     private readonly Func<IWavePlayer> _createPlayer = () => new WaveOutEvent();
     private readonly List<IDisposable> _activePlayers = new();
     private readonly object _lock = new();
@@ -30,35 +31,31 @@ public sealed class SoundFeedbackService : IDisposable
         var baseDir = AppContext.BaseDirectory;
         _startSoundPath = Path.Combine(baseDir, "Assets", "Sounds", "recstart.wav");
         _stopSoundPath = Path.Combine(baseDir, "Assets", "Sounds", "recstop.wav");
+        _errorSoundPath = Path.Combine(baseDir, "Assets", "Sounds", "recerror.wav");
     }
 
     internal SoundFeedbackService(SettingsService settings, string startSoundPath, string stopSoundPath,
-        Func<IWavePlayer>? createPlayer = null)
+        Func<IWavePlayer>? createPlayer = null, string errorSoundPath = "")
     {
         _settings = settings;
         _startSoundPath = startSoundPath;
         _stopSoundPath = stopSoundPath;
+        _errorSoundPath = errorSoundPath;
         if (createPlayer != null) _createPlayer = createPlayer;
     }
 
-    public void PlayStartSound()
-    {
-        if (!_settings.GetBool(AppDefaults.IsSoundFeedbackEnabled, true))
-            return;
+    public void PlayStartSound() => PlaySound(_startSoundPath);
 
-        PlaySound(_startSoundPath);
-    }
+    public void PlayStopSound() => PlaySound(_stopSoundPath);
 
-    public void PlayStopSound()
-    {
-        if (!_settings.GetBool(AppDefaults.IsSoundFeedbackEnabled, true))
-            return;
-
-        PlaySound(_stopSoundPath);
-    }
+    /// <summary>PILL-13: a failure the user may not be looking at.</summary>
+    public void PlayErrorSound() => PlaySound(_errorSoundPath);
 
     private void PlaySound(string filePath)
     {
+        if (!_settings.GetBool(AppDefaults.IsSoundFeedbackEnabled, true))
+            return;
+
         AudioFileReader? reader = null;
         IWavePlayer? player = null;
         try

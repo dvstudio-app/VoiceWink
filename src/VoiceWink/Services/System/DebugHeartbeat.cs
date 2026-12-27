@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Serilog;
@@ -10,7 +9,6 @@ namespace VoiceWink.Services.System;
 /// UI thread heartbeat for diagnosing freezes. When verbose logging is enabled,
 /// logs a timestamp every 500ms on the UI thread. Any gap > 1 second in the log
 /// reveals exactly when a freeze occurred and how long it lasted.
-/// Also provides timing helpers for critical operations.
 /// </summary>
 public sealed class DebugHeartbeat : IDisposable
 {
@@ -68,58 +66,6 @@ public sealed class DebugHeartbeat : IDisposable
             Start(dispatcher);
         else if (!IsEnabled && _heartbeatTimer != null)
             Stop();
-    }
-
-    /// <summary>
-    /// Time a synchronous operation and log if verbose mode is on.
-    /// </summary>
-    public void Time(string label, Action action)
-    {
-        if (!IsEnabled)
-        {
-            action();
-            return;
-        }
-
-        var sw = Stopwatch.StartNew();
-        action();
-        sw.Stop();
-        if (sw.ElapsedMilliseconds > 5)
-            Logger.Information("[timing] {Label}: {Elapsed}ms", label, sw.ElapsedMilliseconds);
-    }
-
-    /// <summary>
-    /// Time a synchronous operation that returns a value and log if verbose mode is on.
-    /// </summary>
-    public T Time<T>(string label, Func<T> func)
-    {
-        if (!IsEnabled)
-            return func();
-
-        var sw = Stopwatch.StartNew();
-        var result = func();
-        sw.Stop();
-        if (sw.ElapsedMilliseconds > 5)
-            Logger.Information("[timing] {Label}: {Elapsed}ms", label, sw.ElapsedMilliseconds);
-        return result;
-    }
-
-    /// <summary>
-    /// Time an async operation and log if verbose mode is on.
-    /// </summary>
-    public async Task TimeAsync(string label, Func<Task> func)
-    {
-        if (!IsEnabled)
-        {
-            await func().ConfigureAwait(false);
-            return;
-        }
-
-        var sw = Stopwatch.StartNew();
-        await func().ConfigureAwait(false);
-        sw.Stop();
-        if (sw.ElapsedMilliseconds > 50)
-            Logger.Information("[timing] {Label}: {Elapsed}ms", label, sw.ElapsedMilliseconds);
     }
 
     public void Dispose()

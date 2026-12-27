@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Serilog;
 using VoiceWink.Helpers;
 using VoiceWink.Models.Entities;
@@ -14,9 +15,6 @@ namespace VoiceWink.Views.Dialogs;
 public sealed class CorrectWordDialog : ContentDialog
 {
     internal const string TitleText = "Correct a word";
-
-    // A long dictation scrolls inside its own box, so the word boxes stay in view.
-    private const double TextMaxHeight = 140;
 
     private static ILogger Logger => Log.ForContext<CorrectWordDialog>();
 
@@ -68,7 +66,10 @@ public sealed class CorrectWordDialog : ContentDialog
             },
         };
         if (!dictionary.IsDictionaryEnabled)
+        {
             _previewPanel.Children.Add(AppDialog.Note("The Dictionary is off, so replacements don't run."));
+            _previewPanel.Children.Add(AppTheme.CreateSettingLink(this, SettingsIndex.EnableDictionary));
+        }
         var saveButton = AppTheme.CreateSecondaryButton("Save replacement", async (_, _) => await SaveRuleAsync());
         saveButton.HorizontalAlignment = HorizontalAlignment.Left;
         saveButton.Margin = new Thickness(0, AppDialog.LabelGap, 0, 0);
@@ -80,9 +81,8 @@ public sealed class CorrectWordDialog : ContentDialog
         _heard.TextChanged += (_, _) => OnWordsChanged();
         _correct.TextChanged += (_, _) => OnWordsChanged();
         OnWordsChanged();
-        // Queued: the dialog sets its own first focus after Opened, on the selectable text.
-        Opened += (_, _) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
-            () => (_heard.Text.Length > 0 ? _correct : _heard).Focus(FocusState.Programmatic));
+        // WinUI sets its own first focus when the layout loads, in no fixed order with Opened, so that move itself is redirected (DCT-18).
+        GettingFocus += SendFirstFocusToTheWordToType;
 
         // Copying keeps the dialog open, so the same correction can still become a rule.
         PrimaryButtonClick += async (_, args) =>
@@ -120,30 +120,31 @@ public sealed class CorrectWordDialog : ContentDialog
     }
 
     /// <summary>The text alone, or the original beside the rewrite, so the user sees which of the two got the word wrong.</summary>
-    private static FrameworkElement Texts(DictationText text)
+    private FrameworkElement Texts(DictationText text)
     {
-        if (text.Enhanced is null) return TextBoxed(text.Plain);
+        if (text.Enhanced is null) return Boxed("Transcript", text.Plain);
         var grid = new Grid { ColumnSpacing = AppDialog.GroupSpacing };
         grid.ColumnDefinitions.Add(new ColumnDefinition());
         grid.ColumnDefinitions.Add(new ColumnDefinition());
-        var original = new StackPanel { Children = { AppDialog.Label("Original"), TextBoxed(text.Plain) } };
-        var enhanced = new StackPanel { Children = { AppDialog.Label("Enhanced"), TextBoxed(text.Enhanced) } };
+        var original = new StackPanel { Children = { AppDialog.Label("Original"), Boxed("Original", text.Plain) } };
+        var enhanced = new StackPanel { Children = { AppDialog.Label("Enhanced"), Boxed("Enhanced", text.Enhanced) } };
         Grid.SetColumn(enhanced, 1);
         grid.Children.Add(original);
         grid.Children.Add(enhanced);
         return grid;
     }
 
-    private static ScrollViewer TextBoxed(string text)
-    {
-        var block = AppDialog.Body(text);
-        block.IsTextSelectionEnabled = true;
-        var scroller = AppTheme.CreateDialogScroller(block);
-        scroller.MaxHeight = TextMaxHeight;
-        return scroller;
-    }
+    private ScrollViewer Boxed(string name, string text) => AppDialog.ScrollingText(this, AppDialog.Body(text), name);
 
     private static StackPanel Field(string label, TextBox box) => new() { Children = { AppDialog.LabelFor(box, label), box } };
+
+    // Once only, and never a Tab or click: later moves are the user's.
+    private void SendFirstFocusToTheWordToType(UIElement sender, GettingFocusEventArgs args)
+    {
+        GettingFocus -= SendFirstFocusToTheWordToType;
+        if (args.FocusState == FocusState.Programmatic)
+            args.TrySetNewFocusedElement(_heard.Text.Length > 0 ? _correct : _heard);
+    }
 
     private void OnWordsChanged()
     {
@@ -260,6 +261,6 @@ public sealed class CorrectWordDialog : ContentDialog
         _status.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         if (text.Length == 0) return;
         AppDialog.AnnounceLiveRegion(_status);
-        _status.StartBringIntoView(); // the preview can push it below the fold
+        AppDialog.ScrollTo(_status); // the preview can push it below the fold
     }
 }

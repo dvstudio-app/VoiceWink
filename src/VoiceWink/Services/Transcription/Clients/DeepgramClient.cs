@@ -11,7 +11,7 @@ namespace VoiceWink.Services.Transcription.Clients;
 public sealed class DeepgramClient : ITranscriptionService
 {
     private static ILogger Logger => Log.ForContext<DeepgramClient>();
-    private const string BaseUrl = "https://api.deepgram.com/v1/listen";
+    internal const string BaseUrl = "https://api.deepgram.com/v1/listen";
 
     private readonly HttpClient _http;
     private readonly string _apiKey;
@@ -182,6 +182,7 @@ public sealed class DeepgramClient : ITranscriptionService
             var lang = detected.GetString();
             if (string.IsNullOrEmpty(lang))
                 return;
+            Helpers.UsedLanguage.Report(lang); // LNG-5
             double? confidenceValue = null;
             if (channel.TryGetProperty("language_confidence", out var conf) &&
                 conf.ValueKind == JsonValueKind.Number)

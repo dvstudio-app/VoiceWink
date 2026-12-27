@@ -89,7 +89,7 @@ public readonly record struct ImageOptionGating(
     /// IMG-21: where <see cref="Decide"/>'s answer came from, in words for the options dialog's
     /// "Image options offered" log line — the three cases of the capability lookup's contract
     /// (null ⇒ static rules; <see cref="ImageModelCapabilities.AllAuto"/> ⇒ the held snapshot does
-    /// not list the model; anything else ⇒ the catalog). Lives here so <c>App.xaml.cs</c> only logs.
+    /// not list the model; anything else ⇒ the catalog). Lives here so <c>EnhancementOptionsDialog</c> only logs.
     /// </summary>
     public static string DescribeSource(ImageModelCapabilities? capabilities)
         => capabilities == null ? "static rules"

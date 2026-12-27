@@ -24,7 +24,7 @@ namespace VoiceWink.Services.AIEnhancement.LocalEngine;
 /// <see cref="AppDefaults.ExpressBuiltInPending"/> until the job ends;
 /// <see cref="ResumePending"/> runs once per launch from <c>App.StartGatedRuntimeServices</c>
 /// (the UI thread, behind the legal gate — the LIC-23 scheduler's seat). The built-in models are
-/// bundles, which <c>ModelDownloadManager</c> restarts from zero rather than resuming. A Cancel (the
+/// bundles, of which <c>ModelDownloadManager</c> resumes only the file that was cut off. A Cancel (the
 /// AI Enhancement page, the Downloads card) ends the job for good. A failure keeps it for ONE more
 /// attempt at the next start; a resumed attempt that fails too drops it, so a model that cannot be
 /// fetched is not downloaded again at every launch. A Cancel or a failure also removes an AI switch

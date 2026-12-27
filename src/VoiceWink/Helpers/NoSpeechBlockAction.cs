@@ -24,7 +24,7 @@ internal static class NoSpeechBlockAction
     // the FILE rather than what Retry buys; that reading is now carried by the button.)
     // This supersedes the 2026-07-25 pill-copy-consistency rule that all three retry pills
     // share one tail: this one and MainViewModel's empty-transcript pill are cause-only,
-    // while the echo pill ("Possible prompt echo — Retry to transcribe anyway") keeps its
+    // while the echo pill ("Possibly misheard — Retry to transcribe anyway") keeps its
     // tail — the owner scoped the change to these two. Retry still bypasses the gate
     // (TranscriptionRetryContext.SkipNoSpeechGate); only the copy changed.
     internal const string StatusMessage = "No speech detected";

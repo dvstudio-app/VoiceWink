@@ -26,7 +26,8 @@ internal enum EngineCpuRequirement
 
     /// <summary><c>Whisper.net.Runtime.NoAvx</c> 1.9.1 through 1.9.6 — ggml with AVX/AVX2/FMA/F16C off. SSE4.2 is a
     /// conservative floor: whether that build emits SSE4.x is not established, and Windows 11 24H2
-    /// itself requires SSE4.2, so the floor costs no supported machine.</summary>
+    /// itself requires SSE4.2, so the floor costs no supported machine. No BMI2 row: the build reports
+    /// <c>ggml_cpu_has_bmi2() == 1</c> but contains no BMI2 instruction (TRN-124, disassembled).</summary>
     WhisperNoAvx,
 
     /// <summary>sherpa-onnx (the kill-switch Parakeet build): onnxruntime's documented SSE2 floor,

@@ -3,6 +3,7 @@ using System.ComponentModel;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Serilog;
@@ -17,7 +18,6 @@ using VoiceWink.Services.System;
 using VoiceWink.Services.TextProcessing;
 using VoiceWink.ViewModels;
 using VoiceWink.Views.Dialogs;
-using WinRT.Interop;
 
 namespace VoiceWink.Views.Pages;
 
@@ -51,7 +51,7 @@ public sealed class HistoryPage : Page
     private Border? _enhancedBadge;
     private Microsoft.UI.Xaml.Controls.Image? _detailImage;
     private StackPanel? _imageButtons;
-    private TextBlock? _detailImageNote; // HIS-1: missing/undisplayable-image note in the preview slot
+    private TextBlock? _detailImageNote; // HIS-1: missing/undisplayable-image note in the preview slot; ENH-53: numbers to check
     // HIS-1: fences async BitmapImage ImageOpened/ImageFailed callbacks — bumped on
     // every detail refresh so a stale selection's decode can't paint the current one.
     private int _detailImageLoadGeneration;
@@ -74,6 +74,8 @@ public sealed class HistoryPage : Page
     // so it always describes what was actually on screen when the next refresh begins.
     private int? _firstRenderedId;
     private int _renderedCount;
+    private ((int Row, double Into) Place, double Offset)? _keptPlace; // HIS-8: the list's place at the last layout switch, and the offset it got
+    private bool _sideBySide; // HIS-8: the layout on screen, which is not the chosen one while the page is too narrow
     private FrameworkElement? _loadMoreFooter;
     // Reference-COUNTED (F26): overlapping bulk rebuilds (every reload goes through
     // WithCollectionRefreshSuppressedAsync) each open a suppression window across an await;
@@ -128,9 +130,9 @@ public sealed class HistoryPage : Page
         _vmPropertyChanged = (_, e) =>
         {
             if (e.PropertyName == nameof(HistoryViewModel.SelectedTranscription))
-                DispatcherQueue.TryEnqueue(RefreshDetail);
+                this.EnqueueWhileLoaded(Detach, RefreshDetail);
             else if (e.PropertyName == nameof(HistoryViewModel.TotalCount))
-                DispatcherQueue.TryEnqueue(UpdateCountText);
+                this.EnqueueWhileLoaded(Detach, UpdateCountText);
         };
 
         _transcriptionsCollectionChanged = (_, args) =>
@@ -138,7 +140,7 @@ public sealed class HistoryPage : Page
             if (args.Action == NotifyCollectionChangedAction.Remove && args.OldItems?.Count == 1)
             {
                 var removed = (TranscriptionRecord)args.OldItems[0]!;
-                DispatcherQueue.TryEnqueue(() =>
+                this.EnqueueWhileLoaded(Detach, () =>
                 {
                     var removedFocus = FocusState.Unfocused;
                     if (_rowBorders.Remove(removed.Id, out var border))
@@ -154,12 +156,12 @@ public sealed class HistoryPage : Page
             else if (!SuppressCollectionRefresh)
             {
                 // Lambda, not a method group: RefreshList now takes an optional parameter, which
-                // no longer converts to DispatcherQueueHandler. Deliberately NOT preserving the
+                // no longer converts to Action. Deliberately NOT preserving the
                 // viewport here -- this is the fallback for an UNSUPPRESSED bulk collection
                 // change, i.e. one whose shape this page did not drive and cannot reason about.
                 // The new-transcription path the owner reported runs through OnHistoryChanged,
                 // which does preserve.
-                DispatcherQueue.TryEnqueue(() => RefreshList());
+                this.EnqueueWhileLoaded(Detach, () => RefreshList());
             }
         };
 
@@ -170,6 +172,7 @@ public sealed class HistoryPage : Page
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        Detach(); // a missed Unloaded would otherwise subscribe twice
         _viewModel.PropertyChanged += _vmPropertyChanged;
         _viewModel.Transcriptions.CollectionChanged += _transcriptionsCollectionChanged;
         _historyService.HistoryChanged += OnHistoryChanged;
@@ -186,9 +189,12 @@ public sealed class HistoryPage : Page
         }
         RefreshList();
         UpdateCountText();
+        RefreshDetail(); // the selection may have changed while detached (HIS-30)
     }
 
-    private void OnUnloaded(object sender, RoutedEventArgs e)
+    private void OnUnloaded(object sender, RoutedEventArgs e) => Detach();
+
+    private void Detach()
     {
         _searchDebounce?.Cancel();
         _viewModel.PropertyChanged -= _vmPropertyChanged;
@@ -222,7 +228,7 @@ public sealed class HistoryPage : Page
 
     private void OnHistoryChanged()
     {
-        DispatcherQueue.TryEnqueue(async () =>
+        this.EnqueueWhileLoaded(Detach, async () =>
         {
             try
             {
@@ -239,16 +245,74 @@ public sealed class HistoryPage : Page
         });
     }
 
+    private async Task ExportCsvAsync()
+    {
+        string? savePath = null;
+        try
+        {
+            savePath = await FilePickers.PickSaveFileAsync($"voicewink-history-{DateTime.Now:yyyyMMdd}", "CSV files", ".csv");
+            if (savePath is null) return; // user cancelled
+
+            await FilePickers.SavePickedAsync(savePath, async () =>
+            {
+                var csvContent = _filterMode switch
+                {
+                    FilterMode.Text => await _viewModel.ExportCsvFilteredAsync(imagesOnly: false),
+                    FilterMode.Images => await _viewModel.ExportCsvFilteredAsync(imagesOnly: true),
+                    _ => await _viewModel.ExportCsvContentAsync()
+                };
+
+                await Task.Run(() => global::System.IO.File.WriteAllText(
+                    savePath, csvContent, new global::System.Text.UTF8Encoding(true)));
+            });
+
+            await AppTheme.ShowMessageAsync(this.XamlRoot, "History exported", $"Saved to {savePath}");
+        }
+        catch (UnauthorizedAccessException ex) when (savePath is not null) // likely Controlled Folder Access
+        {
+            UserFileFailureLog.Error(Logger, ex, "CSV export");
+            // UI-37: the old text named the developer host (dotnet.exe), which installed users do not have.
+            await AppTheme.ShowMessageAsync(this.XamlRoot, "Export blocked",
+                "Windows' Controlled folder access blocked saving to this folder. Save to another folder, such as " +
+                "Downloads, or allow VoiceWink in Windows Security → Ransomware protection.");
+        }
+        catch (Exception ex)
+        {
+            UserFileFailureLog.Error(Logger, ex, "CSV export"); // REL-56: the user-chosen path stays out of Sentry
+            // The cause is in the log; a raw system message can name local paths and means little to a user.
+            await AppTheme.ShowMessageAsync(this.XamlRoot, "Export failed", "History couldn't be saved to that file.");
+        }
+    }
+
     private void BuildUI()
     {
         // ── Page header ──────────────────────────────────────────────
         var header = AppTheme.CreatePageHeader("History");
 
-        // ── Enable history toggle ──────────────────────────────────────
+        // ── How long entries stay, with a link to auto-delete (HIS-27) ──
         var settings = App.Services.GetRequiredService<SettingsService>();
+        var keptLine = new TextBlock
+        {
+            FontSize = 14,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 4, 0, 0),
+        };
+        keptLine.Inlines.Add(new Run { Text = FileTranscript.HistoryKeptLine(FileTranscript.RetentionMinutes(settings)) + "   " });
+        var autoDeleteLink = new Hyperlink
+        {
+            Foreground = AppTheme.Brush(AppTheme.AccentBlueText),
+            UnderlineStyle = UnderlineStyle.None,
+        };
+        autoDeleteLink.Inlines.Add(new Run { Text = "Auto-delete settings" });
+        autoDeleteLink.Click += (_, _) => App.MainWindowInstance?.NavigateToHistoryCleanup();
+        keptLine.Inlines.Add(autoDeleteLink);
+        header.Children.Add(keptLine);
+
+        // ── Enable history toggle ──────────────────────────────────────
         var enableToggle = AppTheme.CreateToggleSetting(
             "Enable History",
-            "When disabled, transcriptions are not saved (logging still works)",
+            "When off, new transcriptions and images aren't saved. The app's logs are still kept.",
             settings.GetBool(AppDefaults.IsHistoryEnabled, true),
             isOn => settings.SetBool(AppDefaults.IsHistoryEnabled, isOn));
 
@@ -284,77 +348,9 @@ public sealed class HistoryPage : Page
         };
 
         // ── Toolbar ──────────────────────────────────────────────────
-        var exportBtn = AppTheme.CreateSecondaryButton("Export CSV", async (s, e) =>
-        {
-            try
-            {
-                var mainWindow = App.MainWindow;
-                if (mainWindow == null) return;
-                var hwnd = WindowNative.GetWindowHandle(mainWindow);
+        var exportBtn = AppTheme.CreateSecondaryButton("Export CSV", async (s, e) => await ExportCsvAsync());
 
-                var defaultName = $"voicewink-history-{DateTime.Now:yyyyMMdd}.csv";
-                // Default to Downloads — not protected by Controlled Folder Access.
-                var initialDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-                var fileBuffer = global::System.Runtime.InteropServices.Marshal.AllocHGlobal(520);
-                try
-                {
-                    for (int i = 0; i < 520; i++)
-                        global::System.Runtime.InteropServices.Marshal.WriteByte(fileBuffer, i, 0);
-                    var nameBytes = global::System.Text.Encoding.Unicode.GetBytes(defaultName);
-                    global::System.Runtime.InteropServices.Marshal.Copy(nameBytes, 0, fileBuffer, nameBytes.Length);
-
-                    var ofn = new NativeInterop.OPENFILENAME
-                    {
-                        lStructSize = global::System.Runtime.InteropServices.Marshal.SizeOf<NativeInterop.OPENFILENAME>(),
-                        hwndOwner = hwnd,
-                        lpstrFilter = "CSV files (*.csv)\0*.csv\0All files (*.*)\0*.*\0",
-                        lpstrFile = fileBuffer,
-                        nMaxFile = 260,
-                        lpstrDefExt = "csv",
-                        lpstrTitle = "Export History",
-                        lpstrInitialDir = initialDir,
-                        Flags = NativeInterop.OFN_OVERWRITEPROMPT | NativeInterop.OFN_PATHMUSTEXIST
-                    };
-
-                    if (!NativeInterop.GetSaveFileName(ref ofn))
-                        return;
-
-                    var savePath = global::System.Runtime.InteropServices.Marshal.PtrToStringUni(fileBuffer)!;
-                    var csvContent = _filterMode switch
-                    {
-                        FilterMode.Text => await _viewModel.ExportCsvFilteredAsync(imagesOnly: false),
-                        FilterMode.Images => await _viewModel.ExportCsvFilteredAsync(imagesOnly: true),
-                        _ => await _viewModel.ExportCsvContentAsync()
-                    };
-
-                    await Task.Run(() => global::System.IO.File.WriteAllText(
-                        savePath, csvContent, new global::System.Text.UTF8Encoding(true)));
-
-                    await AppTheme.ShowMessageAsync(this.XamlRoot, "History exported", $"Saved to {savePath}");
-                }
-                finally
-                {
-                    global::System.Runtime.InteropServices.Marshal.FreeHGlobal(fileBuffer);
-                }
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                Logger.Error(ex, "CSV export blocked (likely Controlled Folder Access)");
-                // UI-37: the old text named the developer host (dotnet.exe), which installed users do not have.
-                await AppTheme.ShowMessageAsync(this.XamlRoot, "Export blocked",
-                    "Windows' Controlled folder access blocked saving to this folder. Save to another folder, such as " +
-                    "Downloads, or allow VoiceWink in Windows Security → Ransomware protection.");
-            }
-            catch (Exception ex)
-            {
-                Logger.Error(ex, "CSV export failed");
-                // The cause is in the log; a raw system message can name local paths and means little to a user.
-                await AppTheme.ShowMessageAsync(this.XamlRoot, "Export failed", "History couldn't be saved to that file.");
-            }
-        });
-
-        var deleteAllBtn = AppTheme.CreateDangerButton("Delete All", async (s, e) =>
+        var deleteAllBtn = AppTheme.CreateDangerButton("Delete all", async (s, e) =>
         {
             try
             {
@@ -386,19 +382,20 @@ public sealed class HistoryPage : Page
 
         // ── Search + action buttons on one row ──────────────────────
         // HIS-2: with four buttons beside the star-width search box, a narrow window
-        // (there is no minimum width) could clip the action row once the search
-        // column hit zero — below the threshold the buttons reflow onto their own
-        // second row, order preserved, Delete All still rightmost (Codex review).
+        // could clip the action row once the search column hit zero — below the
+        // threshold the buttons reflow onto their own second row, order preserved
+        // (Codex review), and wrap there when they do not fit on one line.
         var toolBar = new Grid { Margin = new Thickness(0, 0, 0, 16) };
         toolBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         toolBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         toolBar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         toolBar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Grid.SetColumn(searchWrapper, 0);
-        var buttonRow = new StackPanel
+        var buttonRow = new FlowPanel
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 10,
+            HorizontalSpacing = 10,
+            VerticalSpacing = 10,
+            CenterRows = true, // asks for its rows' width only, which the Auto column needs
             Margin = new Thickness(12, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -410,8 +407,11 @@ public sealed class HistoryPage : Page
             (_, _) => _mainViewModel.RequestNewImageGeneration());
         var openImagesBtn = AppTheme.CreateSecondaryButton("Images folder",
             (_, _) => ShellFolder.Open(AppPaths.ImagesDir));
-        buttonRow.Children.Add(newImageBtn);
-        buttonRow.Children.Add(openImagesBtn);
+        if (_enhancement.ImageGenerationOn) // IMG-43
+        {
+            buttonRow.Children.Add(newImageBtn);
+            buttonRow.Children.Add(openImagesBtn);
+        }
         // The export takes the type filter only, never the search box (Codex + GLM diff r1).
         ToolTipService.SetToolTip(exportBtn, "Exports all entries of the selected type, ignoring the search");
         buttonRow.Children.Add(exportBtn);
@@ -421,7 +421,7 @@ public sealed class HistoryPage : Page
         toolBar.Children.Add(buttonRow);
 
         // Reflow threshold = the buttons' natural width + a usable search width.
-        // ActualWidth of the auto column's content is its natural width once laid out.
+        // ActualWidth is that natural width, or less while the buttons wrap: then the toolbar is narrow either way.
         const double minUsableSearchWidth = 220;
         var toolBarNarrow = false;
         toolBar.SizeChanged += (_, e) =>
@@ -512,7 +512,19 @@ public sealed class HistoryPage : Page
             VerticalAlignment = VerticalAlignment.Center,
             Children = { _filterAllBtn, _filterTextBtn, _filterImagesBtn, _countText }
         };
+        if (!_enhancement.ImageGenerationOn) // IMG-43: without images there is one type; earlier image rows stay in the list
+        {
+            filterRow.Children.Clear();
+            _countText.Margin = new Thickness(0);
+            filterRow.Children.Add(_countText);
+        }
         UpdateFilterVisuals();
+
+        // HIS-8: the list above or beside the preview; hidden while the page is too narrow for both.
+        var layoutBtn = AppTheme.CreateIconButton("\uE90D", "Show preview on the right", (_, _) => { }, glyphSize: 14); // DockRight
+        layoutBtn.HorizontalAlignment = HorizontalAlignment.Right;
+        layoutBtn.Margin = new Thickness(0, -6, 0, 4); // centred on filterRow, whose bottom margin is 10, without making the line taller
+        layoutBtn.Visibility = Visibility.Collapsed;
 
         // ── Transcription list ───────────────────────────────────────
         _listPanel = new StackPanel { Spacing = 4 };
@@ -611,7 +623,6 @@ public sealed class HistoryPage : Page
         // Image preview for generated images (hidden for text items)
         _detailImage = new Microsoft.UI.Xaml.Controls.Image
         {
-            MaxHeight = 400,
             HorizontalAlignment = HorizontalAlignment.Left,
             Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform,
             Margin = new Thickness(0, 8, 0, 8),
@@ -641,8 +652,8 @@ public sealed class HistoryPage : Page
         _detailImage.DoubleTapped += (_, _) => OpenDetailImage();
 
         // The keyboard's way to what a double-click does (A11Y-8).
-        var openImageBtn = AppTheme.CreateSecondaryButton("Open Image", (_, _) => OpenDetailImage());
-        var copyImageBtn = AppTheme.CreateSecondaryButton("Copy Image to Clipboard", async (_, _) =>
+        var openImageBtn = AppTheme.CreateSecondaryButton("Open image", (_, _) => OpenDetailImage());
+        var copyImageBtn = AppTheme.CreateSecondaryButton("Copy image to clipboard", async (_, _) =>
         {
             var item = _viewModel.SelectedTranscription;
             if (TryResolveHistoryImagePath(item?.ImageFilePath, out var safePath))
@@ -723,13 +734,14 @@ public sealed class HistoryPage : Page
             Content = detailGrid,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
+        AppTheme.LetKeyboardScroll(detailScroll, "Transcription");
 
         var detailCard = AppTheme.CreateCard(detailScroll);
 
         // ── Assemble page (Grid with draggable splitter between list and detail) ──
         var headerPanel = new StackPanel
         {
-            Children = { header, enableToggle, toolBar, filterRow }
+            Children = { header, enableToggle, toolBar, new Grid { Children = { filterRow, layoutBtn } } }
         };
 
         // ── Splitter grip ─────────────────────────────────────────────
@@ -744,26 +756,42 @@ public sealed class HistoryPage : Page
         };
         var splitter = new Border
         {
-            Height = 16,
             Background = AppTheme.TransparentBrush,
             Child = gripLine
         };
-        var listRow = new RowDefinition { Height = new GridLength(200), MinHeight = 100 };
-        var detailRow = new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = 120 };
+        // Both layouts share one grid: rows header / list / splitter / preview, columns list / splitter / preview (HIS-8).
+        var listRow = new RowDefinition { MinHeight = 100 };
+        var detailRow = new RowDefinition();
+        var listColumn = new ColumnDefinition();
+        var detailColumn = new ColumnDefinition();
+        var listHeight = new GridLength(200);
+        var listShare = 0.4; // of the width, beside the preview
 
         var layout = new Grid { Margin = new Thickness(AppTheme.PagePadding) };
+        // UI-74: once the window is too short for the header and both panes, the page scrolls instead of losing the detail pane.
+        var pageScroll = new ScrollViewer
+        {
+            Content = layout,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
 
         // Drag logic
         bool dragging = false;
-        double dragStartY = 0;
-        double listStartHeight = 0;
+        double dragStart = 0;
+        double listStart = 0;
         var defaultCursor = Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.Arrow);
-        var resizeCursor = Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.SizeNorthSouth);
+        var resizeHeightCursor = Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.SizeNorthSouth);
+        var resizeWidthCursor = Microsoft.UI.Input.InputSystemCursor.Create(Microsoft.UI.Input.InputSystemCursorShape.SizeWestEast);
+        double Along(PointerRoutedEventArgs e)
+        {
+            var position = e.GetCurrentPoint(null).Position;
+            return _sideBySide ? position.X : position.Y;
+        }
 
         splitter.PointerEntered += (_, _) =>
         {
             gripLine.Background = AppTheme.Brush(AppTheme.AccentBlue);
-            if (!dragging) ProtectedCursor = resizeCursor;
+            if (!dragging) ProtectedCursor = _sideBySide ? resizeWidthCursor : resizeHeightCursor;
         };
         splitter.PointerExited += (_, _) =>
         {
@@ -773,22 +801,28 @@ public sealed class HistoryPage : Page
         splitter.PointerPressed += (s, e) =>
         {
             dragging = true;
-            dragStartY = e.GetCurrentPoint(null).Position.Y;
-            listStartHeight = listCard.ActualHeight;
+            dragStart = Along(e);
+            listStart = _sideBySide ? listCard.ActualWidth : listCard.ActualHeight;
             splitter.CapturePointer(e.Pointer);
-            ProtectedCursor = resizeCursor;
+            ProtectedCursor = _sideBySide ? resizeWidthCursor : resizeHeightCursor;
             e.Handled = true;
         };
         splitter.PointerMoved += (s, e) =>
         {
             if (!dragging) return;
-            var currentY = e.GetCurrentPoint(null).Position.Y;
-            var delta = currentY - dragStartY;
-            var newHeight = listStartHeight + delta;
-            // Clamp: respect list min and reserve space for splitter + detail min
-            var maxListHeight = layout.ActualHeight - headerPanel.ActualHeight - splitter.Height - detailRow.MinHeight;
-            newHeight = Math.Clamp(newHeight, listRow.MinHeight, Math.Max(listRow.MinHeight, maxListHeight));
-            listRow.Height = new GridLength(newHeight);
+            var delta = Along(e) - dragStart;
+            if (_sideBySide)
+            {
+                listShare = (listStart + delta) / (listCard.ActualWidth + detailCard.ActualWidth);
+                FitWidth();
+            }
+            else
+            {
+                // Clamp: respect list min and reserve space for splitter + detail min
+                var maxListHeight = layout.ActualHeight - headerPanel.ActualHeight - HistoryLayout.SplitterSize - detailRow.MinHeight;
+                listRow.Height = listHeight = new GridLength(
+                    Math.Clamp(listStart + delta, listRow.MinHeight, Math.Max(listRow.MinHeight, maxListHeight)));
+            }
             e.Handled = true;
         };
         splitter.PointerReleased += (s, e) =>
@@ -804,15 +838,16 @@ public sealed class HistoryPage : Page
             dragging = false;
             ProtectedCursor = defaultCursor;
         };
-        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // row 0: header
-        layout.RowDefinitions.Add(listRow);                                         // row 1: list
-        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // row 2: splitter
-        layout.RowDefinitions.Add(detailRow);                                       // row 3: detail
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(listRow);
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(detailRow);
+        layout.ColumnDefinitions.Add(listColumn);
+        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        layout.ColumnDefinitions.Add(detailColumn);
 
-        Grid.SetRow(headerPanel, 0);
+        Grid.SetColumnSpan(headerPanel, 3);
         Grid.SetRow(listCard, 1);
-        Grid.SetRow(splitter, 2);
-        Grid.SetRow(detailCard, 3);
         listCard.Margin = new Thickness(0, 0, 0, 0);
         detailCard.Margin = new Thickness(0);
 
@@ -821,7 +856,68 @@ public sealed class HistoryPage : Page
         layout.Children.Add(splitter);
         layout.Children.Add(detailCard);
 
-        Content = layout;
+        // HIS-8: moves the panes and the rows that are there; nothing is rebuilt.
+        void Arrange(bool sideBySide)
+        {
+            KeepListPlace();
+            _sideBySide = sideBySide;
+
+            listRow.Height = sideBySide ? new GridLength(1, GridUnitType.Star) : listHeight;
+            detailRow.Height = sideBySide ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+            detailRow.MinHeight = sideBySide ? 0 : 120;
+            detailColumn.Width = sideBySide ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            FitWidth();
+
+            Grid.SetColumnSpan(listCard, sideBySide ? 1 : 3);
+            Grid.SetRow(splitter, sideBySide ? 1 : 2);
+            Grid.SetColumn(splitter, sideBySide ? 1 : 0);
+            Grid.SetColumnSpan(splitter, sideBySide ? 1 : 3);
+            Grid.SetRow(detailCard, sideBySide ? 1 : 3);
+            Grid.SetColumn(detailCard, sideBySide ? 2 : 0);
+            Grid.SetColumnSpan(detailCard, sideBySide ? 1 : 3);
+
+            splitter.Width = sideBySide ? HistoryLayout.SplitterSize : double.NaN;
+            splitter.Height = sideBySide ? double.NaN : HistoryLayout.SplitterSize;
+            (gripLine.Width, gripLine.Height) = sideBySide ? (4, 40) : (40, 4);
+            FitImage();
+            foreach (var row in _rowBorders.Values)
+                PlaceRowActions(((Grid)row.Child).Children.OfType<StackPanel>().Single());
+
+            AppTheme.SetIconLabel(layoutBtn, sideBySide ? "Show preview below" : "Show preview on the right");
+            FitHeight();
+        }
+        // In pixels: two star columns overflow the page when one of them is held at a minimum.
+        void FitWidth() => listColumn.Width = _sideBySide
+            ? new GridLength(HistoryLayout.ListWidth(listShare, PageWidth()))
+            : new GridLength(1, GridUnitType.Star);
+        double PageWidth() => pageScroll.ActualWidth - 2 * AppTheme.PagePadding;
+        void FitImage() => _detailImage!.MaxHeight = HistoryLayout.ImageMaxHeight(_sideBySide, detailScroll.ActualHeight);
+        void ChooseLayout()
+        {
+            var fits = HistoryLayout.FitsSideBySide(PageWidth());
+            if (!fits && layoutBtn.FocusState != FocusState.Unfocused)
+                _searchBox!.Focus(layoutBtn.FocusState);
+            layoutBtn.Visibility = fits ? Visibility.Visible : Visibility.Collapsed;
+            var sideBySide = fits && settings.GetBool(AppDefaults.HistorySideBySide, false);
+            if (sideBySide != _sideBySide) Arrange(sideBySide);
+            else FitWidth();
+        }
+        layoutBtn.Click += (_, _) =>
+        {
+            settings.SetBool(AppDefaults.HistorySideBySide, !_sideBySide);
+            ChooseLayout();
+        };
+        Arrange(sideBySide: false);
+        void FitHeight() => layout.Height = Math.Max(pageScroll.ActualHeight - 2 * AppTheme.PagePadding,
+            headerPanel.ActualHeight + (_sideBySide
+                ? HistoryLayout.SideBySideMinHeight
+                : listRow.Height.Value + HistoryLayout.SplitterSize + detailRow.MinHeight));
+        detailScroll.SizeChanged += (_, _) => FitImage();
+        pageScroll.SizeChanged += (_, _) => ChooseLayout();
+        pageScroll.SizeChanged += (_, _) => FitHeight();
+        headerPanel.SizeChanged += (_, _) => FitHeight();
+
+        Content = pageScroll;
         UndoLine.AttachTo(this, _viewModel.Undo); // HIS-26
     }
 
@@ -892,6 +988,7 @@ public sealed class HistoryPage : Page
         _listPanel.Children.Clear();
         _rowBorders.Clear();
         _renderedCount = 0;
+        _keptPlace = null;
 
         var items = _viewModel.Transcriptions;
         var renderTarget = HistoryViewportRestore.RenderTarget(
@@ -1059,10 +1156,11 @@ public sealed class HistoryPage : Page
         {
             var remaining = totalCount - _renderedCount;
 
-            var footer = new StackPanel
+            var footer = new FlowPanel
             {
-                Orientation = Orientation.Horizontal,
-                Spacing = 8,
+                HorizontalSpacing = 8,
+                VerticalSpacing = 8,
+                CenterRows = true,
                 Margin = new Thickness(0, 8, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Center
             };
@@ -1080,6 +1178,36 @@ public sealed class HistoryPage : Page
         {
             _loadMoreFooter = null;
         }
+    }
+
+    /// <summary>HIS-8: a row's time and buttons stand beside its text, or under it when the list is a narrow column.</summary>
+    private void PlaceRowActions(StackPanel actions)
+    {
+        Grid.SetRow(actions, _sideBySide ? 1 : 0);
+        Grid.SetColumn(actions, _sideBySide ? 0 : 2);
+        Grid.SetColumnSpan(actions, _sideBySide ? 3 : 1);
+        actions.HorizontalAlignment = _sideBySide ? HorizontalAlignment.Right : HorizontalAlignment.Stretch;
+        actions.Margin = new Thickness(0, _sideBySide ? 6 : 0, 0, 0);
+    }
+
+    /// <summary>HIS-8: called before a layout switch; puts the row now at the top back there once the rows have their new heights.</summary>
+    private void KeepListPlace()
+    {
+        if (_listScroll is not { } scroll || _listPanel is not { } panel) return;
+        double[] Heights() => panel.Children.Select(row => ((FrameworkElement)row).ActualHeight).ToArray();
+        // Not scrolled since the last switch: keep that place, which the taller list may not have been able to scroll to.
+        var place = _keptPlace is { } kept && Math.Abs(kept.Offset - scroll.VerticalOffset) < 1
+            ? kept.Place
+            : HistoryLayout.TopRow(Heights(), panel.Spacing, scroll.VerticalOffset);
+        var generation = _renderGeneration;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (generation != _renderGeneration) return; // a rebuilt list has its own place
+            scroll.UpdateLayout();
+            var offset = Math.Min(HistoryLayout.OffsetOf(place, Heights(), panel.Spacing), scroll.ScrollableHeight);
+            _keptPlace = (place, offset);
+            scroll.ChangeView(null, offset, null, disableAnimation: true);
+        });
     }
 
     private void AddRow(TranscriptionRecord item)
@@ -1226,7 +1354,8 @@ public sealed class HistoryPage : Page
         // shows Iterate and still fails — but now with the typed, rewritten message instead of a
         // provider 400. Accepted residual.
         Button? iterateBtn = null;
-        if (capturedItem.EnhancedText == TranscriptionRecord.ImageGeneratedMarker
+        if (_enhancement.ImageGenerationOn
+            && capturedItem.EnhancedText == TranscriptionRecord.ImageGeneratedMarker
             && !string.IsNullOrEmpty(capturedItem.ImageFilePath)
             && ReferenceImagePolicy.MimeFromExtension(capturedItem.ImageFilePath) != null)
         {
@@ -1298,17 +1427,21 @@ public sealed class HistoryPage : Page
             VerticalAlignment = VerticalAlignment.Top,
             Children = { timeBlock, copyBtn, redoBtn, deleteBtn }
         };
+        if (IsImageHistoryItem(capturedItem) && !_enhancement.ImageGenerationOn) // IMG-43: open, copy and delete stay
+            rightStack.Children.Remove(redoBtn);
         // ENH-6: Iterate sits between redo and delete on successful image rows.
         if (iterateBtn != null)
             rightStack.Children.Insert(3, iterateBtn);
 
         var rowGrid = new Grid();
+        rowGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        rowGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetColumn(typeIcon, 0);
         Grid.SetColumn(previewBlock, 1);
-        Grid.SetColumn(rightStack, 2);
+        PlaceRowActions(rightStack);
         rowGrid.Children.Add(typeIcon);
         rowGrid.Children.Add(previewBlock);
         rowGrid.Children.Add(rightStack);
@@ -1499,6 +1632,8 @@ public sealed class HistoryPage : Page
         var modelInfo = ModelDisplayName.ResolveForHistory(t.ModelName);
         if (!string.IsNullOrEmpty(t.EnhancementModelName))
             modelInfo += $"  \u2192  {EngineModelLabel.ForHistory(t.EnhancementModelName)}";
+        if (t.MadeOnThisPc == true)
+            modelInfo += $"  \u2022  {OnThisPcLabel.Text}";
         // HIS-25: image options get their own line — every option the model offers, the ask
         // beside a value the app changed, versions, references, pixel and file size.
         var imageDetails = "";
@@ -1531,7 +1666,7 @@ public sealed class HistoryPage : Page
                 : ColorHelper.FromArgb(51, 0, 122, 255)); // AccentBlue at 20%
             if (_enhancedBadge.Child is TextBlock imgBadgeText)
             {
-                imgBadgeText.Text = isFailed ? "\u26A0 Image Generation Failed" : "\U0001F5BC Image Generated";
+                imgBadgeText.Text = isFailed ? "\u26A0 Image generation failed" : "\U0001F5BC Image generated";
                 imgBadgeText.Foreground = AppTheme.Brush(isFailed ? AppTheme.FailureText : AppTheme.AccentBlueText);
             }
             _detailText!.Text = t.Text; // the image description/prompt
@@ -1603,8 +1738,8 @@ public sealed class HistoryPage : Page
             {
                 var promptTitle = ResolvePromptTitle(t.PromptUsed);
                 failBadgeText.Text = promptTitle != null
-                    ? $"\u26A0 Enhancement Failed \u2022 {promptTitle}"
-                    : "\u26A0 Enhancement Failed";
+                    ? $"\u26A0 Enhancement failed \u2022 {promptTitle}"
+                    : "\u26A0 Enhancement failed";
                 failBadgeText.Foreground = AppTheme.Brush(AppTheme.FailureText);
             }
             _detailText!.Text = t.Text;
@@ -1623,6 +1758,12 @@ public sealed class HistoryPage : Page
                 var promptTitle = ResolvePromptTitle(t.PromptUsed);
                 enhBadgeText.Text = promptTitle != null ? $"Enhanced \u2022 {promptTitle}" : "Enhanced";
                 enhBadgeText.Foreground = AppTheme.Brush(AppTheme.AccentGreenText);
+            }
+            if (ResolvePromptForItem(t) is { } usedPrompt
+                && ChangedNumbers.Between(usedPrompt, t.Text, t.EnhancedText) is { } changed)
+            {
+                _detailImageNote!.Text = changed.HistoryNote;
+                _detailImageNote.Visibility = Visibility.Visible;
             }
             _detailText!.Text = t.EnhancedText!;
             _originalLabel!.Visibility = Visibility.Visible;

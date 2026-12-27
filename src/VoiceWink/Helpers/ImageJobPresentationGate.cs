@@ -28,8 +28,8 @@ internal static class ImageJobPresentationGate
     /// <summary>
     /// Gate for applying a pending completion. Epoch mismatch means SOMETHING presented after
     /// the job finished — the pending announcement lost the recency race (Codex plan rounds
-    /// 2–3: an older image completion must never overwrite a newer transcription's
-    /// LastTranscription or steal its pill).
+    /// 2–3: an older image completion must never steal a newer
+    /// transcription's pill).
     /// </summary>
     internal static Decision Decide(bool pipelineIdle, long pendingEpoch, long currentEpoch)
     {

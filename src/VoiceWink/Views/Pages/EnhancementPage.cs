@@ -49,6 +49,9 @@ public sealed class EnhancementPage : Page
     private readonly AIEnhancementService _enhancement;
     // ENH-48: the current generation's status line refresh; a prompt edit raises no view-model change.
     private Action? _applyStatusLine;
+    // ENH-52: kept for the life of the page, across rebuilds.
+    private bool _setupOpen;
+    private readonly HashSet<string> _cardsShowingMore = [];
 
     public EnhancementPage()
     {
@@ -178,7 +181,7 @@ public sealed class EnhancementPage : Page
 
         // Re-fetch models in case API keys changed on another page (e.g. Settings)
         _ = _viewModel.FetchModelsCommand.ExecuteAsync(null);
-        if (ImageGenerationFeature.IsEnabled)
+        if (_viewModel.ImageGenerationOn)
             _ = _viewModel.FetchImageModelsCommand.ExecuteAsync(null);
     }
 
@@ -245,16 +248,41 @@ public sealed class EnhancementPage : Page
             out var enableSwitch);
         enableSwitchRef = enableSwitch;
 
-        // ENH-48: one line naming the model the switch runs, or that it needs one.
-        var statusLine = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) };
+        // IMG-43: outside the setup fold, so it can always be found again.
+        var imageToggle = AppTheme.CreateToggleSetting(
+            "Image generation",
+            "Make images by typing or speaking. When off, image controls are hidden.",
+            _viewModel.ImageGenerationOn,
+            isOn =>
+            {
+                _viewModel.ImageGenerationOn = isOn;
+                ((App)App.Current).RegisterPromptHotkeys();
+                if (isOn)
+                    _ = _viewModel.FetchImageModelsCommand.ExecuteAsync(null);
+                BuildUI();
+            },
+            out _);
+
+        // -- AI Provider Integration card --
+        var (setupRow, setupHost, applySetup) = BuildSetupFold(BuildProviderSection());
+
+        // ENH-48: one line saying the switch needs a model.
+        var statusLine = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.WarningText),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
         var statusGeneration = _uiGeneration;
         void ApplyStatusLine()
         {
             var (route, readiness, model) = _viewModel.TextModelCheck();
-            var text = TextModelReadiness.StatusLine(route, readiness, model);
+            // ENH-52: "Ready" is said on the setup row below.
+            var text = readiness == TextReadiness.Ready ? null : TextModelReadiness.StatusLine(route, readiness, model);
             statusLine.Text = text ?? "";
             statusLine.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
-            statusLine.Foreground = AppTheme.Brush(readiness == TextReadiness.Ready ? AppTheme.SubtleText : AppTheme.WarningText);
+            applySetup();
         }
         ApplyStatusLine();
         _applyStatusLine = ApplyStatusLine;
@@ -279,9 +307,6 @@ public sealed class EnhancementPage : Page
         };
         RegisterViewModelSubscription(enabledChangedHandler);
 
-        // -- AI Provider Integration card --
-        var providerSection = BuildProviderSection();
-
         // -- Enhancement Prompts section --
         var promptsSection = BuildPromptsSection();
 
@@ -293,7 +318,9 @@ public sealed class EnhancementPage : Page
                 header,
                 enableToggle,
                 statusLine,
-                providerSection,
+                imageToggle,
+                setupRow,
+                setupHost,
             }
         };
         root.Children.Add(promptsSection);
@@ -303,7 +330,84 @@ public sealed class EnhancementPage : Page
         // Mid-session rebuild: no Loaded event will fire again, so the new generation's
         // handlers go live here. The ctor-time call leaves attachment to Loaded as before.
         if (IsLoaded)
+        {
             AttachHandlers();
+            ApplyStatusLine(); // ENH-52: a need counts only once the handlers are attached
+        }
+    }
+
+    /// <summary>ENH-52: unfolds the model and key settings, for a link that leads to them.</summary>
+    internal void OpenSetup()
+    {
+        _setupOpen = true;
+        _applyStatusLine?.Invoke();
+    }
+
+    /// <summary>ENH-52: the row that folds the model and key settings, their host, and the refresh of both.</summary>
+    private (Button Row, StackPanel Host, Action Apply) BuildSetupFold(UIElement setup)
+    {
+        const string label = "Models and API keys";
+        var title = new TextBlock
+        {
+            Text = label,
+            FontSize = 14,
+            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var inUseText = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var chevron = new FontIcon
+        {
+            FontSize = 10,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var content = new Grid
+        {
+            ColumnSpacing = 12,
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = GridLength.Auto },
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto }
+            },
+            Children = { title, inUseText, chevron }
+        };
+        Grid.SetColumn(inUseText, 1);
+        Grid.SetColumn(chevron, 2);
+
+        var host = new StackPanel();
+        var row = AppTheme.CreateCardButton(content, (_, _) =>
+        {
+            _setupOpen = !_setupOpen;
+            _applyStatusLine?.Invoke();
+        });
+        row.HorizontalAlignment = HorizontalAlignment.Stretch;
+
+        void Apply()
+        {
+            var (needsUser, inUse) = _viewModel.SetupState();
+            // Setup that opened because it was needed never folds under the user; before Loaded the state is not synced yet.
+            if (needsUser && _subscriptionsAttached)
+                _setupOpen = true;
+            // Out of the tree while folded, not collapsed: the built-in rows spend their speed notice when they are built.
+            if (_setupOpen && host.Children.Count == 0)
+                host.Children.Add(setup);
+            else if (!_setupOpen)
+                host.Children.Clear();
+            inUseText.Text = inUse ?? "";
+            chevron.Glyph = _setupOpen ? "\uE70E" : "\uE70D"; // ChevronUp / ChevronDown
+            AppTheme.SetButtonEnabled(row, !needsUser);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, inUse is null ? label : $"{label}, {inUse}");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(row, _setupOpen ? "Expanded" : "Collapsed");
+        }
+        return (row, host, Apply);
     }
 
     /// <summary>ENH-48: the switch was turned on with no model able to run the prompt: offer a built-in model or a cloud key.</summary>
@@ -356,6 +460,9 @@ public sealed class EnhancementPage : Page
         if (result == (offer is null ? ContentDialogResult.Primary : ContentDialogResult.Secondary)
             && _textProviderCombo is { } combo)
         {
+            // ENH-52: the combo is out of the tree while setup is folded.
+            OpenSetup();
+            UpdateLayout();
             combo.StartBringIntoView();
             combo.Focus(FocusState.Programmatic);
         }
@@ -363,7 +470,7 @@ public sealed class EnhancementPage : Page
 
     private UIElement BuildProviderSection()
     {
-        var sectionHeader = AppTheme.CreateSectionHeader("Text Enhancement");
+        var sectionHeader = AppTheme.CreateSectionHeader("Text enhancement");
 
         // ── Helper: create a provider combo + refresh button row ────────
         (StackPanel row, ComboBox combo) CreateProviderRow(
@@ -465,9 +572,7 @@ public sealed class EnhancementPage : Page
             refreshBtn.VerticalAlignment = VerticalAlignment.Center;
             AppTheme.SetIconLabel(refreshBtn, "Fetch available models");
 
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            row.Children.Add(combo);
-            row.Children.Add(refreshBtn);
+            var row = new FlowPanel { HorizontalSpacing = 8, VerticalSpacing = 8, StretchItems = true, Children = { combo, refreshBtn } };
 
             // Return a wrapper that includes the label and inline error text
             var wrapper = new StackPanel { Children = { lbl, row, fetchErrorText } };
@@ -610,6 +715,7 @@ public sealed class EnhancementPage : Page
             nameof(EnhancementViewModel.ModelFetchError),
             excludeBuiltIn: true);
         _textProviderCombo = textProviderCombo;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(textProviderCombo, "Text provider"); // SET-6: the spoken names here are also how the search finds each control
         // A built-in model's Select moves the provider away from this combo's choice: it shows
         // nothing chosen while the built-in models are in use, and the provider again after.
         PropertyChangedEventHandler textProviderSyncHandler = (_, e) =>
@@ -633,12 +739,13 @@ public sealed class EnhancementPage : Page
             v => _viewModel.SelectedModel = v,
             _viewModel.AvailableModels,
             nameof(EnhancementViewModel.SelectedModel));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(modelCombo, "Text model");
 
         // API Key for text provider — the label carries a "Get API key" link to the CURRENT
         // provider's console (owner request 2026-07-31, mirroring the Models page): the key is
         // asked for here, so this is where the user needs to be told where to get one.
         var apiKeyLabel = BuildApiKeyLabelRow(
-            "API Key",
+            "API key",
             () => _viewModel.SelectedProvider,
             nameof(EnhancementViewModel.SelectedProvider),
             () => _viewModel.HasExistingKey,
@@ -659,7 +766,7 @@ public sealed class EnhancementPage : Page
         };
         RegisterViewModelSubscription(apiKeyChangedHandler);
 
-        var saveBtn = AppTheme.CreateAccentButton("Save Key", async (_, _) => await _viewModel.SaveApiKeyAsync());
+        var saveBtn = AppTheme.CreateAccentButton("Save key", async (_, _) => await _viewModel.SaveApiKeyAsync());
         ToolTipService.SetToolTip(saveBtn, AppTheme.SaveKeyTooltip);
 
         var apiKeyStatus = CreateApiKeyStatusIndicator(
@@ -670,13 +777,7 @@ public sealed class EnhancementPage : Page
             () => _viewModel.HasExistingKey,
             nameof(EnhancementViewModel.HasExistingKey));
 
-        var saveBtnRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 10,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { apiKeyBox, saveBtn, apiKeyStatus }
-        };
+        var saveBtnRow = FieldRow(AppTheme.WithClearButton(apiKeyBox, "Clear API key box (text)"), saveBtn, apiKeyStatus);
 
         // LAI-1: a local server's key is optional (LM Studio can require one; Ollama never does).
         void ApplyKeyPlaceholder() => apiKeyBox.PlaceholderText = _viewModel.IsLocalServerSelected
@@ -705,6 +806,7 @@ public sealed class EnhancementPage : Page
             nameof(EnhancementViewModel.ImageModelFetchError),
             imageOnly: true);
         _imageProviderCombo = imageProviderCombo;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(imageProviderCombo, "Image provider");
 
         var imageModelLabel = new TextBlock
         {
@@ -720,10 +822,12 @@ public sealed class EnhancementPage : Page
             v => _viewModel.SelectedImageModel = v,
             _viewModel.AvailableImageModels,
             nameof(EnhancementViewModel.SelectedImageModel));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(imageModelCombo, "Image model");
 
         var imageModelHint = new TextBlock
         {
             Text = "Used by image generation enhancements (e.g. Generate Image).",
+            TextWrapping = TextWrapping.Wrap,
             FontSize = 12,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
             Margin = new Thickness(0, 4, 0, 0)
@@ -735,7 +839,7 @@ public sealed class EnhancementPage : Page
 
         // API Key for image provider
         var imageApiKeyLabel = BuildApiKeyLabelRow(
-            "API Key",
+            "API key",
             () => _viewModel.SelectedImageProvider,
             nameof(EnhancementViewModel.SelectedImageProvider),
             () => _viewModel.HasExistingImageKey,
@@ -756,7 +860,7 @@ public sealed class EnhancementPage : Page
         };
         RegisterViewModelSubscription(imageApiKeyChangedHandler);
 
-        var saveImageBtn = AppTheme.CreateAccentButton("Save Key", async (_, _) => await _viewModel.SaveImageApiKeyAsync());
+        var saveImageBtn = AppTheme.CreateAccentButton("Save key", async (_, _) => await _viewModel.SaveImageApiKeyAsync());
         ToolTipService.SetToolTip(saveImageBtn, AppTheme.SaveKeyTooltip);
 
         var imageApiKeyStatus = CreateApiKeyStatusIndicator(
@@ -765,13 +869,7 @@ public sealed class EnhancementPage : Page
             () => _viewModel.HasExistingImageKey,
             nameof(EnhancementViewModel.HasExistingImageKey));
 
-        var saveImageBtnRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 10,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { imageApiKeyBox, saveImageBtn, imageApiKeyStatus }
-        };
+        var saveImageBtnRow = FieldRow(AppTheme.WithClearButton(imageApiKeyBox, "Clear API key box (images)"), saveImageBtn, imageApiKeyStatus);
 
         // ENH-47: always shown — image generation keeps its own key, even for the text provider.
         var imageKeyPanel = new StackPanel
@@ -784,6 +882,7 @@ public sealed class EnhancementPage : Page
         // flood both dropdowns at once.
         var (showAllCheck, showAllWarning) = BuildShowAllModelsRow(
             () => _viewModel.ShowAllModels, v => _viewModel.ShowAllModels = v);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(showAllCheck, "Show all available models, text");
         // The built-in models (LAI-4, "On this PC") have their own card, first (owner, 2026-10-04):
         // the GPU switch, then the model rows — download, "Best for this PC", Select. The second
         // card is the cloud providers and Local server. An "Active" marker names the card in use.
@@ -823,7 +922,11 @@ public sealed class EnhancementPage : Page
         gpuStatusRefresh.Tick += (_, _) =>
         {
             if (localRowsShown && localRowsGeneration == _uiGeneration)
+            {
                 ApplyGpuStatusLine();
+                // ENH-52: a download that starts, fails or is cancelled raises no event the setup row hears.
+                _applyStatusLine?.Invoke();
+            }
         };
         localModelsHost.Loaded += (_, _) => { localRowsShown = true; ApplyOnThisPcRows(); gpuStatusRefresh.Start(); };
         localModelsHost.Unloaded += (_, _) => { localRowsShown = false; gpuStatusRefresh.Stop(); };
@@ -883,11 +986,18 @@ public sealed class EnhancementPage : Page
             if (e.PropertyName is nameof(EnhancementViewModel.IsOnThisPcSelected) or nameof(EnhancementViewModel.HasExistingKey)
                     or nameof(EnhancementViewModel.ActiveTextProvider)
                 || (e.PropertyName == nameof(EnhancementViewModel.SelectedModel) && _viewModel.IsOnThisPcSelected))
-                DispatcherQueue.TryEnqueue(ApplyOnThisPcRows);
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    ApplyOnThisPcRows();
+                    // ENH-52: with setup folded the rows are off screen, but the enhancement cards still follow the model.
+                    if (!localRowsShown && IsLoaded && localRowsGeneration == _uiGeneration)
+                        RefreshPromptList();
+                });
         };
         RegisterViewModelSubscription(onThisPcRowsHandler);
         var (showAllImageCheck, showAllImageWarning) = BuildShowAllModelsRow(
             () => _viewModel.ShowAllImageModels, v => _viewModel.ShowAllImageModels = v);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(showAllImageCheck, "Show all available models, images");
 
         // No fetch here: first-load fetching happens in the Loaded path (AttachSubscriptions),
         // and a mid-session BuildUI rebuild must NOT refetch — the new combos are populated
@@ -921,7 +1031,7 @@ public sealed class EnhancementPage : Page
         if (OnThisPcAvailability.IsOffered && _viewModel.LocalModels is not null)
         {
             var gpuPresentation = GpuToggleAvailability.Decide(GpuToggleAvailability.Current, _viewModel.GpuAccelerationEnabled);
-            sections.Children.Add(AppTheme.CreateSectionHeader("Built-in Models", builtInActive));
+            sections.Children.Add(AppTheme.CreateSectionHeader("Built-in models", builtInActive));
             var gpuCardContent = new StackPanel { Spacing = 4 };
             gpuCardContent.Children.Add(GpuAccelerationRow.Build(gpuPresentation, isOn => GpuAccelerationRow.Apply(isOn,
                 () => _viewModel.GpuAccelerationEnabled,
@@ -937,7 +1047,7 @@ public sealed class EnhancementPage : Page
             gpuCardContent.Children.Add(thinkingRow);
             sections.Children.Add(AppTheme.CreateCard(gpuCardContent));
             sections.Children.Add(localModelsHost);
-            sections.Children.Add(AppTheme.CreateSectionHeader("Cloud or Your Own Server", providerActive));
+            sections.Children.Add(AppTheme.CreateSectionHeader("Cloud or your own server", providerActive));
         }
         else
         {
@@ -945,9 +1055,7 @@ public sealed class EnhancementPage : Page
         }
         sections.Children.Add(AppTheme.CreateCard(textCardContent));
 
-        // Image generation is gated by ImageGenerationFeature (currently enabled in all builds) —
-        // the whole image card disappears if it is ever switched off.
-        if (ImageGenerationFeature.IsEnabled)
+        if (_viewModel.ImageGenerationOn)
         {
             var imageCardContent = new StackPanel
             {
@@ -963,7 +1071,7 @@ public sealed class EnhancementPage : Page
                 }
             };
 
-            sections.Children.Add(AppTheme.CreateSectionHeader("Image Generation"));
+            sections.Children.Add(AppTheme.CreateSectionHeader("Image generation"));
             sections.Children.Add(AppTheme.CreateCard(imageCardContent));
         }
 
@@ -986,6 +1094,7 @@ public sealed class EnhancementPage : Page
         };
         // Two plain-string items; the index IS the LocalServerApi value (Ollama = 0).
         var typeCombo = new ComboBox { Width = 280, HorizontalAlignment = HorizontalAlignment.Left };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(typeCombo, "Local server type");
         AppTheme.AllowParentScroll(typeCombo);
         typeCombo.Items.Add("Ollama");
         typeCombo.Items.Add("OpenAI-compatible (LM Studio and others)");
@@ -1004,6 +1113,7 @@ public sealed class EnhancementPage : Page
             Margin = new Thickness(0, 8, 0, 6)
         };
         var addressBox = new TextBox { Text = _viewModel.LocalServerUrl, Width = 280 };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(addressBox, "Local server address");
         // The last value the BOX wrote. ApplyState runs later on the dispatcher, by which time the
         // user may have typed more; comparing box to VM there would reset the box to an older
         // value and drop keystrokes. So only a VM-originated value (a type change, a reload) is
@@ -1015,12 +1125,7 @@ public sealed class EnhancementPage : Page
             _viewModel.LocalServerUrl = addressBox.Text;
         };
         var saveAddress = AppTheme.CreateAccentButton("Save", (_, _) => _viewModel.SaveLocalServerAddress());
-        var addressRow = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 10,
-            Children = { addressBox, saveAddress }
-        };
+        var addressRow = FieldRow(addressBox, saveAddress);
 
         var errorText = new TextBlock
         {
@@ -1088,9 +1193,8 @@ public sealed class EnhancementPage : Page
             ToolTipService.SetToolTip(processorHintText, canFix ? null : EnhancementViewModel.LocalServerProcessorHintTooltip);
             errorText.Text = _viewModel.LocalServerError ?? "";
             errorText.Visibility = string.IsNullOrEmpty(_viewModel.LocalServerError) ? Visibility.Collapsed : Visibility.Visible;
-            var host = _viewModel.LocalServerRemoteHost;
-            remoteNote.Text = host is null ? "" : $"Remote server: your text is sent to {host}.";
-            remoteNote.Visibility = host is null ? Visibility.Collapsed : Visibility.Visible;
+            remoteNote.Text = _viewModel.LocalServerSentToNote ?? "";
+            remoteNote.Visibility = remoteNote.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             if (_viewModel.LocalServerUrl != lastFromBox && addressBox.Text != _viewModel.LocalServerUrl)
                 addressBox.Text = _viewModel.LocalServerUrl;
             if (typeCombo.SelectedIndex != (int)_viewModel.LocalServerApi)
@@ -1101,7 +1205,7 @@ public sealed class EnhancementPage : Page
         PropertyChangedEventHandler handler = (_, e) =>
         {
             if (e.PropertyName is nameof(EnhancementViewModel.LocalServerError)
-                or nameof(EnhancementViewModel.LocalServerRemoteHost)
+                or nameof(EnhancementViewModel.LocalServerSentToNote)
                 or nameof(EnhancementViewModel.LocalServerUrl)
                 or nameof(EnhancementViewModel.LocalServerApi)
                 or nameof(EnhancementViewModel.LocalServerRunsOnProcessor))
@@ -1177,7 +1281,7 @@ public sealed class EnhancementPage : Page
         RefreshPromptList();
 
         // Button row: Add Prompt + Add from Template
-        var addBtn = AppTheme.CreateAccentButton("+ Add Enhancement", (s, e) =>
+        var addBtn = AppTheme.CreateAccentButton("+ Add enhancement", (s, e) =>
         {
             // Open the edit dialog immediately on a blank DETACHED draft, so the user is never
             // left with a silently-appended prompt they didn't notice. The draft is not in the
@@ -1188,7 +1292,7 @@ public sealed class EnhancementPage : Page
         });
         addBtn.HorizontalAlignment = HorizontalAlignment.Left;
 
-        var templateBtn = AppTheme.CreateSecondaryButton("Add from Template", (s, e) =>
+        var templateBtn = AppTheme.CreateSecondaryButton("Add from template", (s, e) =>
         {
             ShowTemplateDialog();
         });
@@ -1214,7 +1318,8 @@ public sealed class EnhancementPage : Page
         _applyStatusLine?.Invoke();
         _promptListPanel.Children.Clear();
 
-        if (_viewModel.Prompts.Count == 0)
+        var prompts = _viewModel.UsablePrompts;
+        if (prompts.Count == 0)
         {
             var emptyIcon = new FontIcon
             {
@@ -1239,6 +1344,7 @@ public sealed class EnhancementPage : Page
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0)
             };
             var emptyContent = new StackPanel
@@ -1256,13 +1362,13 @@ public sealed class EnhancementPage : Page
         // (UAT 2026-07-22). Match by SeedKey so a rename never unpins it, and sort for DISPLAY only —
         // the ViewModel's collection order (and each prompt's IsActive flag) is untouched.
         var pinnedKey = PromptTemplates.ImproveAccuracy.Key;
-        var pinned = _viewModel.Prompts.Where(p => p.SeedKey == pinnedKey).ToList();
-        var rest = _viewModel.Prompts.Where(p => p.SeedKey != pinnedKey)
+        var pinned = prompts.Where(p => p.SeedKey == pinnedKey).ToList();
+        var rest = prompts.Where(p => p.SeedKey != pinnedKey)
             .OrderBy(p => p.Title, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
 
         // This PC's pick is read only when a prompt runs on a built-in model: the read walks the hardware.
-        var pickId = _viewModel.Prompts.Any(p => _enhancement.BuiltInModelFor(p) is not null)
+        var pickId = prompts.Any(p => _enhancement.BuiltInModelFor(p) is not null)
             ? LocalModelsSection.RecommendedPick(_viewModel.OnThisPc, LocalHardwareProfile.Read()) : null;
         var pick = pickId is null ? null : LocalModelCatalog.Find(pickId);
 
@@ -1302,7 +1408,8 @@ public sealed class EnhancementPage : Page
             Text = prompt.Title,
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
-            Foreground = AppTheme.Brush(AppTheme.TextPrimary)
+            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+            TextWrapping = TextWrapping.Wrap
         };
 
         // Description (if available)
@@ -1314,6 +1421,7 @@ public sealed class EnhancementPage : Page
                 Text = prompt.Description,
                 FontSize = 12,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
+                TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
             };
         }
@@ -1383,7 +1491,8 @@ public sealed class EnhancementPage : Page
                 {
                     Text = $"Model: {EngineModelLabel.Label(Enum.TryParse<AIProvider>(prompt.ProviderOverride, out var badgeProvider) ? badgeProvider : _viewModel.SelectedProvider, prompt.ModelOverride)}",
                     FontSize = 11,
-                    Foreground = AppTheme.Brush(AppTheme.AccentBlueText)
+                    Foreground = AppTheme.Brush(AppTheme.AccentBlueText),
+                    TextWrapping = TextWrapping.Wrap
                 }
             };
         }
@@ -1421,30 +1530,33 @@ public sealed class EnhancementPage : Page
             foreach (var word in prompt.TriggerWords)
             {
                 // Only the prompt that loses is marked.
-                var winner = BuiltInEnhancement.RunsFor(word, prompt, _viewModel.Prompts);
+                var winner = BuiltInEnhancement.RunsFor(word, prompt, _viewModel.UsablePrompts);
                 var isConflict = winner.Id != prompt.Id;
                 var pillBg = isConflict
                     ? ColorHelper.FromArgb(30, 255, 149, 0) // amber tint
                     : ColorHelper.FromArgb(30, 0, 122, 255);
                 var pillFg = isConflict ? AppTheme.WarningText : AppTheme.AccentBlueText;
 
-                var pillContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+                var wordText = new TextBlock
+                {
+                    Text = $"\"{word}\"",
+                    FontSize = 11,
+                    Foreground = AppTheme.Brush(pillFg),
+                    TextWrapping = TextWrapping.Wrap
+                };
+                FrameworkElement pillContent = wordText;
                 if (isConflict)
                 {
-                    pillContent.Children.Add(new FontIcon
+                    var line = AppTheme.CreateStatusLine(new FontIcon
                     {
                         Glyph = "\uE7BA", // warning
                         FontSize = 10,
                         Foreground = AppTheme.Brush(pillFg),
                         VerticalAlignment = VerticalAlignment.Center
-                    });
+                    }, wordText);
+                    line.ColumnSpacing = 4;
+                    pillContent = line;
                 }
-                pillContent.Children.Add(new TextBlock
-                {
-                    Text = $"\"{word}\"",
-                    FontSize = 11,
-                    Foreground = AppTheme.Brush(pillFg)
-                });
 
                 var pill = new Border
                 {
@@ -1590,12 +1702,36 @@ public sealed class EnhancementPage : Page
         });
         buttonsRow.Children.Add(editBtn);
 
+        // ENH-52: the rarely used actions sit behind More, in their own wrapping row.
+        var moreRow = new FlowPanel
+        {
+            Margin = new Thickness(0, 8, 0, 0),
+            HorizontalSpacing = 8,
+            VerticalSpacing = 8
+        };
+        Button moreBtn = null!;
+        moreBtn = AppTheme.CreateSecondaryButton("More", (_, _) =>
+        {
+            if (!_cardsShowingMore.Remove(prompt.Id))
+                _cardsShowingMore.Add(prompt.Id);
+            ApplyMore();
+        });
+        void ApplyMore()
+        {
+            var shown = _cardsShowingMore.Contains(prompt.Id);
+            moreRow.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+            AppTheme.SetButtonEnabled(moreBtn, true, shown ? "Less" : "More");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(moreBtn, shown ? "Expanded" : "Collapsed");
+        }
+        ApplyMore();
+        buttonsRow.Children.Add(moreBtn);
+
         // Trigger words button
-        var triggerBtn = AppTheme.CreateSecondaryButton("Trigger Words", (s, e) =>
+        var triggerBtn = AppTheme.CreateSecondaryButton("Trigger words", (s, e) =>
         {
             ShowTriggerWordDialog(prompt);
         });
-        buttonsRow.Children.Add(triggerBtn);
+        moreRow.Children.Add(triggerBtn);
 
         // Hotkey button
         var hotkeyBtnLabel = string.IsNullOrEmpty(prompt.Hotkey)
@@ -1605,7 +1741,7 @@ public sealed class EnhancementPage : Page
         {
             ShowHotkeyDialog(prompt);
         });
-        buttonsRow.Children.Add(hotkeyBtn);
+        moreRow.Children.Add(hotkeyBtn);
 
         // Configure button (type + model override)
         var configBtn = AppTheme.CreateSecondaryButton("Configure", (s, e) =>
@@ -1613,11 +1749,11 @@ public sealed class EnhancementPage : Page
             ShowConfigureDialog(prompt);
         });
         ToolTipService.SetToolTip(configBtn, "Type, provider, model and language for this enhancement");
-        buttonsRow.Children.Add(configBtn);
+        moreRow.Children.Add(configBtn);
 
         if (BuiltInEnhancement.CanReset(prompt))
         {
-            buttonsRow.Children.Add(AppTheme.CreateSecondaryButton("Reset to default", async (s, e) =>
+            moreRow.Children.Add(AppTheme.CreateSecondaryButton("Reset to default", async (s, e) =>
             {
                 var dialog = AppDialog.Confirm($"Reset \"{prompt.Title}\" to default?",
                     "Its name, text, trigger words and type go back to the shipped version.",
@@ -1655,7 +1791,7 @@ public sealed class EnhancementPage : Page
             _viewModel.DeletePromptCommand.Execute(prompt);
             RefreshPromptList();
         });
-        buttonsRow.Children.Add(deleteBtn);
+        moreRow.Children.Add(deleteBtn);
 
         // Main content grid: indicator dot + text panel
         var contentGrid = new Grid();
@@ -1669,7 +1805,7 @@ public sealed class EnhancementPage : Page
 
         var innerPanel = new StackPanel
         {
-            Children = { contentGrid, buttonsRow }
+            Children = { contentGrid, buttonsRow, moreRow }
         };
 
         // Active card gets a left blue accent border; inactive uses standard card
@@ -1700,7 +1836,7 @@ public sealed class EnhancementPage : Page
     private CustomPrompt? FindConflictingPrompt(string triggerWord, CustomPrompt current)
     {
         var canonical = BuiltInEnhancement.CanonicalTrigger(triggerWord);
-        return _viewModel.Prompts.FirstOrDefault(p =>
+        return _viewModel.UsablePrompts.FirstOrDefault(p =>
             p.Id != current.Id && p.TriggerWords.Any(w => BuiltInEnhancement.CanonicalTrigger(w) == canonical));
     }
 
@@ -1880,7 +2016,7 @@ public sealed class EnhancementPage : Page
             {
                 var other = FindConflictingPrompt(w, prompt);
                 if (other != null)
-                    conflicts.Add($"\"{w}\" is also used by \"{other.Title}\" and runs \"{BuiltInEnhancement.RunsFor(w, prompt, _viewModel.Prompts).Title}\"");
+                    conflicts.Add($"\"{w}\" is also used by \"{other.Title}\" and runs \"{BuiltInEnhancement.RunsFor(w, prompt, _viewModel.UsablePrompts).Title}\"");
             }
             if (conflicts.Count > 0)
             {
@@ -2126,13 +2262,13 @@ public sealed class EnhancementPage : Page
 
             var typeCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
             AppTheme.AllowParentScroll(typeCombo);
-            typeCombo.Items.Add("Text Enhancement");
-            typeCombo.Items.Add("Image Generation");
+            typeCombo.Items.Add("Text enhancement");
+            typeCombo.Items.Add("Image generation");
             typeCombo.SelectedIndex = prompt.IsImageGeneration ? 1 : 0;
 
             var typeHint = new TextBlock
             {
-                Text = "Text Enhancement sends transcription to a chat model.\nImage Generation creates an image from your description.",
+                Text = "Text enhancement sends your words to an AI model and uses its reply.\nImage generation turns your words into an image.",
                 FontSize = 12,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
@@ -2142,13 +2278,13 @@ public sealed class EnhancementPage : Page
             // ── Provider Override ────────────────────────────────────────
             var providerLabel = new TextBlock
             {
-                Text = "Provider override",
+                Text = "Provider",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 Margin = new Thickness(0, 12, 0, 6)
             };
 
-            const string defaultProviderLabel = "(Default \u2014 uses main selection)";
+            const string defaultProviderLabel = "Default (from Models and API keys)";
             var providerCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
             AppTheme.AllowParentScroll(providerCombo);
             providerCombo.Items.Add(defaultProviderLabel);
@@ -2174,25 +2310,16 @@ public sealed class EnhancementPage : Page
             // IMG-18: the provider the saved ModelOverride belongs to.
             var savedProviderItem = providerCombo.SelectedItem;
 
-            var providerHint = new TextBlock
-            {
-                Text = "Leave on default to use the main provider. Set a specific provider to override.",
-                FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 4, 0, 0)
-            };
-
             // ── Model Override ───────────────────────────────────────────
             var modelLabel = new TextBlock
             {
-                Text = "Model override",
+                Text = "Model",
                 FontSize = 13,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 Margin = new Thickness(0, 12, 0, 6)
             };
 
-            const string defaultModelLabel = "(Default \u2014 uses main selection)";
+            const string defaultModelLabel = "Default (from Models and API keys)";
             var modelCombo = new ComboBox
             {
                 PlaceholderText = defaultModelLabel,
@@ -2233,7 +2360,7 @@ public sealed class EnhancementPage : Page
 
             var sizeHint = new TextBlock
             {
-                Text = "Auto lets the model pick. Higher tiers cost more / take longer to generate.",
+                Text = "Larger sizes cost more and take longer.",
                 FontSize = 12,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
@@ -2327,7 +2454,7 @@ public sealed class EnhancementPage : Page
 
             var qualityHint = new TextBlock
             {
-                Text = "Higher quality = more tokens / longer rendering. Auto picks per the model's default.",
+                Text = "Auto uses the model's default. Higher quality costs more and takes longer.",
                 FontSize = 12,
                 Foreground = AppTheme.Brush(AppTheme.SubtleText),
                 TextWrapping = TextWrapping.Wrap,
@@ -2497,15 +2624,6 @@ public sealed class EnhancementPage : Page
                 Margin = new Thickness(0, 12, 0, 0),
                 Visibility = askSizeToggle.Visibility
             };
-            var askSizeHint = new TextBlock
-            {
-                Text = "When enabled, you'll pick aspect / size / quality each time before generating.",
-                FontSize = 12,
-                Foreground = AppTheme.Brush(AppTheme.SubtleText),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 4, 0, 0),
-                Visibility = askSizeToggle.Visibility
-            };
 
             // Show/hide image-specific controls when type changes
             typeCombo.SelectionChanged += (_, _) =>
@@ -2529,7 +2647,6 @@ public sealed class EnhancementPage : Page
                 }
                 askSizeLabel.Visibility = vis;
                 askSizeToggle.Visibility = vis;
-                askSizeHint.Visibility = vis;
                 if (typeCombo.SelectedIndex == 1) RefreshImageOptionGating();
             };
             // Provider / model changes affect which aspects / tiers are valid + whether Quality
@@ -2627,7 +2744,7 @@ public sealed class EnhancementPage : Page
                     modelCombo.ItemsSource = items;
 
                     if (string.IsNullOrEmpty(pendingLabel))
-                        modelCombo.SelectedIndex = 0; // "(Default — uses main selection)"
+                        modelCombo.SelectedIndex = 0; // defaultModelLabel
                     else
                         modelCombo.SelectedItem = pendingLabel;
                 }
@@ -2638,7 +2755,7 @@ public sealed class EnhancementPage : Page
                 modelCombo.IsEnabled = true;
 
                 // IMG-5: this fetch is what fills the capability cache, so re-gate against it.
-                // SelectionChanged is NOT sufficient (the same reason App.xaml.cs re-gates
+                // SelectionChanged is NOT sufficient (the same reason EnhancementOptionsDialog re-gates
                 // explicitly after its fetch): a programmatic `Text` assignment above raises no
                 // SelectionChanged at all, and a reselection landing on the same string across the
                 // ItemsSource swap raises none either. Without this the editor keeps offering the
@@ -2753,16 +2870,19 @@ public sealed class EnhancementPage : Page
                     qualityLabel, qualityCombo, qualityHint,
                     thinkingLabel, thinkingCombo,
                     formatLabel, formatCombo,
-                    askSizeLabel, askSizeToggle, askSizeHint,
-                    providerLabel, providerCombo, providerHint,
+                    askSizeLabel, askSizeToggle,
+                    providerLabel, providerCombo,
                     modelLabel, modelCombo,
                     languageLabel, languageCombo, languageHint
                 }
             };
-            if (isTranslation)
+            if (isTranslation || !_viewModel.ImageGenerationOn) // IMG-43: with images off there is one type left
             {
                 foreach (var typeRow in new UIElement[] { typeLabel, typeCombo, typeHint })
                     contentPanel.Children.Remove(typeRow);
+            }
+            if (isTranslation)
+            {
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(targetBox, targetLabel);
                 // Both languages stand together, right under the name.
                 var row = contentPanel.Children.IndexOf(nameBox);
@@ -2867,7 +2987,15 @@ public sealed class EnhancementPage : Page
         catch (Exception ex) { Logger.Error(ex, "ShowConfigureDialog failed"); }
     }
 
-    private StackPanel CreateApiKeyStatusIndicator(
+    /// <summary>UI-69: a box with its button and status, wrapping where the window is too narrow for one line.</summary>
+    private static FlowPanel FieldRow(params UIElement[] fields)
+    {
+        var row = new FlowPanel { HorizontalSpacing = 10, VerticalSpacing = 8, StretchItems = true };
+        foreach (var field in fields) row.Children.Add(field);
+        return row;
+    }
+
+    private Grid CreateApiKeyStatusIndicator(
         Func<ApiKeyStatus> getStatus, string propertyName,
         Func<bool> getHasKey, string hasKeyPropertyName)
     {
@@ -2883,13 +3011,7 @@ public sealed class EnhancementPage : Page
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        var panel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { icon, text }
-        };
+        var panel = AppTheme.CreateStatusLine(icon, text);
 
         void Apply()
         {

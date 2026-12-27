@@ -32,6 +32,11 @@ internal sealed class RedoRetryController
 
     // REL-20: the open AI picker's ticket (one picker at a time — the host's dialog gate).
     private long _pickerGeneration;
+    // IMG-46: set at the New image entries only; a later redo of that image still carries RedoContext.IsNewGeneration.
+    private bool _pickerIsNewImage;
+
+    /// <summary>IMG-46: true for every cause (a newer recording, the pill's ×, a History delete).</summary>
+    internal const string StaleFormMessage = "Not run — the form was out of date";
     private bool _pickerFromChooser;
 
     public RedoRetryController(
@@ -87,15 +92,15 @@ internal sealed class RedoRetryController
             _host.IsMiniRecorderVisible = false;
     }
 
-    /// <summary>REL-20: the AI picker's confirm. A recording started (or the pill dismissed) while
-    /// it was open makes it stale: the captured target is released and nothing else changes.</summary>
+    /// <summary>REL-20: the AI picker's confirm; a redo whose request went stale stops with a notice, a new image goes on (IMG-46).</summary>
     public Task ConfirmModelPickerAsync(string modelId, AIProvider? providerOverride, RedoContext ctx)
     {
         _pickerWait.EndRedoPicker(); // UI-5d: the dialog has answered; a later trip must not reach the redo it starts
-        if (!_redoCoordinator.IsCurrent(_pickerGeneration))
+        if (!_pickerIsNewImage && !_redoCoordinator.IsCurrent(_pickerGeneration))
         {
             Logger.Information("AI picker confirmed after its request went stale — abandoning");
             _host.ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
+            _host.ShowPipelineNotice(StaleFormMessage);
             return Task.CompletedTask;
         }
         // The chooser's re-run arms a new redo; it stays paired with the held recording, so ↻ keeps the chooser.
@@ -221,6 +226,13 @@ internal sealed class RedoRetryController
             Logger.Information("Retry blocked by license gate: {Message}", blockedMessage);
             ReleaseChooserCapture();
             _host.EmitLicenseRefusalPill(blockedMessage);
+            return;
+        }
+
+        // IMG-43: transcribing it as ordinary dictation would paste a picture request as text; the retry stays armed.
+        if (ctx.HotkeyPromptOverride?.IsImageGeneration == true && RefusesImageWhileOff())
+        {
+            ReleaseChooserCapture();
             return;
         }
 
@@ -421,6 +433,13 @@ internal sealed class RedoRetryController
             Logger.Information("Retry blocked by license gate after the picker: {Message}", blockedMessage);
             _host.ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
             _host.EmitLicenseRefusalPill(blockedMessage);
+            return;
+        }
+
+        // IMG-43: images can be switched off while the picker is open; the retry stays armed.
+        if (ctx.HotkeyPromptOverride?.IsImageGeneration == true && RefusesImageWhileOff())
+        {
+            _host.ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
             return;
         }
 
@@ -744,7 +763,7 @@ internal sealed class RedoRetryController
             IsNewGeneration: true),
             fromChooser: false, targetAlreadyCaptured: false,
             // UI-5d: the only picker with no History content behind it, so no History delete cancels it.
-            onHistory: false);
+            onHistory: false, newImage: true);
     }
 
     /// <summary>
@@ -783,7 +802,8 @@ internal sealed class RedoRetryController
         RequestModelPickerWithContext(BuildNewGenerationContext(
             previousProvider, previousModel,
             previousImageAspect, previousImageSizeTier, previousImageQuality, previousImageThinking,
-            references, previousImageFormat));
+            references, previousImageFormat),
+            fromChooser: false, targetAlreadyCaptured: false, newImage: true);
     }
 
     /// <summary>
@@ -887,7 +907,8 @@ internal sealed class RedoRetryController
     public void RequestModelPickerWithContext(RedoContext ctx)
         => RequestModelPickerWithContext(ctx, fromChooser: false, targetAlreadyCaptured: false);
 
-    private void RequestModelPickerWithContext(RedoContext ctx, bool fromChooser, bool targetAlreadyCaptured, bool onHistory = true)
+    private void RequestModelPickerWithContext(RedoContext ctx, bool fromChooser, bool targetAlreadyCaptured, bool onHistory = true,
+        bool newImage = false)
     {
         void ReleaseChooserCapture()
         {
@@ -921,7 +942,7 @@ internal sealed class RedoRetryController
             return;
         }
 
-        if (RefusesImageForLocalOnly(ctx))
+        if (RefusesImage(ctx))
         {
             ReleaseChooserCapture();
             return;
@@ -955,6 +976,7 @@ internal sealed class RedoRetryController
         // REL-20: the ticket the confirm and cancel are checked against (one picker at a time — the CAS above).
         _pickerGeneration = _redoCoordinator.Generation;
         _pickerFromChooser = fromChooser;
+        _pickerIsNewImage = newImage;
 
         // Set context so RedoEnhancementAsync can use it. (The pill's own dismiss timing is the
         // controller's now — if the picker sits open past the affordance's TimedVisible window the
@@ -1025,11 +1047,30 @@ internal sealed class RedoRetryController
     }
 
     /// <summary>PRV-7: every image provider is a cloud one, so an image is refused before its dialog, not after the choices are made.</summary>
-    private bool RefusesImageForLocalOnly(RedoContext ctx)
+    private bool RefusesImage(RedoContext ctx)
     {
-        if (!ctx.WasImageGeneration || !Helpers.LocalOnlyMode.IsOn(_settings)) return false;
+        if (!ctx.WasImageGeneration) return false;
+        if (RefusesImageWhileOff()) return true;
+        if (!Helpers.LocalOnlyMode.IsOn(_settings)) return false;
         Logger.Information("Image redo/new-image blocked: Local only is on");
-        _host.EmitLocalOnlyRefusalPill(Helpers.LocalOnlyMode.Reason);
+        if (!NoticeWhileBusy(Helpers.LocalOnlyMode.Reason)) _host.EmitLocalOnlyRefusalPill(Helpers.LocalOnlyMode.Reason);
+        return true;
+    }
+
+    /// <summary>IMG-46: while a dictation runs, a refusal shows inside its pill; a message pill would cover its stop button.</summary>
+    private bool NoticeWhileBusy(string message)
+    {
+        if (_host.RecordingState == RecordingState.Idle) return false;
+        _host.ShowPipelineNotice(message);
+        return true;
+    }
+
+    /// <summary>IMG-43: the one answer to an image request while image generation is off.</summary>
+    private bool RefusesImageWhileOff()
+    {
+        if (ImageGenerationFeature.IsOn(_settings)) return false;
+        Logger.Information("Image request blocked: image generation is off");
+        if (!NoticeWhileBusy(ImageGenerationFeature.OffReason)) _host.EmitLocalOnlyRefusalPill(ImageGenerationFeature.OffReason);
         return true;
     }
 
@@ -1047,8 +1088,8 @@ internal sealed class RedoRetryController
             return;
         }
 
-        // Don't start redo if a pipeline is already active
-        if (_host.RecordingState != RecordingState.Idle)
+        // Don't start redo if a pipeline is already active; a new image is a background job that runs beside it (IMG-46)
+        if (!_pickerIsNewImage && _host.RecordingState != RecordingState.Idle)
         {
             Logger.Information("Redo blocked — pipeline is busy (state={State})", _host.RecordingState);
             return;
@@ -1070,11 +1111,11 @@ internal sealed class RedoRetryController
         {
             Logger.Information("Redo/new-image blocked by license gate after the picker: {Message}", blockedMessage);
             _host.ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
-            _host.EmitLicenseRefusalPill(blockedMessage);
+            if (!NoticeWhileBusy(blockedMessage)) _host.EmitLicenseRefusalPill(blockedMessage);
             return;
         }
 
-        if (RefusesImageForLocalOnly(ctx))
+        if (RefusesImage(ctx))
         {
             _host.ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
             return;
@@ -1238,6 +1279,9 @@ internal sealed class RedoRetryController
             // failure stays a red error).
             var (redoStatus, redoToneResolved) =
                 MainViewModel.ResolvePostPasteRedoPresentation(redoTextPasteLanded, redoClipboardFallback, redoTextTone, redoTextSuccessStatus);
+            if (redoTextPasteLanded)
+                (redoStatus, redoToneResolved) = Helpers.ChangedNumbers.Mark(
+                    (redoStatus, redoToneResolved), ctx.Prompt, ctx.RawText, enhanced);
             _host.StatusText = redoStatus;
             if (redoPasted) _takes.Confirm(ctx.SourceTake); // REL-68: before Home re-reads on Idle and before the arm
             _host.RecordingState = RecordingState.Idle;
@@ -1300,8 +1344,7 @@ internal sealed class RedoRetryController
                 // Sentry sub-logger forwards Error+ — VOICEWINK-2 was 169 events of one 520
                 // storm. Unexpected exceptions are Error once per type per run, so real bugs still reach Sentry (ENH-16).
                 // The only enhancement-failure line: the service logs none (ENH-42).
-                if (ex is HttpRequestException or InvalidOperationException or TimeoutException
-                    or Helpers.InvalidApiKeyFormatException)
+                if (Helpers.ProviderFailure.IsNoise(ex))
                     Logger.Warning("Redo enhancement failed: {ErrorType}: {ErrorMessage}", ex.GetType().Name, ex.Message);
                 else
                     Logger.Write(AIEnhancementService.UnexpectedFailureLevel(ex), ex, "Redo enhancement failed");
@@ -1404,13 +1447,14 @@ internal sealed class RedoRetryController
         var reservation = _imageJob.TryReserve();
         if (reservation == null)
         {
-            _host.RequestImageJobRefusalNotice();
+            if (!NoticeWhileBusy(MainViewModel.ImageJobRunningNotice)) _host.RequestImageJobRefusalNotice();
             return;
         }
 
         // Gate the picker's model BEFORE any resource transfer, same as the voice twin. The model is
         // an explicit user choice here (PickerSelection), so a refusal never rewrites settings — it
         // just declines to spend a call on a model that cannot return an image.
+        // No prompt record: ResolvePromptProvider(null) would answer with the TEXT provider.
         var redoProvider = providerOverride
             ?? (ctx.Prompt != null ? _host.ResolvePromptProvider(ctx.Prompt) : _enhancement.SelectedImageProvider);
         if (!_host.GateImageModelOrRefuse(
@@ -1423,7 +1467,9 @@ internal sealed class RedoRetryController
         try
         {
             referenceLease = _referencePersistence.BeginInFlightLiveReferences(RedoCoordinator.PathsOf(ctx.References));
-            _host.ClearRedoState();
+            // IMG-46: a dictation made while the form was open keeps its own redo.
+            if (_redoCoordinator.IsCurrent(_pickerGeneration))
+                _host.ClearRedoState();
 
             // IMG-3: the dialog wrote its confirmed count onto the context
             // (PreviousImageCount — dialog-authoritative, like References).
@@ -1433,15 +1479,12 @@ internal sealed class RedoRetryController
             _host.ReleaseCapturedFocusedElement(CapturedFocusOwner.Redo);
 
             // Prompt snapshot + the dispatch-time route — see the voice dispatch twin. The
-            // picker's modelId is nonblank by construction; ResolvedProvider mirrors the old
-            // effectiveProvider rule (null prompt = image redo without a prompt record —
-            // ResolvePromptProvider's null path would fall back to the TEXT provider).
+            // picker's modelId is nonblank by construction.
             var promptSnapshot = ctx.Prompt?.Clone();
             var request = new MainViewModel.ImageGenJobRequest(
                 Text: ctx.RawText,
                 Prompt: promptSnapshot,
-                ResolvedProvider: providerOverride
-                    ?? (promptSnapshot != null ? _host.ResolvePromptProvider(promptSnapshot) : _enhancement.SelectedImageProvider),
+                ResolvedProvider: redoProvider, // IMG-33: the provider the gate checked, never a second lookup
                 ResolvedModel: modelId,
                 References: ctx.References,
                 TranscriptionModelName: ctx.TranscriptionModelName,
@@ -1467,7 +1510,7 @@ internal sealed class RedoRetryController
             reservation.Dispose();
             referenceLease?.Dispose();
             Logger.Error(ex, "Image redo dispatch failed");
-            _host.EmitMiniRecorderError("Image redo failed", MiniRecorderTone.Error);
+            if (!NoticeWhileBusy("Image redo failed")) _host.EmitMiniRecorderError("Image redo failed", MiniRecorderTone.Error);
         }
     }
 }

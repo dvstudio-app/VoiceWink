@@ -4,7 +4,9 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using VoiceWink.Helpers;
 using VoiceWink.Services.AIEnhancement.LocalEngine;
+using VoiceWink.Services.Http;
 using VoiceWink.Services.Transcription;
+using VoiceWink.Views.Dialogs;
 
 namespace VoiceWink.Views.Pages;
 
@@ -149,6 +151,9 @@ internal static class LocalModelsSection
         TextWrapping = TextWrapping.Wrap,
     };
 
+    // NET-16: an install whose own row is gone; it may have been refused before the new row is built, so the store cannot tell. UI thread only.
+    private static (string Id, LocalModelDownloadAttempt Attempt)? _handedOver;
+
     private static UIElement BuildRow(LocalModelStore store, OnThisPcEngine? engine, Action<string?>? changed, Action? measured,
         LocalModelEntry entry, bool isRecommended, string? floorNote, string? adviceLine, LocalModelRecommendation.TierSpeed tierSpeed,
         Func<string, bool> isSelected, Action<string> select, RetiredModelSwitch? retiredSwitch, LocalModelEntry? pick)
@@ -187,6 +192,7 @@ internal static class LocalModelsSection
             Text = $"Accuracy {ModelRatings.Stars(entry.Accuracy)} · Speed {ModelRatings.Stars(speed)}",
             FontSize = 12,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 2, 0, 0),
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ratings, ModelRatings.Spoken(ratings.Text));
@@ -235,6 +241,8 @@ internal static class LocalModelsSection
         buttons.Children.Add(selectBtn);
         buttons.Children.Add(delete);
         buttons.Children.Add(progress);
+        var installFromFile = AppTheme.CreateCompactButton(InstallFromFileDialog.Title);
+        buttons.Children.Add(installFromFile);
         buttons.Children.Add(download.Element);
 
         var status = new TextBlock
@@ -282,6 +290,7 @@ internal static class LocalModelsSection
             var installed = store.IsInstalled(entry.Id);
             var chosen = installed && isSelected(entry.Id);
             download.Element.Visibility = LocalModelRecommendation.OffersDownload(entry, installed) ? Visibility.Visible : Visibility.Collapsed;
+            installFromFile.Visibility = watched is null ? download.Element.Visibility : Visibility.Collapsed;
             // LAI-22: a deleted retired model leaves the list at once; the page may not rebuild its rows.
             card.Visibility = LocalModelRecommendation.IsListed(entry, installed) ? Visibility.Visible : Visibility.Collapsed;
             selectBtn.Visibility = installed && !chosen ? Visibility.Visible : Visibility.Collapsed;
@@ -346,6 +355,7 @@ internal static class LocalModelsSection
         {
             watched = attempt;
             download.ShowCancel();
+            installFromFile.Visibility = Visibility.Collapsed;
             progress.Value = attempt.Progress;
             progress.Visibility = Visibility.Visible;
             attempt.ProgressChanged += OnProgress;
@@ -375,9 +385,21 @@ internal static class LocalModelsSection
             {
                 ShowStatus(blocked.Message);   // app-authored: says why, and whether a retry can help
             }
+            catch (ModelFileRefusedException refused)
+            {
+                ShowStatus(refused.Message);
+            }
+            catch (ModelLocalIOException)
+            {
+                ShowStatus("Not enough disk space. Free some space and try again.");
+            }
+            catch (NetworkFilterException filtered)
+            {
+                ShowStatus($"Download failed. {filtered.PageMessage}");
+            }
             catch (Exception)
             {
-                ShowStatus("Download failed. Try again.");   // the store logged the cause
+                ShowStatus(attempt.FromFile ? "Install failed. Try again." : "Download failed. Try again.");   // the store logged the cause
             }
             finally
             {
@@ -405,6 +427,26 @@ internal static class LocalModelsSection
             }
             ShowStatus(null);
             Watch(store.StartDownload(entry.Id));
+        };
+
+        installFromFile.Click += async (_, _) =>
+        {
+            if (store.DescriptorFor(entry.Id) is not { } descriptor
+                || await InstallFromFileDialog.OpenAsync(installFromFile.XamlRoot, descriptor) is not { } picked
+                || watched is not null)
+            {
+                return;
+            }
+            var attempt = store.StartInstallFromFile(entry.Id, picked);
+            if (!card.IsLoaded && measured is not null)
+            {
+                // The rows were rebuilt while the dialog was open, so the row on screen takes it over.
+                _handedOver = (entry.Id, attempt);
+                measured();
+                return;
+            }
+            ShowStatus(null);
+            Watch(attempt);
         };
 
         selectBtn.Click += (_, _) =>
@@ -436,7 +478,9 @@ internal static class LocalModelsSection
         };
 
         Render();
-        if (store.ActiveDownload(entry.Id) is { } alreadyRunning)
+        var handedOver = _handedOver?.Id == entry.Id ? _handedOver?.Attempt : null;
+        if (handedOver is not null) _handedOver = null;
+        if ((store.ActiveDownload(entry.Id) ?? handedOver) is { } alreadyRunning)
         {
             Watch(alreadyRunning);
         }
@@ -448,14 +492,46 @@ internal static class LocalModelsSection
         {
             ShowStatus(lastStatus);   // LAI-22: the rebuild that follows a first-use check must not wipe the reason
         }
-        var grid = new Grid { ColumnSpacing = 16 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(buttons, 1);
-        grid.Children.Add(left);
-        grid.Children.Add(buttons);
-        card.Child = new StackPanel { Children = { grid, offer, status } };
+        card.Child = new StackPanel { Children = { ModelRow(left, buttons), offer, status } };
         return card;
+    }
+
+    private const double ModelRowSpacing = 16;
+
+    /// <summary>NET-16 whether a model row is too narrow for its buttons beside a readable width of text.</summary>
+    internal static bool ButtonsGoBelow(double rowWidth, double buttonsWidth)
+        => rowWidth < buttonsWidth + ModelRowSpacing + 200;
+
+    /// <summary>NET-16 one model's row: its text with the buttons beside it, or below it on a narrow card.</summary>
+    internal static Grid ModelRow(FrameworkElement text, FrameworkElement buttons)
+    {
+        var row = new Grid { ColumnSpacing = ModelRowSpacing };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetColumn(buttons, 1);
+        row.Children.Add(text);
+        row.Children.Add(buttons);
+
+        var wideMargin = buttons.Margin;
+        var wideAlignment = buttons.HorizontalAlignment;
+        var below = false;
+        void Place(object sender, SizeChangedEventArgs e)
+        {
+            if (ButtonsGoBelow(row.ActualWidth, buttons.ActualWidth) == below) return;
+            below = !below;
+            Grid.SetRow(buttons, below ? 1 : 0);
+            Grid.SetColumn(buttons, below ? 0 : 1);
+            Grid.SetColumnSpan(buttons, below ? 2 : 1);
+            Grid.SetColumnSpan(text, below ? 2 : 1);
+            buttons.Margin = below ? new Thickness(0, 10, 0, 0) : wideMargin;
+            buttons.HorizontalAlignment = below ? HorizontalAlignment.Right : wideAlignment;
+        }
+
+        row.SizeChanged += Place;
+        buttons.SizeChanged += Place;   // a download swaps the buttons while the row keeps its width
+        return row;
     }
 
     /// <summary>Decimal gigabytes with one decimal ("2.7 GB"), what download sizes are quoted in.</summary>

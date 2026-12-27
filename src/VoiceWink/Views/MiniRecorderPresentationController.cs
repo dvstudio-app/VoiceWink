@@ -68,8 +68,14 @@ internal sealed class MiniRecorderPresentationController : IDisposable
     // the UI thread: a bool read is atomic, a PillHandle? (long + flag) would tear.
     private volatile bool _isUserHidden;
 
-    public MiniRecorderPresentationController(IPillScheduler scheduler)
-        => _scheduler = scheduler ?? throw new ArgumentNullException(nameof(scheduler));
+    // PILL-13: called once per red pill that is news; a restored or re-rendered one is not.
+    private readonly Action? _onNewError;
+
+    public MiniRecorderPresentationController(IPillScheduler scheduler, Action? onNewError = null)
+    {
+        _scheduler = scheduler ?? throw new ArgumentNullException(nameof(scheduler));
+        _onNewError = onNewError;
+    }
 
     /// <summary>The presentation currently selected (null = nothing to show). Read by App to route
     /// stop/action requests against the live content. This is the LOGICAL selection: a user-hidden pill
@@ -134,6 +140,14 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         _message = new Slot { Handle = NextHandle(), Content = new PillContent.Message(text, tone, action), Lifetime = lifetime };
         _download = null; // supersession: a message clears the download
         Reconcile();
+        ReportNewError(tone);
+    }
+
+    /// <summary>PILL-13: silent during a live recording, where the sound would be muted or recorded.</summary>
+    private void ReportNewError(MiniRecorderTone tone)
+    {
+        if (tone == MiniRecorderTone.Error && _pipeline?.Content is not PillContent.Pipeline { State: RecordingState.Recording })
+            _onNewError?.Invoke();
     }
 
     /// <summary>LIC-45: shows a timed line only when it covers nothing but a finished dictation's Redo, which then gets its full time: the one exception to the single finished surface of <see cref="MiniRecorderTimings"/>. False = not shown, nothing changed.</summary>
@@ -195,20 +209,41 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         }
     }
 
+    // PILL-9: set once a download is over, so a report still queued behind its end cannot bring the pill back.
+    private bool _downloadEnded;
+
+    // PILL-9: the running download's last report, so a stop during a quiet stretch (verifying, a stalled connection) still shows it.
+    private (double Fraction, string ModelName)? _downloadReport;
+
+    public void BeginDownload() => _downloadEnded = false;
+
     public void PublishDownload(double fraction, string modelName)
     {
+        if (_downloadEnded || _pipeline?.Content is not PillContent.Pipeline pipeline)
+            return;
+        _downloadReport = (fraction, modelName);
         // In-instance progress update preserves the handle; a fresh download begins a new instance.
-        if (_download is { Content: PillContent.Download })
-            _download.Content = new PillContent.Download(fraction, modelName);
-        else
-            _download = new Slot { Handle = NextHandle(), Content = new PillContent.Download(fraction, modelName), Lifetime = new PillLifetime.WhileOwned() };
-        _message = null; // supersession: download progress clears a message
+        if (_download is { Content: PillContent.Download shown })
+        {
+            // PILL-10: a report that reads the same keeps the content, so Reconcile redraws nothing for it.
+            if (shown.ModelName != modelName || DownloadProgressText.Percent(shown.Fraction) != DownloadProgressText.Percent(fraction))
+                _download.Content = shown with { Fraction = fraction, ModelName = modelName };
+        }
+        else if (pipeline.State is RecordingState.Starting or RecordingState.Transcribing)
+            _download = new Slot { Handle = NextHandle(), Content = new PillContent.Download(fraction, modelName, pipeline.State), Lifetime = new PillLifetime.WhileOwned() };
+        if (DownloadShowable())
+            _message = null; // supersession: download progress clears a message
         Reconcile();
     }
 
     public void ClearDownload()
     {
+        _downloadEnded = true;
+        _downloadReport = null;
         _download = null;
+        // The Transcribing clock starts now: the download had its own pill.
+        if (_pipeline?.Content is PillContent.Pipeline { State: RecordingState.Transcribing } p)
+            _pipeline.Content = p with { StartedAtUtc = _scheduler.UtcNow.UtcDateTime, LongWait = false };
         Reconcile();
     }
 
@@ -216,13 +251,13 @@ internal sealed class MiniRecorderPresentationController : IDisposable
     // (masks image-job + affordance) until the real Idle transition. See SuppressPipeline / Reconcile.
     private bool _pipelineSuppressed;
 
-    public void PublishPipeline(RecordingState state, DateTime? startedAtUtc, bool canSkipEnhancement, bool waitingForImageOptions = false)
+    public void PublishPipeline(RecordingState state, DateTime? startedAtUtc, bool canSkipEnhancement, bool waitingForImageOptions = false, bool skipPastes = true)
     {
         // A fresh publish reveals the pipeline pill again (a new recording after a suppressed tail).
         _pipelineSuppressed = false;
         // UI-5f: the image-options wait is an Enhancing-only label; any other state drops it.
         var content = new PillContent.Pipeline(state, startedAtUtc, canSkipEnhancement,
-            WaitingForImageOptions: waitingForImageOptions && state == RecordingState.Enhancing);
+            WaitingForImageOptions: waitingForImageOptions && state == RecordingState.Enhancing, SkipPastes: skipPastes);
         // Preserve the handle across state changes that keep the SAME stop-button MEANING, but allocate
         // a NEW handle when the effective stop action changes (Codex diff review finding 5): a stop
         // press captured during Recording (Toggle) must NOT act if the pill has since become Transcribing
@@ -249,11 +284,15 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         else
             _pipeline = new Slot { Handle = NextHandle(), Content = content, Lifetime = new PillLifetime.WhileOwned() };
         // Supersession: an ACTIVE pipeline clears a stale message so a persistent license/audio error
-        // can't cover the next recording (+ hide its stop button). Leaving Starting clears download.
+        // can't cover the next recording (+ hide its stop button). A new state clears download; one still
+        // running comes back in Transcribing under a new handle, because its stop then means something else (PILL-9).
         _message = null;
-        if (state != RecordingState.Starting)
+        if (prevPipeline?.State != state)
             _download = null;
-        Reconcile();
+        if (_downloadReport is { } report)
+            PublishDownload(report.Fraction, report.ModelName);
+        else
+            Reconcile();
     }
 
     /// <summary>The stop-button's effective action class for a pipeline pill — the semantics the
@@ -263,7 +302,7 @@ internal sealed class MiniRecorderPresentationController : IDisposable
     private static int StopClass(PillContent.Pipeline p) => p.State switch
     {
         RecordingState.Starting or RecordingState.Recording => 0, // Toggle
-        RecordingState.Enhancing when p.CanSkipEnhancement => 2,   // Skip enhancement
+        _ when p.StopSkipsRewrite => 2,                            // Skip enhancement
         _ => 1,                                                    // Cancel (Transcribing / non-skippable Enhancing)
     };
 
@@ -271,7 +310,8 @@ internal sealed class MiniRecorderPresentationController : IDisposable
     {
         _pipeline = null;
         _pipelineSuppressed = false;
-        _download = null; // download only lives during Starting; the pipeline leaving clears it
+        _download = null; // a download pill never outlives its pipeline
+        _downloadReport = null;
         _pipelineNoticeUntil = null; // the notice is pipeline-scoped; it dies with the pipeline
         Reconcile();
     }
@@ -279,20 +319,34 @@ internal sealed class MiniRecorderPresentationController : IDisposable
     // AUD-1: expiry deadline for the transient pipeline-scoped notice (mic-fallback). Mirrors
     // _imageJobNoticeUntil — the controller owns the revert; renderers never time anything.
     private DateTimeOffset? _pipelineNoticeUntil;
+    private string? _lastShownNotice;
 
     /// <summary>AUD-1: set/refresh the transient notice rendered INSIDE the live pipeline pill
     /// (in-instance update — handle and stop-button semantics both preserved).
     /// Returns false without side effects when no pipeline is active (the caller decides the
     /// fallback surface — App routes to a plain Warning message, same shape as the image-job
     /// notice forwarder).</summary>
-    public bool SetPipelineNotice(string notice, DateTimeOffset until)
+    /// <param name="keepExisting">PILL-13: true = a notice already showing stays, because it may never be shown again.</param>
+    public bool SetPipelineNotice(string notice, DateTimeOffset until, bool keepExisting = false)
     {
         if (_pipeline is not { Content: PillContent.Pipeline p })
             return false;
+        if (keepExisting && p.Notice != null)
+            return true;
         _pipeline.Content = p with { Notice = notice };
         _pipelineNoticeUntil = until;
         Reconcile();
         return true;
+    }
+
+    /// <summary>LNG-3: a short notice, inside the live pipeline pill or as a message pill when there is none.</summary>
+    /// <remarks>Replaces only its own earlier notice: a recording's warning may never be shown again (PILL-13).</remarks>
+    public void ShowNotice(string text, MiniRecorderTone tone, double seconds)
+    {
+        var keepExisting = _pipeline is { Content: PillContent.Pipeline p } && p.Notice != _lastShownNotice;
+        _lastShownNotice = text;
+        if (!SetPipelineNotice(text, _scheduler.UtcNow + TimeSpan.FromSeconds(seconds), keepExisting))
+            PublishMessage(text, tone, seconds: seconds);
     }
 
     /// <summary>PILL-12: the share of the audio decoded so far (in-instance update, handle preserved). No-op outside Transcribing.</summary>
@@ -483,6 +537,7 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         _message = null;
         _download = null;
         Reconcile();
+        ReportNewError(tone);
     }
 
     /// <summary>REL-68: shows an earlier take's pill again with its full time. Unlike an arm it is old news: a message, a download and a running image job stay in front.</summary>
@@ -724,7 +779,7 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         Slot? selected;
         if (_message is { } msg)
             selected = msg;                                   // fresh news always outranks an idle job
-        else if (_download is { } dl && DownloadShowable(dl)) // download only while pipeline Starting
+        else if (_download is { } dl && DownloadShowable())
             selected = dl;
         else if (pipelineActive)
             // A SUPPRESSED active pipeline renders nothing (pre-paste hide) but still owns the surface —
@@ -775,8 +830,10 @@ internal sealed class MiniRecorderPresentationController : IDisposable
         }
     }
 
-    private bool DownloadShowable(Slot download)
-        => _pipeline is { Content: PillContent.Pipeline { State: RecordingState.Starting } };
+    /// <summary>PILL-9, IMG-46: a download shows while nothing is recorded, so never over a live recording, a hidden pill or a notice.</summary>
+    private bool DownloadShowable()
+        => !_pipelineSuppressed && _pipeline?.Content is PillContent.Pipeline
+            { State: RecordingState.Starting or RecordingState.Transcribing, Notice: null };
 
     private void UpdateTimedCounting(Slot? selected, DateTimeOffset now)
     {

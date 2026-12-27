@@ -50,6 +50,8 @@ public sealed partial class MainWindow : Window
     private bool _moreExpanded;
     private Button? _quitButton;
     private TextBlock? _quitShortcutHint;
+    private const double SidebarMinWidth = 210;
+    private Border? _sidebar;
 
     // LNC-14 (a): the one-time Microsoft Store rating line's session state. The WINDOW's, built once in
     // the constructor from the settings it already reads, and handed to every Home page the factory
@@ -87,6 +89,7 @@ public sealed partial class MainWindow : Window
     private readonly Services.Licensing.LicenseService _license;
     private readonly Services.Data.TranscriptionHistoryWriter _historyWriter;
     private readonly Services.AIEnhancement.FileTranscriptEnhancer _transcriptEnhancer;
+    private readonly Func<string, string, string?> _installedModelInsteadOf;
 
     // Home shows the recording hotkey (2026-10-14 redesign); the window reads it when it builds the
     // page, so a change made in Settings shows on the next visit.
@@ -122,8 +125,9 @@ public sealed partial class MainWindow : Window
         Services.DictationReadinessService readiness, Services.System.AppRestartService restart,
         Helpers.UnexpectedExitMarker unexpectedExit, ViewModels.DictionaryViewModel dictionary,
         Services.AppMode.AppModeManager appModes, Services.Data.TranscriptionHistoryWriter historyWriter,
-        Services.AIEnhancement.FileTranscriptEnhancer transcriptEnhancer)
+        Services.AIEnhancement.FileTranscriptEnhancer transcriptEnhancer, Func<string, string, string?> installedModelInsteadOf)
     {
+        _installedModelInsteadOf = installedModelInsteadOf;
         _transcriptEnhancer = transcriptEnhancer;
         _historyWriter = historyWriter;
         _dictionary = dictionary;
@@ -259,7 +263,8 @@ public sealed partial class MainWindow : Window
             var scale = Helpers.NativeInterop.GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
             var workArea = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(
                 AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Nearest).WorkArea;
-            var minimum = Helpers.MainWindowPlacement.MinimumSize(scale, workArea.Width, workArea.Height);
+            var minimum = Helpers.MainWindowPlacement.MinimumSize(
+                scale, workArea.Width, workArea.Height, (_sidebar?.ActualWidth ?? 0) - SidebarMinWidth);
             if (minimum == _appliedMinimumSize)
                 return;
             presenter.PreferredMinimumWidth = minimum.Width;
@@ -414,6 +419,7 @@ public sealed partial class MainWindow : Window
         _navItems.Clear();
         _quitButton = null;
         _quitShortcutHint = null;
+        _sidebar = null;
         _isOnboarding = true;
 
         var page = new OnboardingPage();
@@ -548,7 +554,7 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// Build the custom title bar element (icon + title text) and wrap the given content
-    /// in an outer Grid with the title bar in row 0 and content in row 1.
+    /// in an outer Grid: the title bar in row 0, SET-8's banner when needed in row 1, content in row 2.
     /// </summary>
     private Grid WrapWithTitleBar(FrameworkElement content)
     {
@@ -593,12 +599,18 @@ public sealed partial class MainWindow : Window
             RowDefinitions =
             {
                 new RowDefinition { Height = GridLength.Auto },
+                new RowDefinition { Height = GridLength.Auto },
                 new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }
             }
         };
         Grid.SetRow(_titleBarGrid, 0);
-        Grid.SetRow(content, 1);
+        Grid.SetRow(content, 2);
         outer.Children.Add(_titleBarGrid);
+        if (Controls.SettingsUnreadableBanner.CreateIfNeeded(_settings) is FrameworkElement banner)
+        {
+            Grid.SetRow(banner, 1);
+            outer.Children.Add(banner);
+        }
         outer.Children.Add(content);
 
         return outer;
@@ -664,16 +676,19 @@ public sealed partial class MainWindow : Window
                 new RowDefinition { Height = new GridLength(1, GridUnitType.Star) },
                 new RowDefinition { Height = GridLength.Auto }
             },
-            Children = { brand, navScroller, quitRow }
+            Children = { brand, navScroller, quitRow, CreateSidebarWidthReserve() }
         };
         Grid.SetRow(navScroller, 1);
         Grid.SetRow(quitRow, 2);
         var sidebar = new Border
         {
-            Width = 210,
+            // A minimum, not a width: at a larger Windows text size the names need more (UI-75).
+            MinWidth = SidebarMinWidth,
             Background = AppTheme.Brush(AppTheme.SidebarBg),
             Child = sidebarGrid
         };
+        _sidebar = sidebar;
+        sidebar.SizeChanged += (_, _) => ApplyMinimumSize();
 
         // Separator
         var separator = new Border
@@ -737,6 +752,23 @@ public sealed partial class MainWindow : Window
         return button;
     }
 
+    /// <summary>UI-75: every page name in its bold, open-page form, unseen, so the sidebar's width never changes while pages or "More" open and close.</summary>
+    private static StackPanel CreateSidebarWidthReserve()
+    {
+        // The side margins are a row's own: the list's 8 plus the button's 12.
+        var reserve = new StackPanel { Height = 0, Opacity = 0, IsHitTestVisible = false, Margin = new Thickness(20, 0, 20, 0) };
+        foreach (var entry in SidebarLayout.Main.Concat(SidebarLayout.More))
+        {
+            var (row, text) = CreateNavRow(entry.Label, entry.Glyph, AppTheme.SubtleText);
+            text.FontWeight = FontWeights.SemiBold;
+            foreach (var child in row.Children)
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(
+                    child, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+            reserve.Children.Add(row);
+        }
+        return reserve;
+    }
+
     private bool QuitShortcutAvailable() =>
         SidebarLayout.QuitShortcutAvailable(HotkeyBindingSnapshot.FromSettings(_settings.GetString, HotkeyPrompts.Read(_enhancement)));
 
@@ -784,7 +816,7 @@ public sealed partial class MainWindow : Window
     // Not a KeyboardAccelerator: an accelerator fires on key repeat, which the quit path reads as the second "skip" click (UI-64).
     private void OnQuitShortcutKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
     {
-        if (e.Key != Windows.System.VirtualKey.Q || e.KeyStatus.WasKeyDown) return;
+        if (e.Key != Windows.System.VirtualKey.Q || e.KeyStatus.WasKeyDown || HotkeyCapture.InProgress) return;
         static bool Down(Windows.System.VirtualKey key) =>
             Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         if (!Down(Windows.System.VirtualKey.Control) || Down(Windows.System.VirtualKey.Shift) || Down(Windows.System.VirtualKey.Menu)
@@ -885,11 +917,9 @@ public sealed partial class MainWindow : Window
         Visibility = _updatesBadgeOn ? Visibility.Visible : Visibility.Collapsed
     };
 
-    private Button CreateNavItem(string label, string glyph, string tag, string? tooltip = null)
+    /// <summary>A page row's icon and name, shared by the button and the width reserve (UI-75).</summary>
+    private static (StackPanel Row, TextBlock Text) CreateNavRow(string label, string glyph, Windows.UI.Color foreground)
     {
-        var isDisabled = DisabledNavTags.Contains(tag);
-        var foreground = isDisabled ? AppTheme.DimText : AppTheme.SubtleText;
-
         var icon = new FontIcon
         {
             Glyph = glyph,
@@ -902,18 +932,21 @@ public sealed partial class MainWindow : Window
 
         var text = new TextBlock
         {
-            Text = isDisabled ? $"{label} (soon)" : label,
+            Text = label,
             FontSize = 13,
             Foreground = AppTheme.Brush(foreground),
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(12, 0, 0, 0)
         };
 
-        var inner = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Children = { icon, text }
-        };
+        return (new StackPanel { Orientation = Orientation.Horizontal, Children = { icon, text } }, text);
+    }
+
+    private Button CreateNavItem(string label, string glyph, string tag, string? tooltip = null)
+    {
+        var isDisabled = DisabledNavTags.Contains(tag);
+        var foreground = isDisabled ? AppTheme.DimText : AppTheme.SubtleText;
+        var (inner, _) = CreateNavRow(isDisabled ? $"{label} (soon)" : label, glyph, foreground);
 
         // UPD-1b: append a small "update available" dot to the Updates entry. It's added as
         // an extra child of `inner` (NOT a reshape to a Grid) precisely so NavigateTo's
@@ -1002,6 +1035,8 @@ public sealed partial class MainWindow : Window
         }
         if (_isOnboarding) return false;
         NavigateTo(tag);
+        // ENH-52: these links (a failed enhancement's pill, Home's fix) lead to the model and key settings.
+        (_currentPage as EnhancementPage)?.OpenSetup();
         return true;
     }
 
@@ -1026,6 +1061,20 @@ public sealed partial class MainWindow : Window
         NavigateTo("settings", prebuilt: new SettingsPage(scrollToShortcuts: true));
     }
 
+    /// <summary>HIS-27: Settings, scrolled to its History cleanup card — the History page's auto-delete link.</summary>
+    public void NavigateToHistoryCleanup()
+    {
+        if (_isOnboarding) return;
+        NavigateTo("settings", prebuilt: new SettingsPage(scrollToHistoryCleanup: true));
+    }
+
+    /// <summary>LNG-3: a language switched by the shortcut shows at once on the pages that name it (Models follows its own view model).</summary>
+    internal void RefreshShownLanguage()
+    {
+        (_currentPage as HomePage)?.RefreshNextDictation();
+        (_currentPage as AudioTranscribePage)?.UpdateModelDisplay();
+    }
+
     /// <summary>UI-55: the page that holds a chip's picker, opened at it.</summary>
     internal void NavigateToPicker(NextDictationPicker picker)
     {
@@ -1037,6 +1086,21 @@ public sealed partial class MainWindow : Window
             case NextDictationPicker.Microphone: NavigateTo("settings", prebuilt: new SettingsPage(openMicrophones: true)); break;
             case NextDictationPicker.Ai: NavigateTo("enhancement"); break;
         }
+    }
+
+    /// <summary>SET-6: the page a setting is on, scrolled to it with the setting focused.</summary>
+    internal void NavigateToSetting(SettingEntry setting)
+    {
+        if (_isOnboarding) return;
+        _currentTag = null; // a new page, also when this one is open
+        NavigateTo(setting.Page);
+        if (_currentPage is null) return;
+        if (setting.Folded)
+        {
+            (_currentPage as EnhancementPage)?.OpenSetup();
+            (_currentPage as SettingsPage)?.OpenAdvanced();
+        }
+        AppTheme.ShowSettingOnLoad(_currentPage, setting);
     }
 
     /// <summary>AUD-64: the microphone test for a pill click; not during setup, which has its own.</summary>
@@ -1124,7 +1188,7 @@ public sealed partial class MainWindow : Window
             "enhancement" => new EnhancementPage(),
             "dictionary" => new DictionaryPage(),
             "appmode" => new AppModePage(),
-            "transcribe" => new AudioTranscribePage(_enhancement.GetActivePrompt, _license, () => NavigateToPage("license"), _historyWriter, _transcriptEnhancer),
+            "transcribe" => new AudioTranscribePage(_enhancement.GetActivePrompt, _license, () => NavigateToPage("license"), _historyWriter, _transcriptEnhancer, _installedModelInsteadOf),
             "metrics" => new MetricsPage(),
             "logviewer" => new LogViewerPage(_clipboard.SetClipboardAsync),
             "license" => new LicensePage(TakeStartupForcedLicenseRefresh),

@@ -28,6 +28,9 @@ internal sealed class LocalModelDownloadAttempt
     /// Download click).</summary>
     internal long StartedTicks { get; } = Environment.TickCount64;
 
+    /// <summary>NET-16: installs a file the user picked instead of downloading.</summary>
+    internal bool FromFile { get; init; }
+
     /// <summary>The last progress reported, 0..1.</summary>
     internal double Progress { get; private set; }
 
@@ -128,7 +131,12 @@ public sealed class LocalModelStore
     /// reported on the thread that started it. Failures are logged here, once, however many rows
     /// await <see cref="LocalModelDownloadAttempt.Completion"/>.
     /// </summary>
-    internal LocalModelDownloadAttempt StartDownload(string id)
+    internal LocalModelDownloadAttempt StartDownload(string id) => Start(id, pickedFile: null);
+
+    /// <summary>NET-16: the same attempt, copying the file the user picked instead of downloading.</summary>
+    internal LocalModelDownloadAttempt StartInstallFromFile(string id, string pickedFile) => Start(id, pickedFile);
+
+    private LocalModelDownloadAttempt Start(string id, string? pickedFile)
     {
         LocalModelDownloadAttempt attempt;
         lock (_attemptsLock)
@@ -137,7 +145,7 @@ public sealed class LocalModelStore
             {
                 return running;
             }
-            attempt = new LocalModelDownloadAttempt();
+            attempt = new LocalModelDownloadAttempt { FromFile = pickedFile is not null };
             _attempts[id] = attempt;
         }
         // The Downloads card reads the download from here, whichever page started it, and its Cancel
@@ -155,7 +163,7 @@ public sealed class LocalModelStore
             attempt.Report(p);
             relay.Report(p);
         });
-        attempt.Completion = RunAttemptAsync(id, attempt, progress, relay);
+        attempt.Completion = RunAttemptAsync(id, attempt, progress, relay, pickedFile);
         return attempt;
     }
 
@@ -168,16 +176,21 @@ public sealed class LocalModelStore
     internal event Action<string>? DownloadCancelled;
 
     private async Task<LocalModelDownloadOutcome> RunAttemptAsync(
-        string id, LocalModelDownloadAttempt attempt, IProgress<double> progress, IDisposable relay)
+        string id, LocalModelDownloadAttempt attempt, IProgress<double> progress, IDisposable relay, string? pickedFile)
     {
         using var _ = relay;
         try
         {
-            return await DownloadAsync(id, progress, attempt.Token).ConfigureAwait(false);
+            return await DownloadAsync(id, progress, attempt.Token, pickedFile).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (attempt.IsCancellationRequested)
         {
             Logger.Information("Local model download cancelled: {LocalModelId}", id);
+            throw;
+        }
+        catch (ModelFileRefusedException ex)
+        {
+            Logger.Warning("Local model install from file refused: {LocalModelId}: {Reason}", id, ex.Reason);
             throw;
         }
         catch (Exception ex)
@@ -215,7 +228,7 @@ public sealed class LocalModelStore
             startedOn.Post(_ => Raise(), null);
     }
 
-    internal async Task<LocalModelDownloadOutcome> DownloadAsync(string id, IProgress<double>? progress, CancellationToken ct)
+    internal async Task<LocalModelDownloadOutcome> DownloadAsync(string id, IProgress<double>? progress, CancellationToken ct, string? pickedFile = null)
     {
         if (!_descriptors.TryGetValue(id, out var descriptor))
         {
@@ -226,10 +239,16 @@ public sealed class LocalModelStore
             Logger.Information("Local model download refused for {LocalModelId}: an update or data erasure is running", id);
             return LocalModelDownloadOutcome.RefusedDuringMaintenance;
         }
-        await _manager.DownloadModelAsync(descriptor, progress, ct).ConfigureAwait(false);
+        if (pickedFile is null)
+            await _manager.DownloadModelAsync(descriptor, progress, ct).ConfigureAwait(false);
+        else
+            await _manager.InstallFromFileAsync(descriptor, pickedFile, progress, ct).ConfigureAwait(false);
         Logger.Information("Local model installed: {LocalModelId}", id);
         return LocalModelDownloadOutcome.Installed;
     }
+
+    /// <summary>NET-16: what the Install from file dialog lists; null for an id the catalog does not have.</summary>
+    internal TranscriptionModelInfo? DescriptorFor(string id) => _descriptors.GetValueOrDefault(id);
 
     /// <summary>True when the model is gone afterwards (deleted, or was never there).</summary>
     internal bool Delete(string id)

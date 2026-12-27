@@ -60,14 +60,17 @@ internal sealed class DownloadsCard
             }
             Refresh();
         };
-        Element.Unloaded += (_, _) =>
+        Element.Unloaded += (_, _) => Detach();
+    }
+
+    private void Detach()
+    {
+        _refreshQueued = false;
+        if (_attached)
         {
-            if (_attached)
-            {
-                BackgroundDownloads.Instance.Changed -= OnChanged;
-                _attached = false;
-            }
-        };
+            BackgroundDownloads.Instance.Changed -= OnChanged;
+            _attached = false;
+        }
     }
 
     public Border Element { get; }
@@ -78,7 +81,7 @@ internal sealed class DownloadsCard
         if (_refreshQueued)
             return;
         _refreshQueued = true;
-        if (!Element.DispatcherQueue.TryEnqueue(Refresh))
+        if (!Element.EnqueueWhileLoaded(Detach, Refresh))
             _refreshQueued = false;
     }
 

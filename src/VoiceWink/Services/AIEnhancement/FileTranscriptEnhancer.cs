@@ -79,10 +79,7 @@ public sealed class FileTranscriptEnhancer
     internal static string DestinationLine(bool blockedByLocalOnly, AIProvider provider, string model, string? localServerRemoteHost)
     {
         if (blockedByLocalOnly) return $"Blocked: {LocalOnlyMode.Reason}.";
-        // Ollama on this PC runs a model with such a name on its own servers.
-        var to = provider == AIProvider.LocalServer && localServerRemoteHost is null && LocalOnlyMode.IsForwardedName(model)
-            ? "Ollama's cloud"
-            : DataRouteTag.Text(new PromptRoute(IsImage: false, provider, model), TextReadiness.Ready, provider, localServerRemoteHost)?.SentTo;
+        var to = DataRouteTag.Text(new PromptRoute(IsImage: false, provider, model), TextReadiness.Ready, provider, model, localServerRemoteHost)?.SentTo;
         return to is null ? "Runs on this PC." : $"Sends the transcript to {to}.";
     }
 

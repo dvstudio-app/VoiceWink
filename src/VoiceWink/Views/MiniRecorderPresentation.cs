@@ -70,7 +70,8 @@ public abstract record PillContent
     /// <paramref name="WaitingForImageOptions"/> marks an Enhancing that is waiting on the image-options dialog (UI-5f).
     /// PILL-12: in Transcribing and Enhancing <paramref name="StartedAtUtc"/> is when that stage began,
     /// <paramref name="LongWait"/> says it has run long enough to show a clock, and
-    /// <paramref name="DecodedFraction"/> is the share of the audio the engine reported (null = none reported).</summary>
+    /// <paramref name="DecodedFraction"/> is the share of the audio the engine reported (null = none reported).
+    /// PILL-15: <paramref name="SkipPastes"/> is false when skipping the rewrite keeps or copies the text instead of pasting it.</summary>
     public sealed record Pipeline(
         RecordingState State,
         DateTime? StartedAtUtc,
@@ -78,7 +79,8 @@ public abstract record PillContent
         string? Notice = null,
         bool WaitingForImageOptions = false,
         bool LongWait = false,
-        double? DecodedFraction = null) : PillContent
+        double? DecodedFraction = null,
+        bool SkipPastes = true) : PillContent
     {
         /// <summary>The Enhancing status line: the image-options wait names itself (UI-5f).</summary>
         public string EnhancingText => WaitingForImageOptions ? "Waiting for image options..." : "Enhancing...";
@@ -90,8 +92,11 @@ public abstract record PillContent
         /// <summary>PILL-12: the status line carries the stage clock; a notice keeps the line to itself.</summary>
         public bool ShowsClock => LongWait && IsWorking && Notice == null;
 
+        /// <summary>PILL-15: the stop button ends the rewrite only and the plain text carries on; false where a stop cancels everything.</summary>
+        public bool StopSkipsRewrite => State == RecordingState.Enhancing && CanSkipEnhancement;
+
         /// <summary>PILL-12: a long rewrite that can be skipped offers the plain text.</summary>
-        public bool OffersPlainText => ShowsClock && State == RecordingState.Enhancing && CanSkipEnhancement;
+        public bool OffersPlainText => ShowsClock && StopSkipsRewrite;
 
         /// <summary>PILL-12: the Transcribing or Enhancing status line at <paramref name="nowUtc"/>, worded as on Audio Transcribe.</summary>
         public string StatusLineAt(DateTime nowUtc)
@@ -108,8 +113,14 @@ public abstract record PillContent
             => this != other && this with { DecodedFraction = other.DecodedFraction } == other;
     }
 
-    /// <summary>Model-download progress (owned by the live download).</summary>
-    public sealed record Download(double Fraction, string ModelName) : PillContent;
+    /// <summary>Model-download progress (owned by the live download). <paramref name="State"/> is the pipeline state it was shown in: the stop button's label and action both follow it (PILL-9).</summary>
+    public sealed record Download(double Fraction, string ModelName, RecordingState State) : PillContent
+    {
+        /// <summary>In Transcribing a stop ends the whole transcription, not only the download.</summary>
+        public string StopLabel => State == RecordingState.Transcribing
+            ? Helpers.MiniRecorderStopRouting.TooltipFor(State, isImageJobRunning: false)!
+            : "Cancel";
+    }
 
     /// <summary>Background image-generation job (owned by the live job). <paramref name="Notice"/>
     /// is a transient job-scoped message rendered INSIDE the job pill (keeps the cancel button

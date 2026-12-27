@@ -33,10 +33,7 @@ public sealed class AudioTranscribePage : Page
     private readonly CustomVocabularyService _customVocabulary;
     private readonly SettingsService _settings;
     private readonly ClipboardService _clipboard;
-    private readonly TranscriptionOutputFilter _outputFilter;
-    private readonly FillerWordManager _fillerWordManager;
-    private readonly TranscriptionTextFormatter _textFormatter;
-    private readonly WordReplacementService _wordReplacement;
+    private readonly TextPipelineRunner _textPipeline;
     // TRN-100: the globally active prompt; its language override applies to a file while AI enhancement is on.
     private readonly Func<CustomPrompt?> _activePrompt;
     // LIC-43: file transcription passes the same licence gate as dictation; the refusal links to the License page.
@@ -44,6 +41,7 @@ public sealed class AudioTranscribePage : Page
     private readonly Action _openLicensePage;
     private readonly TranscriptionHistoryWriter _historyWriter;
     private readonly FileTranscriptEnhancer _enhancer;
+    private readonly Func<string, string, string?> _installedModelInsteadOf;
     private TextBlock? _resultText;
     private ProgressRing? _progress;
     private TextBlock? _statusText;
@@ -57,9 +55,13 @@ public sealed class AudioTranscribePage : Page
     private AppTheme.ActionToggleButton? _actionButton;
 
     private Button? _copyButton;
-    private const string CopyButtonLabel = "Copy to Clipboard";
+    private const string CopyButtonLabel = "Copy to clipboard";
     private Button? _historyButton;
     private TextBlock? _sourceText;
+    // TRN-120: shown only when the engine returned no text for part of the audio.
+    private StackPanel? _lostPartsArea;
+    private TextBlock? _lostPartsText;
+    private Button? _transcribeAgainButton;
 
     // TRN-115: the enhancement row and its result, the transcript's second text.
     private IReadOnlyList<CustomPrompt> _enhancements = [];
@@ -81,9 +83,9 @@ public sealed class AudioTranscribePage : Page
     // Static so transcription survives page recreation when navigating away.
     // Only the Cancel button should cancel — not page navigation.
     private static CancellationTokenSource? _cts;
-    // volatile: AudioTranscribeMaintenanceSource exposes this field to
+    // volatile: MaintenanceSourcesWiring's probe exposes this field to
     // IMaintenanceGate.Check() callers, which may run on any thread (e.g. the
-    // future ApplyAndRestartAsync path). Without volatile, a non-UI thread
+    // ApplyAndRestartAsync path). Without volatile, a non-UI thread
     // could read a stale `false` after the UI thread set it `true`, defeating
     // the gate's purpose.
     private static volatile bool _isTranscribing;
@@ -106,15 +108,17 @@ public sealed class AudioTranscribePage : Page
     // unsubscribe in Unloaded or the page instance leaks (the F13 bug class).
     private static event Action? TranscriptionStateChanged;
 
-    // Exposed for AudioTranscribeMaintenanceSource (UPD-1 / IMaintenanceGate): the
+    // Exposed for MaintenanceSourcesWiring (UPD-1 / IMaintenanceGate): the
     // gate consults this to block ApplyAndRestartAsync / Reset-all-data while a
-    // file transcription is in flight. internal so the source factory in
-    // App.xaml.cs can wire its probe lambda without going through reflection.
+    // file transcription is in flight. internal so App.xaml.cs can wire
+    // its probe lambda without going through reflection.
     internal static bool IsTranscribing => _isTranscribing;
 
     public AudioTranscribePage(Func<CustomPrompt?> activePrompt, LicenseService license, Action openLicensePage,
-        TranscriptionHistoryWriter historyWriter, FileTranscriptEnhancer enhancer)
+        TranscriptionHistoryWriter historyWriter, FileTranscriptEnhancer enhancer,
+        Func<string, string, string?> installedModelInsteadOf)
     {
+        _installedModelInsteadOf = installedModelInsteadOf;
         _enhancer = enhancer;
         _activePrompt = activePrompt;
         _license = license;
@@ -127,10 +131,7 @@ public sealed class AudioTranscribePage : Page
         _customVocabulary = App.Services.GetRequiredService<CustomVocabularyService>();
         _settings = App.Services.GetRequiredService<SettingsService>();
         _clipboard = App.Services.GetRequiredService<ClipboardService>();
-        _outputFilter = App.Services.GetRequiredService<TranscriptionOutputFilter>();
-        _fillerWordManager = App.Services.GetRequiredService<FillerWordManager>();
-        _textFormatter = App.Services.GetRequiredService<TranscriptionTextFormatter>();
-        _wordReplacement = App.Services.GetRequiredService<WordReplacementService>();
+        _textPipeline = App.Services.GetRequiredService<TextPipelineRunner>();
         BuildUI();
         Loaded += (_, _) =>
         {
@@ -141,27 +142,25 @@ public sealed class AudioTranscribePage : Page
             TranscriptionStateChanged += OnTranscriptionStateChanged;
             RefreshFromStaticState();
         };
-        Unloaded += (_, _) =>
-        {
-            _isUnloaded = true;
-            _elapsedTimer?.Stop();
-            // Balanced unsubscribe — a static event otherwise pins every past page instance.
-            TranscriptionStateChanged -= OnTranscriptionStateChanged;
-        };
+        Unloaded += (_, _) => Detach();
     }
 
-    // Fences a queued refresh that lands after this instance unloaded (Codex R1).
+    // The one flag that says this page was left; a missed Unloaded sets it through Detach on the next event or tick (HIS-30).
     private bool _isUnloaded;
+
+    private void Detach()
+    {
+        _isUnloaded = true;
+        _elapsedTimer?.Stop();
+        // Balanced unsubscribe — a static event otherwise pins every past page instance.
+        TranscriptionStateChanged -= OnTranscriptionStateChanged;
+    }
 
     private void OnTranscriptionStateChanged()
     {
         // The raiser runs on the shared UI thread, but marshal defensively — the handler
         // touches this instance's controls.
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (_isUnloaded) return;
-            RefreshFromStaticState();
-        });
+        this.EnqueueWhileLoaded(Detach, RefreshFromStaticState);
     }
 
     // Shared by Loaded (restore after navigating back) and the completion event (live update
@@ -197,6 +196,9 @@ public sealed class AudioTranscribePage : Page
             _resultText!.Text = plan.ResultText;
         // Names the file: after a failed or cancelled run the card holds the previous transcript.
         _sourceText!.Text = FileTranscript.Current?.SourceName ?? "";
+        var lostChunks = FileTranscript.Current?.LostChunks ?? 0;
+        _lostPartsText!.Text = lostChunks > 0 ? PartialDecodeNotice.FileMessage(lostChunks) : "";
+        _lostPartsArea!.Visibility = lostChunks > 0 ? Visibility.Visible : Visibility.Collapsed;
         var history = FileTranscript.Current?.History ?? FileTranscript.HistoryState.None;
         AppTheme.SetButtonEnabled(_historyButton!, history == FileTranscript.HistoryState.None,
             history == FileTranscript.HistoryState.Saved ? "Saved to History" : "Save to History");
@@ -245,7 +247,7 @@ public sealed class AudioTranscribePage : Page
         if (_elapsedTimer is null)
         {
             _elapsedTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-            _elapsedTimer.Tick += (_, _) => RenderLiveStatus();
+            _elapsedTimer.Tick += (_, _) => { if (IsLoaded) RenderLiveStatus(); else Detach(); };
         }
         RenderLiveStatus();
         _elapsedTimer.Start();
@@ -309,7 +311,7 @@ public sealed class AudioTranscribePage : Page
         // "Select Audio File" stayed ACTIVE, opened the picker, and then discarded the chosen file
         // on the _isTranscribing guard with only a Warning log. An active control that throws away
         // input is worse than one that has become the action you actually want.
-        _actionButton = AppTheme.CreateActionToggleButton("Select Audio File", "Cancel Transcription");
+        _actionButton = AppTheme.CreateActionToggleButton("Select audio file", "Cancel transcription");
         _actionButton.Element.HorizontalAlignment = HorizontalAlignment.Center;
         _actionButton.Element.Padding = new Thickness(24, 10, 24, 10);
         _actionButton.Element.Click += async (_, _) =>
@@ -336,6 +338,8 @@ public sealed class AudioTranscribePage : Page
             FontSize = 12,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
             HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 16, 0, 0)
         };
 
@@ -410,6 +414,8 @@ public sealed class AudioTranscribePage : Page
             FontSize = 13,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
             HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 12, 0, 0)
         };
 
@@ -438,6 +444,13 @@ public sealed class AudioTranscribePage : Page
             TextAlignment = TextAlignment.Center,
             Margin = new Thickness(0, 8, 0, 0)
         };
+        // SET-6: on its own line, because the licence refusal is told apart by the link in the status text.
+        var statusLinkHost = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
+        _statusText.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+        {
+            statusLinkHost.Children.Clear();
+            if (StatusLink(_statusText.Text) is { } link) statusLinkHost.Children.Add(AppTheme.CreateActionLink(link.Text, link.Open));
+        });
 
         // ── Result text inside a card ───────────────────────────────
         _resultText = new TextBlock
@@ -453,6 +466,21 @@ public sealed class AudioTranscribePage : Page
             FontSize = 12,
             Foreground = AppTheme.Brush(AppTheme.SubtleText),
             TextTrimming = TextTrimming.CharacterEllipsis
+        };
+
+        _lostPartsText = new TextBlock
+        {
+            FontSize = 13,
+            Foreground = AppTheme.Brush(AppTheme.WarningText),
+            TextWrapping = TextWrapping.Wrap
+        };
+        _transcribeAgainButton = AppTheme.CreateSecondaryButton("Transcribe again", async (_, _) => await TranscribeAgainAsync());
+        _lostPartsArea = new StackPanel
+        {
+            Spacing = 8,
+            Margin = new Thickness(0, 12, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Children = { _lostPartsText, _transcribeAgainButton }
         };
 
         // What can be done with the transcript; above the text, so a long one does not push it off screen.
@@ -478,7 +506,7 @@ public sealed class AudioTranscribePage : Page
 
         var resultCardContent = new StackPanel
         {
-            Children = { _sourceText, actions, BuildEnhancementRow(), _destinationText!, BuildEnhancedArea(), _resultText }
+            Children = { _sourceText, _lostPartsArea, actions, BuildEnhancementRow(), _destinationText!, BuildEnhancedArea(), _resultText }
         };
 
         var resultCard = AppTheme.CreateCard(resultCardContent);
@@ -490,8 +518,8 @@ public sealed class AudioTranscribePage : Page
 
         // ── Speaker Diarization toggle (only for file transcription) ──
         var diarizationToggle = AppTheme.CreateToggleSetting(
-            "Speaker Diarization",
-            "Identify different speakers (Deepgram and ElevenLabs only)",
+            "Label speakers",
+            "Adds a speaker number before each person's text (Deepgram and ElevenLabs only)",
             _settings.GetBool(AppDefaults.IsDiarizationEnabled, false),
             v => _settings.SetBool(AppDefaults.IsDiarizationEnabled, v));
         diarizationToggle.Margin = new Thickness(0, 16, 0, 0);
@@ -510,19 +538,30 @@ public sealed class AudioTranscribePage : Page
             HorizontalAlignment = HorizontalAlignment.Center,
             Children =
             {
-                AppTheme.CreatePageHeader("Transcribe Audio File", centered: true),
+                AppTheme.CreatePageHeader("Transcribe File", centered: true),
                 dropZoneBorder,
                 diarizationToggle,
                 autoCopyToggle,
                 _modelText,
                 _progress,
                 _statusText,
+                statusLinkHost,
                 resultCard
             }
         };
 
         AppTheme.SetPageScrollContent(this, pageContent);
     }
+
+    /// <summary>SET-6: where a status that names a page or a switch leads; null for every other text.</summary>
+    internal static (string Text, Action Open)? StatusLink(string status) => PillPageLink.ActionFor(status) switch
+    {
+        _ when status == FileTranscript.HistoryStatus(RowWriteDisposition.Disabled, null) =>
+            ("Open the setting", () => App.MainWindowInstance?.NavigateToSetting(SettingsIndex.EnableHistory)),
+        Models.Enums.PillMessageAction.OpenModelsPage => ("Open Models", () => App.MainWindowInstance?.NavigateToPage("models")),
+        Models.Enums.PillMessageAction.OpenEnhancementPage => ("Open AI Enhancement", () => App.MainWindowInstance?.NavigateToPage("enhancement")),
+        _ => null,
+    };
 
     private Border? _resultCard;
 
@@ -631,12 +670,26 @@ public sealed class AudioTranscribePage : Page
     }
 
     /// <summary>Refresh the model line: the running job's line, else current settings (via RefreshFromStaticState).</summary>
-    private void UpdateModelDisplay()
+    internal void UpdateModelDisplay()
     {
         var selectedModel = _settings.GetString(AppDefaults.SelectedModelName, AppDefaults.DefaultWhisperModel);
         var enhancementOn = _settings.GetBool(AppDefaults.AiEnhancementEnabled, false);
         _modelText!.Text = AudioTranscribeLanguage.ShownLine(
             _activeJobLine, selectedModel, enhancementOn, _activePrompt(), _settings.GetString(AppDefaults.SelectedLanguage, "auto"));
+    }
+
+    /// <summary>TRN-117: a lookup that fails offers no local model; it never ends the job.</summary>
+    private string? FindLocalModelInsteadOf(string cloudModel, string language)
+    {
+        try
+        {
+            return _installedModelInsteadOf(cloudModel, language);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning(ex, "Could not look up an installed model for a file too large for the cloud");
+            return null;
+        }
     }
 
     /// <summary>
@@ -725,10 +778,7 @@ public sealed class AudioTranscribePage : Page
     {
         if (FileTranscript.Current is not { } transcript) return;
         if (await transcript.SaveToHistoryAsync(_historyWriter) is not { } disposition) return;
-        int? retentionMinutes = _settings.GetBoolDefaulted(AppDefaults.IsTranscriptionCleanupEnabled)
-            ? _settings.GetInt(AppDefaults.TranscriptionRetentionMinutes, 10080)
-            : null;
-        ReportOn(transcript, FileTranscript.HistoryStatus(disposition, retentionMinutes));
+        ReportOn(transcript, FileTranscript.HistoryStatus(disposition, FileTranscript.RetentionMinutes(_settings)));
     }
 
     /// <summary>The outcome of a save on whichever page instance is showing; dropped once another file runs or replaced the transcript.</summary>
@@ -785,6 +835,31 @@ public sealed class AudioTranscribePage : Page
         if (file == null) return;
 
         await TranscribeFileAsync(file.Path);
+    }
+
+    /// <summary>TRN-120: runs the shown transcript's file again, on the speech model selected now.</summary>
+    private async Task TranscribeAgainAsync()
+    {
+        if (FileTranscript.Current is not { SourcePath: { } path } transcript) return;
+        var jobId = _jobId;
+        AppTheme.SetButtonEnabled(_transcribeAgainButton!, false);
+        try
+        {
+            // Checked before the discard question, so a moved file never costs the transcript; off the UI thread because a network path can hang.
+            var found = await Task.Run(() => global::System.IO.File.Exists(path));
+            // The user may have left the page, started another file, or discarded or replaced the transcript, during the check.
+            if (_isUnloaded || jobId != _jobId || !ReferenceEquals(FileTranscript.Current, transcript)) return;
+            if (!found)
+            {
+                _statusText!.Text = "Couldn't find the audio file.";
+                return;
+            }
+            await TranscribeFileAsync(path);
+        }
+        finally
+        {
+            AppTheme.SetButtonEnabled(_transcribeAgainButton!, true);
+        }
     }
 
     private async Task TranscribeFileAsync(string filePath, bool discardAgreed = false)
@@ -846,7 +921,9 @@ public sealed class AudioTranscribePage : Page
         // TRN-104b: asked only for a file that would start; a yes runs every check above again, because the question waits without bound.
         if (!discardAgreed && FileTranscript.HasUnsaved)
         {
-            if (await ConfirmDiscardAsync()) await TranscribeFileAsync(filePath, discardAgreed: true);
+            // TRN-120: the yes covers only the transcript asked about; one that arrived while the question waited gets its own.
+            var asked = FileTranscript.Current;
+            if (await ConfirmDiscardAsync()) await TranscribeFileAsync(filePath, discardAgreed: ReferenceEquals(FileTranscript.Current, asked));
             return;
         }
 
@@ -936,12 +1013,24 @@ public sealed class AudioTranscribePage : Page
                     // TRN-72: the line stays still while the dialog waits for the user.
                     _statusHoldUntilTicks = long.MaxValue;
                     var sizeMB = uploadSize / (1024.0 * 1024.0);
+                    // TRN-117: asked with this job's language, which a prompt can set apart from the app's.
+                    var localModel = FindLocalModelInsteadOf(selectedModel, requestedLanguage);
                     var dialog = AppDialog.Confirm("File may be too large",
                         $"The converted audio is {sizeMB:F0} MB; {cloudModel.Provider} accepts up to {limitMB} MB, so this will likely fail. " +
-                        "Deepgram and ElevenLabs accept larger files.",
+                        (localModel == null
+                            ? "Deepgram and ElevenLabs accept larger files."
+                            : $"{ModelDisplayName.Resolve(localModel)} runs on this PC and has no size limit."),
                         "Try anyway", destructive: false, DialogRoot!);
-                    // A warning: Enter cancels, as before.
-                    dialog.DefaultButton = ContentDialogButton.Close;
+                    if (localModel == null)
+                    {
+                        // A warning: Enter cancels, as before.
+                        dialog.DefaultButton = ContentDialogButton.Close;
+                    }
+                    else
+                    {
+                        dialog.PrimaryButtonText = "Use local model";
+                        dialog.SecondaryButtonText = "Try anyway";
+                    }
                     ContentDialogResult choice;
                     try
                     {
@@ -951,7 +1040,7 @@ public sealed class AudioTranscribePage : Page
                     {
                         _statusHoldUntilTicks = 0;
                     }
-                    if (choice != ContentDialogResult.Primary)
+                    if (choice == ContentDialogResult.None)
                     {
                         _statusText!.Text = "";
                         return;
@@ -963,6 +1052,16 @@ public sealed class AudioTranscribePage : Page
                         licenseRefused = true;
                         ShowLicenseRefusal(blockedAfterWarning);
                         return;
+                    }
+                    if (localModel != null && choice == ContentDialogResult.Primary)
+                    {
+                        // TRN-117: this job only; the selected model in the settings stays as it is.
+                        selectedModel = localModel;
+                        cloudModel = null;
+                        isCloudModel = false;
+                        effectiveLanguage = AudioTranscribeLanguage.EffectiveFor(selectedModel, requestedLanguage);
+                        _activeJobLine = AudioTranscribeLanguage.DisplayLine(selectedModel, requestedLanguage);
+                        TranscriptionStateChanged?.Invoke();
                     }
                     _progress!.IsActive = true;
                     SetTranscribing(true);
@@ -1027,9 +1126,20 @@ public sealed class AudioTranscribePage : Page
             {
                 if (jobId == _jobId && _isTranscribing) _decodedFraction = fraction;
             });
+            var lostChunks = 0;
+            // TRN-120: the ordinary decode, also saying how many parts came back empty; a repeated decode replaces the count.
+            async Task<string> DecodeNotingLossAsync(Services.Transcription.IDecodeLossReportingTranscriber engine, CancellationToken token)
+            {
+                var decode = await engine.TranscribeReportingLossAsync(wavPath, token, decodedProgress);
+                lostChunks = decode.LostChunks;
+                return decode.Text;
+            }
             transcribedText = await Helpers.OperationTiming.TimeTranscriptionAsync(selectedModel, wavPath,
                 () => Services.Transcription.TranscriptionConnectRetry.ExecuteAsync(
-                    token => transcriber is Services.Transcription.IProgressReportingTranscriber reporting
+                    token => transcriber is Services.Transcription.IDecodeLossReportingTranscriber lossReporting
+                        ? _localModels.TranscribePreparedAsync(selectedModel, prepareLanguage,
+                            t => DecodeNotingLossAsync(lossReporting, t), token)
+                        : transcriber is Services.Transcription.IProgressReportingTranscriber reporting
                         ? _localModels.TranscribePreparedAsync(selectedModel, prepareLanguage,
                             t => reporting.TranscribeAsync(wavPath, language, hints, diarize, selectedModel, decodedProgress, t), token)
                         : transcriber.TranscribeAsync(wavPath, language, hints, diarize, token),
@@ -1044,49 +1154,15 @@ public sealed class AudioTranscribePage : Page
                     },
                     ct),
                 ct);
+            ct.ThrowIfCancellationRequested(); // TRN-130: a cancel that lands after the decode ended still drops its text
             // Same raw-output trace as the live pipeline (MainViewModel) — "(file)"
             // marks the Audio Transcribe page's file mode.
             Helpers.PromptTraceLog.WriteOutput(Helpers.PromptTraceOp.FileTranscriptionOutput,
                 new Helpers.TraceMeta(Model: selectedModel),
                 $"transcription output (file) · {selectedModel}", transcribedText);
 
-            // Phase 2: Text processing pipeline (same as live recording)
-            var text = transcribedText ?? "";
-            if (!string.IsNullOrEmpty(text))
-            {
-                text = _outputFilter.Filter(text);
-                text = _fillerWordManager.Filter(text, requestedLanguage);
-                text = _textFormatter.Format(text);
-
-                // The same machine/user boundary TextPipelineRunner enforces, and for the same
-                // reason: the three stages above are machine-owned and can MANUFACTURE a
-                // contentless string from input that had words ("[music]," -> ",", "um," -> ","),
-                // while WordReplacementService below is user-authored and may produce punctuation
-                // on purpose. Without this, a file transcription of near-silence renders a card
-                // that reads as success and overwrites the clipboard with a comma (Codex diff
-                // review r2).
-                //
-                // This page deliberately re-implements the stages rather than calling
-                // TextPipelineRunner — a pre-existing divergence, out of scope here — so the guard
-                // is applied at the equivalent point. Both sites call the SAME helper, so the rule
-                // itself is not duplicated, only its placement.
-                if (Helpers.TranscriptContent.IsEmpty(text))
-                {
-                    Logger.Warning("File transcription left no content after the machine stages");
-                    text = string.Empty;
-                }
-                else
-                {
-                    try
-                    {
-                        text = _wordReplacement.ApplyReplacements(text);
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Warning(ex, "Word replacement failed, continuing with unmodified text");
-                    }
-                }
-            }
+            // Phase 2: the same text pipeline as a dictation (TRN-74).
+            var text = _textPipeline.Run(transcribedText ?? "", requestedLanguage);
 
             // Phase 3: keep the result, before the clipboard can fail. The page shows it once the job has
             // ended (RefreshFromStaticState), so no button acts on it while the job still runs.
@@ -1101,7 +1177,11 @@ public sealed class AudioTranscribePage : Page
                     ModelName = selectedModel,
                     Language = requestedLanguage,
                     AudioSeconds = audioSeconds ?? 0,
+                    LostChunks = lostChunks,
+                    SourcePath = filePath,
                 };
+                if (lostChunks > 0)
+                    Logger.Warning("File transcription finished with {LostChunks} chunk(s) decoded empty (TRN-120)", lostChunks);
             }
 
             // Phase 5: Copy to clipboard — don't auto-paste because VoiceWink itself has focus.
@@ -1110,7 +1190,7 @@ public sealed class AudioTranscribePage : Page
             // NOTHING TO COPY MEANS DON'T TOUCH THE CLIPBOARD. SetClipboardAsync calls
             // EmptyClipboard() first, so passing "" does not write nothing — it ERASES whatever the
             // user had, and then reports "0 characters (copied to clipboard)". The content
-            // guard above made this reachable where it previously was not: it converts a
+            // guard in TextPipelineRunner made this reachable where it previously was not: it converts a
             // punctuation-only result to empty, so a near-silent file would have destroyed the
             // user's clipboard as a side effect of the fix that was meant to protect it (Codex diff
             // review r3). Guarding a destructive call is the point of the guard, not an extra.
@@ -1227,6 +1307,7 @@ public sealed class AudioTranscribePage : Page
         ++_copyFeedbackGeneration;
         RestoreCopyButtonFaces();
         var (lead, linkText) = LicenseGate.SplitForLink(message);
+        _statusText.Text = ""; // SET-6: also takes away the link of the status before it
         _statusText.Inlines.Clear();
         _statusText.Inlines.Add(new Run { Text = lead });
         if (linkText is null) return;

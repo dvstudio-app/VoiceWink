@@ -62,6 +62,7 @@ public sealed class DictationReadinessService : IDisposable
         _apiKeys.KeyChanged += OnKeyChanged;
         _hotkeys.HookEnabled += OnHookEnabled;
         _hotkeys.HookDied += OnHookChanged;
+        _hotkeys.RecordingHotkeyChanged += OnRecordingHotkeyChanged;
         // UI-53: a lost hook, a licence change or a settings switch raises nothing, so the tray re-reads on a clock.
         // UI-53b: without device notifications the clock recounts microphones itself.
         _recheck = new Timer(_ => _ = RefreshAsync(devicesChanged: _deviceWatcher is { IsListening: false }), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
@@ -73,7 +74,7 @@ public sealed class DictationReadinessService : IDisposable
     /// <summary>The last computed status; until the first refresh it is Ready, which Home shows as the pipeline's own text.</summary>
     internal DictationReadiness Current => Volatile.Read(ref _current);
 
-    /// <summary>Raised on any thread when <see cref="Current"/> changes.</summary>
+    /// <summary>Raised on any thread when <see cref="Current"/> or the recording hotkey changes.</summary>
     internal event Action? Changed;
 
     /// <summary>UI-55: the last device list read, or null when none could be.</summary>
@@ -108,6 +109,7 @@ public sealed class DictationReadinessService : IDisposable
         _apiKeys.KeyChanged -= OnKeyChanged;
         _hotkeys.HookEnabled -= OnHookEnabled;
         _hotkeys.HookDied -= OnHookChanged;
+        _hotkeys.RecordingHotkeyChanged -= OnRecordingHotkeyChanged;
         _deviceWatcher?.Dispose();
         _deviceDebounce.Dispose();
         _recheck.Dispose();
@@ -131,6 +133,9 @@ public sealed class DictationReadinessService : IDisposable
     }
 
     private void OnHookChanged() => _ = RefreshAsync();
+
+    // UI-65: the tray tooltip names the hotkey; the status itself is unchanged, so a refresh would raise nothing.
+    private void OnRecordingHotkeyChanged() => Changed?.Invoke();
 
     private async Task RefreshCoreAsync(bool includeMicrophone, bool devicesChanged)
     {
@@ -170,8 +175,8 @@ public sealed class DictationReadinessService : IDisposable
 
     private DictationReadiness Read(out DictationFacts facts, out bool anyLocal)
     {
-        facts = new DictationFacts(ReadLicence(), ReadSpeechModel(_settings, _registry, _downloads, out var provider, out anyLocal), provider,
-            _microphone, DictationReadiness.ShortcutOf(_hotkeys.IsHookRunning, _hotkeys.IsHookDead), ReadRewrite());
+        facts = new DictationFacts(ReadLicence(), ReadSpeechModel(_settings, _registry, _downloads, out var provider, out var engineCause, out anyLocal), provider,
+            _microphone, DictationReadiness.ShortcutOf(_hotkeys.IsHookRunning, _hotkeys.IsHookDead), ReadRewrite(), engineCause);
         return DictationReadiness.Decide(facts);
     }
 
@@ -226,11 +231,12 @@ public sealed class DictationReadinessService : IDisposable
         }
     }
 
-    // shortcut: a downloaded local model counts as ready without asking whether its engine runs on this PC; the first press still reports that, upgrade if a user sees Ready for such a model.
+    // shortcut: an engine that passes its build and processor check but fails when started (blocked, crashing) still counts as ready, upgrade if a user sees Ready for such a model (UI-68).
     internal static SpeechModelCheck ReadSpeechModel(SettingsService settings, TranscriptionServiceRegistry registry,
-        ModelDownloadManager downloads, out string? cloudProvider, out bool anyLocal)
+        ModelDownloadManager downloads, out string? cloudProvider, out ParakeetUnavailableCause? engineCause, out bool anyLocal)
     {
         cloudProvider = null;
+        engineCause = null;
         anyLocal = false;
         try
         {
@@ -242,6 +248,12 @@ public sealed class DictationReadinessService : IDisposable
             {
                 cloudProvider = cloud.Provider.ToString();
                 return LocalOnlyMode.IsOn(settings) ? SpeechModelCheck.LocalOnly : registry.HasKeyFor(cloud.Provider) ? SpeechModelCheck.Ok : SpeechModelCheck.NoKey;
+            }
+            // UI-68: before the download check, as the hotkey press asks it: a download cannot repair an engine.
+            if (registry.LocalRuntimeFor(selected) is { IsAvailable: false } engine)
+            {
+                engineCause = engine.StaticUnavailableCause;
+                return SpeechModelCheck.EngineUnavailable;
             }
             if (RunnableTranscriptionModels.Preselect(installed, selected) is not null)
                 return SpeechModelCheck.Ok;

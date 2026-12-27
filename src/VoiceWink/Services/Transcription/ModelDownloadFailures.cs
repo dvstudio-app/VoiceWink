@@ -37,7 +37,7 @@ internal sealed class ModelSourceIOException : IOException, IModelSourceFailure
 /// <summary>The disk is FULL — and only that. Two raise classes: a local site (the partial's
 /// open, a write, the flush) failing with <c>ERROR_DISK_FULL</c> or <c>ERROR_HANDLE_DISK_FULL</c>,
 /// and the free-space PRE-CHECKS refusing before a byte is written (<c>DownloadModelAsync</c>'s
-/// 2x-remaining test and <c>EnsureFreeSpaceForBundle</c> — the statistically dominant
+/// 2x-remaining test and <c>EnsureFreeSpace</c> — the statistically dominant
 /// manifestation, since the 2x margin fires first; until NET-5b they threw a plain IOException and
 /// reached the view model's generic "Please try again" arm at Sentry-forwarded Error). Every other
 /// local <see cref="IOException"/> keeps its pre-NET-5 classification, because a locked file is the
@@ -57,7 +57,7 @@ internal sealed class ModelSourceIOException : IOException, IModelSourceFailure
 /// the SHA pin. A disk-full partial is neither: those bytes are valid and simply incomplete, so
 /// deleting them would trade wasted retries for a lost 874 MB of progress and leave the user no
 /// better off than the defect did. A bundle keeps its staging directory on this exception too
-/// (NET-8); every other bundle failure still clears it.</para></summary>
+/// (NET-8), and both layouts keep a cancelled download's (ONB-25); every other bundle failure still clears it.</para></summary>
 internal sealed class ModelLocalIOException : IOException
 {
     /// <summary>The pre-check refusal: no underlying fault, the message carries the MB arithmetic.</summary>
@@ -85,4 +85,26 @@ internal sealed class ModelSourceEndOfStreamException : EndOfStreamException, IM
 internal sealed class ModelChecksumMismatchException : InvalidOperationException, IModelSourceFailure
 {
     public ModelChecksumMismatchException(string message) : base(message) { }
+}
+
+/// <summary>NET-16: the file picked for an install from a file cannot be used, and nothing was changed. The message is shown to the user.</summary>
+internal sealed class ModelFileRefusedException : Exception
+{
+    private ModelFileRefusedException(string message, string reason) : base(message) => Reason = reason;
+
+    /// <summary>NET-16: what a log line may say; the read error itself names the user's path, so only its type and code are kept.</summary>
+    public string Reason { get; }
+
+    public static ModelFileRefusedException WrongFile(string modelName, string? companion) => new(companion is null
+        ? $"This isn't the {modelName} file, or it's incomplete. Download it again."
+        : $"{companion} in the same folder isn't the one for {modelName}, or it's incomplete. Download it again.", "wrong or incomplete file");
+
+    public static ModelFileRefusedException MissingCompanion(string companion) =>
+        new($"{companion} is missing. Put it in the same folder and try again.", "companion file missing");
+
+    public static ModelFileRefusedException InModelsFolder() =>
+        new("This file is in VoiceWink's models folder. Move it to another folder and try again.", "file inside the models folder");
+
+    public static ModelFileRefusedException Unreadable(Exception inner) =>
+        new("Couldn't read the file. Try again.", $"{inner.GetType().Name} 0x{inner.HResult:X8}");
 }

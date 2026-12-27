@@ -349,6 +349,13 @@ public partial class ModelManagementViewModel : ObservableObject
             .Select(m => FindRow(m.Name))
             .FirstOrDefault(row => row is { IsDownloaded: true, UnavailableReason: "" } && IsOnDisk(row.Name));
 
+    /// <summary>TRN-117: the installed local model that can stand in for <paramref name="cloudModel"/>, or null; re-reads the disk first, because a dictation's download never updates a row.</summary>
+    internal string? InstalledModelInsteadOf(string cloudModel, string language)
+    {
+        RefreshDownloadedState();
+        return InstalledAlternativeTo(cloudModel, language)?.Name;
+    }
+
     private ModelItemViewModel? FindRow(string name)
         => Models.FirstOrDefault(m => ModelDiskReconciliation.IsSameModel(m.Name, name));
 
@@ -370,7 +377,12 @@ public partial class ModelManagementViewModel : ObservableObject
     }
 
     [RelayCommand]
-    public async Task DownloadModelAsync(ModelItemViewModel model)
+    public Task DownloadModelAsync(ModelItemViewModel model) => DownloadOrInstallAsync(model, pickedFile: null);
+
+    /// <summary>NET-16: installs the model from a file the user picked, behind the same gates and messages as a download.</summary>
+    internal Task InstallModelFromFileAsync(ModelItemViewModel model, string pickedFile) => DownloadOrInstallAsync(model, pickedFile);
+
+    private async Task DownloadOrInstallAsync(ModelItemViewModel model, string? pickedFile)
     {
         if (model.IsDownloaded || model.IsDownloading)
             return;
@@ -446,11 +458,14 @@ public partial class ModelManagementViewModel : ObservableObject
                 relay.Report(p);
             });
 
-            await _downloadManager.DownloadModelAsync(modelInfo, progress, cts.Token);
+            if (pickedFile is null)
+                await _downloadManager.DownloadModelAsync(modelInfo, progress, cts.Token);
+            else
+                await _downloadManager.InstallFromFileAsync(modelInfo, pickedFile, progress, cts.Token);
 
             model.IsDownloaded = true;
             model.IsDownloading = false;
-            Logger.Information("Model downloaded: {Name}", model.Name);
+            Logger.Information(pickedFile is null ? "Model downloaded: {Name}" : "Model installed from a file: {Name}", model.Name);
         }
         catch (OperationCanceledException)
         {
@@ -467,6 +482,14 @@ public partial class ModelManagementViewModel : ObservableObject
                 Logger.Warning("Download stalled (network timeout): {Name}", model.Name);
                 model.ErrorMessage = "Download stalled. Check your connection and try again.";
             }
+        }
+        catch (Services.Transcription.ModelFileRefusedException ex)
+        {
+            // NET-16: the user's file, not a defect of ours, so Warning; the reason never names its path.
+            Logger.Warning("Model install from file refused: {Name}: {Reason}", model.Name, ex.Reason);
+            model.IsDownloading = false;
+            model.DownloadProgress = 0;
+            model.ErrorMessage = ex.Message;
         }
         catch (Services.Transcription.ModelSourceIOException ex) when (ex.InnerException is OperationCanceledException)
         {
@@ -495,7 +518,9 @@ public partial class ModelManagementViewModel : ObservableObject
                 model.Name, ex.GetType().Name, ex.Message);
             model.IsDownloading = false;
             model.DownloadProgress = 0;
-            model.ErrorMessage = "Download failed. Check your connection and try again.";
+            model.ErrorMessage = ex is Services.Http.NetworkFilterException filtered
+                ? $"Download failed. {filtered.PageMessage}"
+                : "Download failed. Check your connection and try again.";
         }
         catch (Services.Transcription.ModelDownloadTooLargeException ex)
         {
@@ -519,7 +544,9 @@ public partial class ModelManagementViewModel : ObservableObject
                 model.Name, ex.GetType().Name, ex.Message);
             model.IsDownloading = false;
             model.DownloadProgress = 0;
-            model.ErrorMessage = "Not enough disk space. Free some space and download again.";
+            model.ErrorMessage = pickedFile is null
+                ? "Not enough disk space. Free some space and download again."
+                : "Not enough disk space. Free some space and try again.";
         }
         catch (Services.Transcription.ModelInstallBlockedException ex)
         {
@@ -539,7 +566,7 @@ public partial class ModelManagementViewModel : ObservableObject
             Logger.Error(ex, "Failed to download model: {Name}", model.Name);
             model.IsDownloading = false;
             model.DownloadProgress = 0;
-            model.ErrorMessage = "Download failed. Please try again.";
+            model.ErrorMessage = pickedFile is null ? "Download failed. Please try again." : "Install failed. Please try again.";
         }
         finally
         {
@@ -1057,11 +1084,50 @@ public partial class ModelManagementViewModel : ObservableObject
 
     partial void OnSelectedLanguageChanged(string value)
     {
-        _settings.SetString(AppDefaults.SelectedLanguage, value);
-        Logger.Information("Language changed to: {Language}", value);
+        SaveLanguage(value);
+        if (!_switchingLanguage)
+        {
+            PrepareSelectedLanguage();
+        }
+    }
+
+    // LNG-3: SwitchLanguage decides itself when the model load may run.
+    private bool _switchingLanguage;
+
+    /// <summary>LNG-3: the language shortcut's switch; <paramref name="prepareNow"/> false saves it without a model load.</summary>
+    internal void SwitchLanguage(string language, bool prepareNow)
+    {
+        SaveLanguage(language);
+        _switchingLanguage = true;
+        try
+        {
+            ReloadSelectionFromSettings();
+        }
+        finally
+        {
+            _switchingLanguage = false;
+        }
+        if (prepareNow)
+        {
+            PrepareSelectedLanguage();
+        }
+    }
+
+    private void PrepareSelectedLanguage()
+    {
         if (Models.Count > 0)
         {
-            _ = ReloadSelectedModelForLanguageAsync(value);
+            _ = ReloadSelectedModelForLanguageAsync(SelectedLanguage);
+        }
+    }
+
+    private void SaveLanguage(string value)
+    {
+        // TRN-117: the constructor reads the stored value into the property; that is no change to save.
+        if (_settings.GetString(AppDefaults.SelectedLanguage, "auto") != value)
+        {
+            _settings.SetString(AppDefaults.SelectedLanguage, value);
+            Logger.Information("Language changed to: {Language}", value);
         }
     }
 

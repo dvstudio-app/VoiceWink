@@ -70,9 +70,9 @@ internal static class ImageBatchRunner
     /// <summary>Deliberately minimal: <paramref name="Completed"/> counts CONFIRMED
     /// image commits only. Per-item metadata (ids, effective options, re-arm selections)
     /// is the caller's persist-delegate closure concern, not the runner's — with ONE
-    /// exception (IMG-4c): the FIRST-processed failure's row id + re-arm ride here,
-    /// because that row is the retry target the pill presents and it must agree with
-    /// <paramref name="Failure"/>. Those are NON-OWNING values; the reference claim for
+    /// exception (IMG-4c): the FIRST-processed failure's re-arm rides here,
+    /// because the pill's Retry uses it and it must agree with
+    /// <paramref name="Failure"/>. It is a NON-OWNING value; the reference claim for
     /// every failure row goes straight to the executor's single claims list and is never
     /// carried on this record. <paramref name="FailureRowsCommitted"/> counts failure
     /// rows THIS RUNNER confirmed (observability only — the N=1 terminal marker is
@@ -81,7 +81,6 @@ internal static class ImageBatchRunner
         int Completed,
         BatchStop Reason,
         Exception? Failure,
-        int? FirstFailureRowId = null,
         IReadOnlyList<Models.ReferenceImageSelection>? FirstFailureRearm = null,
         int FailureRowsCommitted = 0);
 
@@ -116,8 +115,8 @@ internal static class ImageBatchRunner
     /// <item>IMG-4c — EVERY version is represented: a HardFailure envelope also takes a
     /// commit and writes that version's OWN History row via
     /// <paramref name="persistFailedItemAsync"/>, inline, exactly like a success. Only
-    /// the FIRST-processed failure's row id + re-arm ride out on the result (it is the
-    /// row the pill presents, and it must agree with the presented exception); later
+    /// the FIRST-processed failure's re-arm rides out on the result (it is the
+    /// failure the pill presents, and it must agree with the presented exception); later
     /// failures' rows exist in History and are independently retryable but never feed
     /// the pill. A failure row that does NOT commit supersedes the provider failure it
     /// was recording — a batch promises a row per version, so failing to write one is
@@ -164,7 +163,6 @@ internal static class ImageBatchRunner
         var settled = 0;
         var completed = 0;
         var failureRowsCommitted = 0;
-        int? firstFailureRowId = null;
         IReadOnlyList<Models.ReferenceImageSelection>? firstFailureRearm = null;
         var commitsAllowed = true;
 
@@ -300,7 +298,6 @@ internal static class ImageBatchRunner
                             // rows exist in History but never feed the pill.
                             if (isFirstFailure)
                             {
-                                firstFailureRowId = row.RowId;
                                 firstFailureRearm = row.RearmSelections;
                             }
                         }
@@ -353,7 +350,7 @@ internal static class ImageBatchRunner
 
         return new BatchResult(completed, stop ?? BatchStop.Completed,
             stop == BatchStop.ProviderFailure ? failure : null,
-            firstFailureRowId, firstFailureRearm, failureRowsCommitted);
+            firstFailureRearm, failureRowsCommitted);
     }
 
     /// <summary>The pre-IMG-4 sequential body for a single image — kept byte-identical

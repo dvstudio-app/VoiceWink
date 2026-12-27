@@ -7,9 +7,10 @@ namespace VoiceWink.Services.Http;
 
 /// <summary>
 /// Retries transient HTTP failures (408, 429, 5xx, network errors) on a fixed delay
-/// TABLE, with Retry-After preferred over it. Buffers request content into memory to enable
-/// resend, so only apply this handler to clients sending small bodies (JSON chat
-/// requests) — not file uploads or large streaming downloads.
+/// TABLE, with Retry-After preferred over it. Copies the request content for every attempt to
+/// enable resend, so only apply this handler to clients sending small bodies (JSON chat
+/// requests) — not file uploads or large streaming downloads. A <see cref="ReadOnlyMemoryContent"/>
+/// (the inline image bodies) is sent from the caller's own memory instead (IMG-8).
 /// Hard-down exception (ENH-3): a DNS-dead / link-down failure while NO network
 /// interface is up is not retried — the 2026-07-07 incident spent 2+ min retrying a
 /// dead link. Fail-open: any other failure, or the same failure while an interface
@@ -120,7 +121,8 @@ internal sealed class RetryingHandler : DelegatingHandler
             {
                 response = await base.SendAsync(attemptRequest, cancellationToken).ConfigureAwait(false);
             }
-            catch (HttpRequestException ex) when (attempt < MaxAttempts && !cancellationToken.IsCancellationRequested)
+            catch (HttpRequestException ex) when (attempt < MaxAttempts && !cancellationToken.IsCancellationRequested
+                                                  && ex is not NetworkFilterException { IsPage: true })
             {
                 // LOG-1 (owner report 2026-07-15): type + message only, never the
                 // exception OBJECT — a classified, fully-handled network failure was
@@ -223,12 +225,29 @@ internal sealed class RetryingHandler : DelegatingHandler
 
         if (request.Content != null)
         {
-            var buffer = await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-            clone.Content = new ByteArrayContent(buffer);
+            clone.Content = request.Content is ReadOnlyMemoryContent
+                ? new BorrowedContent(request.Content)
+                : new ByteArrayContent(await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false));
             foreach (var header in request.Content.Headers)
                 clone.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
         }
 
         return clone;
+    }
+
+    /// <summary>Sends the caller's body without copying it, and does not dispose it: every attempt's request is disposed, and the next attempt needs the body again (IMG-8).</summary>
+    private sealed class BorrowedContent(HttpContent body) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => body.CopyToAsync(stream, context);
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+            => body.CopyToAsync(stream, context, cancellationToken);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = body.Headers.ContentLength.GetValueOrDefault();
+            return body.Headers.ContentLength.HasValue;
+        }
     }
 }

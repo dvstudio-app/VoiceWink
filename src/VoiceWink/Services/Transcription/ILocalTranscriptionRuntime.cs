@@ -89,6 +89,9 @@ public interface ILocalTranscriptionRuntime
     /// cannot name its reason (the caller then words a generic one).</summary>
     string UnavailableReason => "";
 
+    /// <summary>UI-68: the cause the message for the user is worded from while <see cref="IsAvailable"/> is false; null from an engine that has none.</summary>
+    ParakeetUnavailableCause? StaticUnavailableCause => null;
+
     /// <summary>
     /// Make <paramref name="modelName"/> ready to transcribe with <paramref name="language"/>.
     /// Must be cheap when the model is already loaded — this sits in the recording-start hot path,
@@ -98,7 +101,7 @@ public interface ILocalTranscriptionRuntime
 
     /// <summary><see cref="PrepareAsync"/> plus, for <see cref="PrepareOutcome.Unavailable"/>, why —
     /// what the recording path words its pill from (2026-10-17). The default carries no report:
-    /// Whisper never answers Unavailable.</summary>
+    /// Whisper has no cause to name.</summary>
     async Task<RuntimePrepareResult> PrepareWithReportAsync(string modelName, string? language, CancellationToken ct)
         => new(await PrepareAsync(modelName, language, ct).ConfigureAwait(false));
 }

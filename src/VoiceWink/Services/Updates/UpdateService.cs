@@ -270,7 +270,6 @@ public sealed class UpdateService : IUpdateService
             return new UpdateCheckResult
             {
                 Outcome = UpdateCheckOutcome.Error,
-                ErrorMessage = ex.Message,
                 CheckedUtc = checkedUtc,
             };
         }
@@ -387,6 +386,7 @@ public sealed class UpdateService : IUpdateService
                     {
                         Outcome = ApplyOutcome.Error,
                         Detail = "Update download stalled and could not be cancelled — restart VoiceWink to try again.",
+                        DetailIsUserFacing = true,
                     };
                     RaiseApplyCompleted(abandonedResult); // guard deliberately NOT released
                     return abandonedResult;
@@ -437,6 +437,7 @@ public sealed class UpdateService : IUpdateService
                     {
                         Outcome = ApplyOutcome.Error,
                         Detail = $"Update download stalled after {MaxDownloadAttempts} attempts — no data received for {_stallTimeout.TotalMinutes:0.#} minute(s) at a time. Automatic retries were exhausted; check your connection and try again.",
+                        DetailIsUserFacing = true,
                     });
                 }
 

@@ -59,6 +59,13 @@ internal static class LogSearch
             ? Directory.GetFiles(dir, FilePattern).OrderBy(Path.GetFileName, StringComparer.Ordinal).ToArray()
             : [];
 
+    /// <summary>The log file that follows <paramref name="current"/>: the next name, written no earlier. Null while there is none.</summary>
+    internal static string? NextLogFile(string current)
+        => LogFilesOldestFirst(Path.GetDirectoryName(current)!).FirstOrDefault(file =>
+            string.CompareOrdinal(Path.GetFileName(file), Path.GetFileName(current)) > 0
+            // A later-named file can be stale, after the clock or time zone moved back (REL-72).
+            && File.GetLastWriteTimeUtc(file) >= File.GetLastWriteTimeUtc(current));
+
     /// <summary>Reads complete UTF-8 log lines and returns the byte offset after the last LF.
     /// An unfinished line is left behind the returned cursor for the next tail read.</summary>
     internal static long ReadCompleteLines(Stream stream, Action<string> accept, CancellationToken ct)

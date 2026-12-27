@@ -924,43 +924,6 @@ internal static class NativeInterop
         }
     }
 
-    // --- Common File Dialog ---
-
-    [DllImport("comdlg32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GetSaveFileName(ref OPENFILENAME lpofn);
-
-    public const int OFN_OVERWRITEPROMPT = 0x00000002;
-    public const int OFN_PATHMUSTEXIST = 0x00000800;
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public struct OPENFILENAME
-    {
-        public int lStructSize;
-        public IntPtr hwndOwner;
-        public IntPtr hInstance;
-        public string lpstrFilter;
-        public string? lpstrCustomFilter;
-        public int nMaxCustFilter;
-        public int nFilterIndex;
-        public IntPtr lpstrFile;
-        public int nMaxFile;
-        public string? lpstrFileTitle;
-        public int nMaxFileTitle;
-        public string? lpstrInitialDir;
-        public string? lpstrTitle;
-        public int Flags;
-        public short nFileOffset;
-        public short nFileExtension;
-        public string? lpstrDefExt;
-        public IntPtr lCustData;
-        public IntPtr lpfnHook;
-        public string? lpTemplateName;
-        public IntPtr pvReserved;
-        public int dwReserved;
-        public int FlagsEx;
-    }
-
     // --- Process / Thread priority + Efficiency Mode (EcoQoS) opt-out ---
     //
     // Why this exists: Windows 11 may put background processes into Efficiency Mode

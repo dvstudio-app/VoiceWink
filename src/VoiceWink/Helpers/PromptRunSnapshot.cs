@@ -35,10 +35,18 @@ public sealed class PromptRunSnapshot
     /// prompt from the clones (mirrors <c>AIEnhancementService.GetActivePrompt</c> =
     /// first IsActive). Capture ONCE before transcription.
     /// </summary>
-    public static PromptRunSnapshot Capture(IEnumerable<CustomPrompt> livePrompts, CustomPrompt? liveHotkeyOverride)
+    /// <param name="noEnhancement">APM-7: keep only what is asked for on purpose, a prompt's own hotkey and spoken image requests.</param>
+    /// <param name="imagesOff">IMG-43: no route may reach an image prompt, so its trigger words are ordinary dictation.</param>
+    public static PromptRunSnapshot Capture(
+        IEnumerable<CustomPrompt> livePrompts, CustomPrompt? liveHotkeyOverride, bool noEnhancement = false, bool imagesOff = false)
     {
-        var candidates = livePrompts.Select(p => p.Clone()).ToList();
-        var active = candidates.FirstOrDefault(p => p.IsActive);
+        if (imagesOff)
+        {
+            livePrompts = livePrompts.Where(p => !p.IsImageGeneration);
+            if (liveHotkeyOverride?.IsImageGeneration == true) liveHotkeyOverride = null;
+        }
+        var candidates = livePrompts.Where(p => !noEnhancement || p.IsImageGeneration).Select(p => p.Clone()).ToList();
+        var active = noEnhancement ? null : candidates.FirstOrDefault(p => p.IsActive);
         return new PromptRunSnapshot(candidates, active, liveHotkeyOverride?.Clone());
     }
 

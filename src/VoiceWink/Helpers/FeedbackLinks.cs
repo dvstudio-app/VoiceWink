@@ -37,6 +37,7 @@ public static class FeedbackLinks
     public const int ReviewAfterDaysOfUse = 5;
 
     public const string StoreRatingText = "Rate VoiceWink in the Microsoft Store";
+    public const string ActivationThanksText = "Thank you. VoiceWink is activated on this PC.";
     public const string FoundUsText = "How did you find VoiceWink?";
     public const string StarOnGitHubText = "Star on GitHub";
     public const string LeaveReviewText = "Leave a review";
@@ -98,7 +99,8 @@ public static class FeedbackLinks
     /// <param name="daysOfUse">Days of use so far (<c>UsageDays.Count</c>).</param>
     /// <param name="canAskFoundUs">A build that can send the found-us answer, and none delivered yet
     /// (<c>FoundUsReport.CanAsk</c>).</param>
-    public static LicenseFeedbackPlan ForLicensePanel(LicensePanelPlan plan, int daysOfUse, bool canAskFoundUs)
+    /// <param name="justActivated">The user activated a key on this page just now (<c>LicenseViewModel.JustActivated</c>, LIC-50).</param>
+    public static LicenseFeedbackPlan ForLicensePanel(LicensePanelPlan plan, int daysOfUse, bool canAskFoundUs, bool justActivated)
     {
         // "After purchase" is the Activated panel. OfflineGrace holds a bought key too, but its panel is
         // a warning about an unchecked licence, not the place for these.
@@ -109,7 +111,8 @@ public static class FeedbackLinks
             ShowsReview: purchased && daysOfUse >= ReviewAfterDaysOfUse,
             // The used-up free trial's key box — the plan's own decision, the one that makes Buy lead
             // there, so the two can never disagree (its skew guard included).
-            AsksWhyNotBuying: plan.TrialEndedKeyBox);
+            AsksWhyNotBuying: plan.TrialEndedKeyBox,
+            ShowsActivationThanks: purchased && justActivated);
     }
 
     /// <summary>(c) "Not buying? Tell me why in one line" — to support, with the version footer.</summary>
@@ -159,4 +162,6 @@ public static class FeedbackLinks
 /// <param name="ShowsFoundUs">(b) How did you find VoiceWink — with the purchase links, until an answer is delivered.</param>
 /// <param name="ShowsReview">(b) Leave a review — only with the purchase links, after enough days of use.</param>
 /// <param name="AsksWhyNotBuying">(c) "Not buying? Tell me why in one line".</param>
-public readonly record struct LicenseFeedbackPlan(bool ShowsPurchaseLinks, bool ShowsFoundUs, bool ShowsReview, bool AsksWhyNotBuying);
+/// <param name="ShowsActivationThanks">(b) The thank-you after an activation, which then holds Tell a friend (LIC-50).</param>
+public readonly record struct LicenseFeedbackPlan(
+    bool ShowsPurchaseLinks, bool ShowsFoundUs, bool ShowsReview, bool AsksWhyNotBuying, bool ShowsActivationThanks);

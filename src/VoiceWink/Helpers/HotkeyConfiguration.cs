@@ -39,12 +39,14 @@ internal sealed class HotkeyConfiguration
         HotkeyBinding? pasteLast,
         HotkeyBinding? redoLast,
         HotkeyBinding? generateImage,
+        HotkeyBinding? switchLanguage,
         IReadOnlyDictionary<KeyCode, string>? prompts = null)
     {
         Recording = recording;
         PasteLast = pasteLast;
         RedoLast = redoLast;
         GenerateImage = generateImage;
+        SwitchLanguage = switchLanguage;
         // COPY rather than alias. IReadOnlyDictionary is an interface, not a guarantee: the
         // caller still holds a mutable reference to the backing Dictionary, so aliasing would
         // let a later mutation reach the hook thread outside the volatile publication this type
@@ -61,21 +63,23 @@ internal sealed class HotkeyConfiguration
     public HotkeyBinding? PasteLast { get; }
     public HotkeyBinding? RedoLast { get; }
     public HotkeyBinding? GenerateImage { get; }
+    public HotkeyBinding? SwitchLanguage { get; }
 
     /// <summary>Trigger key → prompt id. Single-key only until HKY-7.</summary>
     public IReadOnlyDictionary<KeyCode, string> Prompts { get; }
 
     /// <summary>A copy carrying a new prompt map — the swap <c>RegisterPromptHotkeys</c> performs.</summary>
     public HotkeyConfiguration WithPrompts(IReadOnlyDictionary<KeyCode, string> prompts)
-        => new(Recording, PasteLast, RedoLast, GenerateImage, prompts);
+        => new(Recording, PasteLast, RedoLast, GenerateImage, SwitchLanguage, prompts);
 
     /// <summary>A copy carrying new role bindings — the swap <c>ReloadHotkeys</c> performs.</summary>
     public HotkeyConfiguration WithRoles(
         HotkeyBinding recording,
         HotkeyBinding? pasteLast,
         HotkeyBinding? redoLast,
-        HotkeyBinding? generateImage)
-        => new(recording, pasteLast, redoLast, generateImage, Prompts);
+        HotkeyBinding? generateImage,
+        HotkeyBinding? switchLanguage)
+        => new(recording, pasteLast, redoLast, generateImage, switchLanguage, Prompts);
 
     /// <summary>Every role binding, in the order <c>HandleKeyDown</c> tests them.</summary>
     public IEnumerable<HotkeyBinding> RoleBindings()
@@ -83,6 +87,7 @@ internal sealed class HotkeyConfiguration
         if (PasteLast.HasValue) yield return PasteLast.Value;
         if (RedoLast.HasValue) yield return RedoLast.Value;
         if (GenerateImage.HasValue) yield return GenerateImage.Value;
+        if (SwitchLanguage.HasValue) yield return SwitchLanguage.Value;
         yield return Recording;
     }
 

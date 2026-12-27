@@ -34,6 +34,30 @@ public static class FilePickers
         return file?.Path;
     }
 
+    /// <summary>Runs <paramref name="save"/> for a picked file; when it fails, removes the empty file the picker made, never one that had content (HIS-31).</summary>
+    internal static async Task SavePickedAsync(string path, Func<Task> save)
+    {
+        var hadContent = HasContent(path);
+        try
+        {
+            await save();
+        }
+        catch
+        {
+            try
+            {
+                if (!hadContent && !HasContent(path)) File.Delete(path);
+            }
+            catch (Exception ex) // the save's own failure is the one to report
+            {
+                Logger.Warning("The empty file of a failed save could not be removed: {ExceptionType:l}", ex.GetType().Name);
+            }
+            throw;
+        }
+    }
+
+    private static bool HasContent(string path) => new FileInfo(path) is { Exists: true, Length: > 0 };
+
     private static bool TryInitialize(object picker)
     {
         if (App.MainWindow is null)

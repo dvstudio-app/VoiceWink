@@ -10,6 +10,16 @@ internal sealed record DictationText(string Plain, string? Enhanced, bool IsUnpr
     /// <summary>What the user sees and what a corrected copy is made from.</summary>
     internal string Shown => Enhanced ?? Plain;
 
+    /// <summary>ENH-55: what changed this dictation; null for a redo and for a text read from History.</summary>
+    internal TextChanges? Changes { get; init; }
+
+    /// <summary>ENH-55: the speech model's own text, when the shown text differs from it.</summary>
+    internal string? Original => Changes?.Line is null ? null : Changes.Original;
+
+    /// <summary>ENH-55: the text before the AI rewrite, when it is neither the original nor the shown text.</summary>
+    internal string? WithoutAi =>
+        Original is { } original && !TextChanges.Same(Plain, original) && !TextChanges.Same(Plain, Shown) ? Plain : null;
+
     internal static DictationText Create(string plain, string final) => new(plain, final == plain ? null : final);
 
     /// <summary>The kept text while it still belongs to what is on screen; otherwise the shown text alone.</summary>

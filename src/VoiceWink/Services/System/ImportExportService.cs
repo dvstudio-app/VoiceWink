@@ -283,6 +283,11 @@ public sealed class ImportExportService
                 ["replacement"] = r.ReplacementText,
                 ["enabled"] = r.IsEnabled,
             }).ToList(),
+            ["snippets"] = snapshot.Snippets.Select(s => new Dictionary<string, object>
+            {
+                ["trigger"] = s.Trigger,
+                ["text"] = s.Text,
+            }).ToList(),
         });
 
     /// <summary>Fills <paramref name="filtered"/> with every importable preference's effective
@@ -786,6 +791,24 @@ public sealed class ImportExportService
             }
         }
 
-        return new DictionarySnapshot(words, rules);
+        var snippets = new List<DictionarySnippet>();
+        if (section.TryGetProperty("snippets", out var snippetsEl))
+        {
+            if (snippetsEl.ValueKind != JsonValueKind.Array) throw new BackupFileRefusedException(damaged);
+            foreach (var s in snippetsEl.EnumerateArray())
+            {
+                if (s.ValueKind == JsonValueKind.Object
+                    && s.TryGetProperty("trigger", out var trigger) && trigger.ValueKind == JsonValueKind.String
+                    && s.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String
+                    && Helpers.SnippetMatch.Key(trigger.GetString()).Length > 0
+                    && !string.IsNullOrWhiteSpace(text.GetString())
+                    && !text.GetString()!.Contains('\0')) // the clipboard would cut the text there
+                    snippets.Add(new DictionarySnippet(trigger.GetString()!, text.GetString()!));
+                else
+                    skipped++;
+            }
+        }
+
+        return new DictionarySnapshot(words, rules, snippets);
     }
 }

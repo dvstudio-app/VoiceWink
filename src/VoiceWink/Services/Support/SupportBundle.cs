@@ -491,8 +491,8 @@ public static class SupportBundle
     public static string BuildReportText(string email, string subject, string body, string? tail) =>
         $"To: {email}\r\nSubject: {subject}\r\n\r\n{CrLf(body)}{tail}";
 
-    // A WinUI TextBox separates lines with a bare CR, which a web page or a text box may drop.
-    private static string CrLf(string text) => text.ReplaceLineEndings("\r\n");
+    // A WinUI TextBox separates lines with a bare CR, which a mail program, a web page or a text box may drop.
+    internal static string CrLf(string text) => text.ReplaceLineEndings("\r\n");
 
     /// <summary>The escaped body plus tail, the body cut so the escaped subject and body stay inside <see cref="MaxMailtoChars"/>.</summary>
     private static string FittedBody(string subject, string? body, string? tail)

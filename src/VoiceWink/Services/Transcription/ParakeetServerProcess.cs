@@ -355,7 +355,7 @@ public sealed class ParakeetServerProcess
     /// EXPECTED stop — never charged to the storm fuse.</para>
     ///
     /// <para>A null lease always comes with a <see cref="ParakeetAcquireFailure"/> naming why: the
-    /// pre-launch refusal, or every launch this call made with its exit code, lifetime and how far
+    /// pre-launch refusal, and every launch this call made with its exit code, lifetime and how far
     /// it got (VOICEWINK-J/K/M, 2026-10-15: a GPU child and its CPU retry both died before health,
     /// and nothing recorded why).</para>
     /// </summary>
@@ -463,32 +463,6 @@ public sealed class ParakeetServerProcess
                 return Failed(ParakeetAcquireFailureKind.StormTripped);
             }
 
-            // Provenance, per LAUNCH: a wrong binary never spawns and never charges the fuse.
-            // TRN-34's rationale (two accepted proofs, hash first, signature only on mismatch)
-            // lives on ParakeetSpawnGate since TRN-51, because the warm-up path spawns too and
-            // the gate must be a property of the SPAWN, not of this class — see the gate's doc.
-            var gate = ParakeetSpawnGate.Check(exePath, expectedExeSha256, _verifySignature);
-            if (!gate.Spawnable)
-            {
-                // Name BOTH branches. The old line said only "executable hash mismatch", which read
-                // as file corruption and hid a systematic release defect for a week. Sanitized:
-                // the signature branch embeds the certificate SUBJECT, attacker-authored text on
-                // the planted-exe path, and this line reaches the support bundle.
-                // Warning since 2026-10-17: the refusal travels in the acquire result and reaches
-                // Sentry ONCE per session through ParakeetUnavailableReporter; an Error here filed
-                // one event per acquire (Codex plan r1). The report carries the refusal KIND only —
-                // the reason embeds the certificate subject (self-review, privacy lens).
-                // {LocalException}: the reason can embed a certificate subject, and a Warning is a
-                // Sentry breadcrumb — the name-redacted property keeps it in the local file only
-                // (Codex + Kimi diff r1).
-                Logger.Warning("parakeet-server: refusing to spawn - {LocalException}", LogValueSanitizer.SingleLine(gate.RefusalReason));
-                return Failed(
-                    gate.RefusalKind == ParakeetSpawnGate.UnreadableKind
-                        ? ParakeetAcquireFailureKind.EngineFileUnreadable
-                        : ParakeetAcquireFailureKind.SpawnRefused,
-                    detail: gate.RefusalKind ?? "refused");
-            }
-
             // TRN-51 (codex plan round, Blocker 2): an Auto (GPU) child that exits BEFORE health
             // gets exactly ONE CPU retry, not charged to the storm fuse — a bad-but-present
             // Vulkan driver that kills the child at device init must not walk the fuse into
@@ -509,6 +483,35 @@ public sealed class ParakeetServerProcess
             // A cancelled acquire must not pay a ~1 GB spawn it will retire one line later — the
             // relaunches (pinned, CPU retry) re-enter here after a Retire that took real time.
             ct.ThrowIfCancellationRequested();
+            // Provenance, per LAUNCH: a wrong binary never spawns and never charges the fuse.
+            // TRN-34's rationale (two accepted proofs, hash first, signature only on mismatch)
+            // lives on ParakeetSpawnGate since TRN-51, because the warm-up path spawns too and
+            // the gate must be a property of the SPAWN, not of this class — see the gate's doc.
+            // LAI-46: inside the loop, so a retry is checked too, and off the caller's thread, which can
+            // be the window's; _gate is held until the check ends.
+            var gate = await Task.Run(() => ParakeetSpawnGate.Check(exePath, expectedExeSha256, _verifySignature)).ConfigureAwait(false);
+            if (!gate.Spawnable)
+            {
+                // Name BOTH branches. The old line said only "executable hash mismatch", which read
+                // as file corruption and hid a systematic release defect for a week. Sanitized:
+                // the signature branch embeds the certificate SUBJECT, attacker-authored text on
+                // the planted-exe path, and this line reaches the support bundle.
+                // Warning since 2026-10-17: the refusal travels in the acquire result and reaches
+                // Sentry ONCE per session through ParakeetUnavailableReporter; an Error here filed
+                // one event per acquire (Codex plan r1). The report carries the refusal KIND only —
+                // the reason embeds the certificate subject (self-review, privacy lens).
+                // {LocalException}: the reason can embed a certificate subject, and a Warning is a
+                // Sentry breadcrumb — the name-redacted property keeps it in the local file only
+                // (Codex + Kimi diff r1).
+                Logger.Warning("parakeet-server: refusing to spawn - {LocalException}", LogValueSanitizer.SingleLine(gate.RefusalReason));
+                return Failed(
+                    gate.RefusalKind == ParakeetSpawnGate.UnreadableKind
+                        ? ParakeetAcquireFailureKind.EngineFileUnreadable
+                        : ParakeetAcquireFailureKind.SpawnRefused,
+                    attempts,
+                    detail: gate.RefusalKind ?? "refused");
+            }
+            ct.ThrowIfCancellationRequested(); // the check takes real time
             var priorThrowawayExit = ParakeetEphemeralChild.LastExit(); // TRN-95: read at spawn, so its age is "before spawn"
             var spawnNumber = ++_spawns;
             var child = _launcher.TryLaunch(exePath, modelPath, mode, pin);

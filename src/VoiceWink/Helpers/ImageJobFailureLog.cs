@@ -10,8 +10,7 @@ internal static class ImageJobFailureLog
     {
         if (ex is ImageGenerationTimeoutException)
             return;
-        if (ex is HttpRequestException or InvalidOperationException or TimeoutException
-            or InvalidApiKeyFormatException)
+        if (ProviderFailure.IsNoise(ex))
             logger.Warning("Image generation job failed: {ErrorType}: {ErrorMessage}", ex.GetType().Name, ex.Message);
         else
             logger.Error(ex, "Image generation job failed");

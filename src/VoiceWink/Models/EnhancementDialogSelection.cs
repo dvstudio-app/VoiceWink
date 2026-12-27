@@ -4,7 +4,7 @@ namespace VoiceWink.Models;
 
 /// <summary>
 /// The user's selections from the shared enhancement-options dialog
-/// (<c>ShowEnhancementOptionsDialogAsync</c>) — returned by both the redo/regenerate flow
+/// (<c>EnhancementOptionsDialog</c>) — returned by both the redo/regenerate flow
 /// and the initial image-generation options picker. Aspect/SizeTier/Quality are null for
 /// text enhancement (or when an image control is collapsed = "auto").
 /// </summary>

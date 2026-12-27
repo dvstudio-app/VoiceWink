@@ -28,7 +28,7 @@ public sealed class DataExportRefusedException(string message) : InvalidOperatio
 ///     which providers were configured; the values are DPAPI-encrypted and not portable anyway.</item>
 ///   <item><c>history.csv</c> (convenience) + <c>history.json</c> (complete — every
 ///     <see cref="TranscriptionRecord"/> field, media paths reduced to basenames).</item>
-///   <item><c>vocabulary.json</c>, <c>word-replacements.json</c> — the dictionary tables.</item>
+///   <item><c>vocabulary.json</c>, <c>word-replacements.json</c>, <c>snippets.json</c> — the dictionary tables.</item>
 ///   <item><c>README.txt</c> — explains the contents and limitations.</item>
 ///   <item>When <c>includeMedia</c> is set: <c>recordings/</c>, <c>images/</c>, and
 ///     <c>logs/</c> (logs scrubbed via <see cref="LogRedactionEnricher.RedactString"/>).</item>
@@ -119,6 +119,7 @@ public sealed class GdprExportService
             .OrderByDescending(r => r.Timestamp).ToListAsync(ct).ConfigureAwait(false);
         var vocabulary = await db.VocabularyWords.AsNoTracking().ToListAsync(ct).ConfigureAwait(false);
         var replacements = await db.WordReplacements.AsNoTracking().ToListAsync(ct).ConfigureAwait(false);
+        var snippets = await db.Snippets.AsNoTracking().ToListAsync(ct).ConfigureAwait(false);
 
         var jsonOpts = new JsonSerializerOptions { WriteIndented = true, Converters = { new UtcDateTimeConverter() } };
         var skipped = new List<string>();
@@ -131,6 +132,7 @@ public sealed class GdprExportService
         AddTextEntry(zip, "history.json", JsonSerializer.Serialize(records.Select(ToPortable), jsonOpts));
         AddTextEntry(zip, "vocabulary.json", JsonSerializer.Serialize(vocabulary, jsonOpts));
         AddTextEntry(zip, "word-replacements.json", JsonSerializer.Serialize(replacements, jsonOpts));
+        AddTextEntry(zip, "snippets.json", JsonSerializer.Serialize(snippets, jsonOpts));
         AddTextEntry(zip, "README.txt", ReadmeText(includeMedia));
 
         if (includeMedia)
@@ -219,6 +221,7 @@ public sealed class GdprExportService
         ReferenceImageFiles = ReferenceBaseNames(r.ReferenceImagePath),
         r.CaptureDeviceName,
         r.CaptureDeviceTag,
+        r.MadeOnThisPc,
     };
 
     /// <summary>HIS-21: every stored clock is UTC but SQLite returns Kind=Unspecified, so the export writes the Z itself.</summary>
@@ -372,6 +375,7 @@ public sealed class GdprExportService
         "  history.json           Transcription history (complete — every field).\n" +
         "  vocabulary.json        Your custom vocabulary entries.\n" +
         "  word-replacements.json Your word-replacement rules.\n" +
+        "  snippets.json          Your snippets.\n" +
         (includeMedia
             ? "  recordings/            Your saved audio recordings (.wav). A recording without a\n" +
               "                         matching history entry is a failed dictation retained for the\n" +

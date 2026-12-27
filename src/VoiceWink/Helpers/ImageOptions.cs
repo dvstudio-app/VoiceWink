@@ -1183,8 +1183,8 @@ public static class ImageOptions
 
     /// <summary>
     /// IMG-2: normalize a generation's requested options against the resolved model's
-    /// capabilities. THE single normalization site — applied in both
-    /// <c>AIEnhancementService.GenerateImage*</c> paths BEFORE the request log line (so the
+    /// capabilities. THE single normalization site — applied in
+    /// <c>AIEnhancementService.GenerateImageWithModelCoreAsync</c> BEFORE the request log line (so the
     /// log, the provider request, <c>ImageGenerationResult.Effective</c>, the History row,
     /// and the redo re-arm all tell one story) and defensively in
     /// <c>GeminiImageClient</c> (direct-client callers; subsumes the old legacy-2.x
@@ -1212,8 +1212,8 @@ public static class ImageOptions
     /// The shared <c>CustomPrompt</c> is NEVER mutated — callers persist the returned record.
     /// </summary>
     /// <param name="capabilities">
-    /// IMG-5: the model's PUBLISHED capabilities, or null to use the static rules. Both generation
-    /// paths pass the live value, which is what makes this the wire oracle rather than a
+    /// IMG-5: the model's PUBLISHED capabilities, or null to use the static rules. The generation
+    /// path passes the live value, which is what makes this the wire oracle rather than a
     /// dropdown-only fix: every option that reaches a request WITHOUT passing the dialog's
     /// offer-filter — a History redo/Iterate re-arm carrying <c>Previous*</c> tags, a persisted
     /// prompt's saved tags after the per-provider model changed — is normalized against the same

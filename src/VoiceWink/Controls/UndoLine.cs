@@ -61,10 +61,14 @@ internal static class UndoLine
         page.Content = null; // an element has one parent
         page.Content = new Grid { Children = { content, line } };
 
+        void OnChanged() => page.EnqueueWhileLoaded(Detach, Sync);
+        // Never ends the offer: a left-behind page would take the undo away from the live one (HIS-30).
+        void Detach() => offer.Changed -= OnChanged;
+
         // HIS-26: a delete that finished after its page was left opened an offer no page was there to end.
-        page.Loaded += (_, _) => { _ = offer.EndAsync(); offer.Changed += Sync; Sync(); };
+        page.Loaded += (_, _) => { Detach(); _ = offer.EndAsync(); offer.Changed += OnChanged; Sync(); };
         // Leaving the page ends the offer, so nothing done on another page can be undone into.
-        page.Unloaded += (_, _) => { offer.Changed -= Sync; _ = offer.EndAsync(); };
+        page.Unloaded += (_, _) => { Detach(); _ = offer.EndAsync(); };
         page.KeyDown += async (_, e) =>
         {
             // A text box keeps its own Ctrl+Z.

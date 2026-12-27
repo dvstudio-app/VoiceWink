@@ -303,6 +303,7 @@ public static class AppTheme
                 Text = subtitle,
                 FontSize = 14,
                 Foreground = Brush(SubtleText),
+                TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0),
                 HorizontalAlignment = align,
                 TextAlignment = textAlign
@@ -533,6 +534,7 @@ public static class AppTheme
             Text = label,
             FontSize = 12,
             Foreground = Brush(SubtleText),
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 4, 0, 0)
         };
 
@@ -673,12 +675,16 @@ public static class AppTheme
         foreach (var key in Services.Input.HotkeyService.ModifierKeys)
             combo.Items.Add(HotkeyKeyDisplay.ToDisplayToken(key));
 
-        AddHotkeyGroupHeader(combo, "Function Keys");
+        AddHotkeyGroupHeader(combo, "Function keys");
         foreach (var key in Services.Input.HotkeyService.FunctionKeys)
             combo.Items.Add(HotkeyKeyDisplay.ToDisplayToken(key));
 
-        AddHotkeyGroupHeader(combo, "Extra Keys");
+        AddHotkeyGroupHeader(combo, "Extra keys");
         foreach (var key in Services.Input.HotkeyService.ExtraKeys)
+            combo.Items.Add(HotkeyKeyDisplay.ToDisplayToken(key));
+
+        AddHotkeyGroupHeader(combo, "Mouse buttons");
+        foreach (var key in Services.Input.HotkeyService.MouseButtonKeys)
             combo.Items.Add(HotkeyKeyDisplay.ToDisplayToken(key));
 
         if (!includeTypingKeys) return;
@@ -1086,6 +1092,7 @@ public static class AppTheme
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
             Foreground = Brush(TextPrimary),
+            TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(combo, titleBlock); // Narrator reads the title (A11Y-4)
@@ -1120,16 +1127,32 @@ public static class AppTheme
     /// (LegalAcceptanceDialog, WhatsNewDialog, …) must not hand-roll their own ScrollViewer. The
     /// padding lives on a wrapper <see cref="Border"/> so the caller's content element is untouched.
     /// </summary>
-    public static ScrollViewer CreateDialogScroller(UIElement content, double height) => new()
+    public static ScrollViewer CreateDialogScroller(ContentDialog dialog, UIElement content, double height, string name)
     {
-        Height = height,
-        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        Content = new Border
+        var scroller = CreateDialogScroller(content);
+        scroller.Height = height;
+        LetKeyboardScroll(dialog, scroller, name);
+        return scroller;
+    }
+
+    /// <summary>Makes a box of read-only text a Tab stop, so the arrow keys scroll it, and names it for a screen reader (DCT-19).</summary>
+    public static void LetKeyboardScroll(ScrollViewer scroller, string name)
+    {
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(scroller, name);
+        scroller.IsTabStop = true;
+    }
+
+    /// <summary>The same in a dialog, whose first focus goes to the first Tab stop, so the box becomes one only after that move.</summary>
+    public static void LetKeyboardScroll(ContentDialog dialog, ScrollViewer scroller, string name)
+    {
+        dialog.GettingFocus += AfterFirstFocus;
+
+        void AfterFirstFocus(UIElement sender, GettingFocusEventArgs args)
         {
-            Padding = new Thickness(0, 0, DialogScrollbarClearance, 0),
-            Child = content,
-        },
-    };
+            dialog.GettingFocus -= AfterFirstFocus;
+            LetKeyboardScroll(scroller, name);
+        }
+    }
 
     /// <summary>A plain message with one centred Close button (UI-37). Does nothing when the page has no
     /// <see cref="XamlRoot"/> any more (it left while a picker or an import ran) or while another
@@ -1157,15 +1180,22 @@ public static class AppTheme
     /// for text documents that want deterministic sizing. Same scrollbar-clearance
     /// wrapper — callers must not hand-roll ScrollViewers.
     /// </summary>
-    public static ScrollViewer CreateDialogScroller(UIElement content) => new()
+    public static ScrollViewer CreateDialogScroller(UIElement content)
     {
-        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        Content = new Border
+        var scroller = new ScrollViewer
         {
-            Padding = new Thickness(0, 0, DialogScrollbarClearance, 0),
-            Child = content,
-        },
-    };
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = new Border
+            {
+                Padding = new Thickness(0, 0, DialogScrollbarClearance, 0),
+                Child = content,
+            },
+        };
+        // REL-77: a link runs on key up and leaves the key-down unhandled, so the dialog would press its default button too.
+        scroller.KeyDown += (_, e) =>
+            e.Handled |= e.Key == Windows.System.VirtualKey.Enter && e.OriginalSource is Hyperlink;
+        return scroller;
+    }
 
     /// <summary>
     /// Centres the lone command button of a one-button dialog across the whole footer, for
@@ -1423,6 +1453,23 @@ public static class AppTheme
         return button;
     }
 
+    /// <summary>UI-69: an icon or checkbox with its text beside it; the text wraps instead of running off the card.</summary>
+    public static Grid CreateStatusLine(FrameworkElement icon, TextBlock text)
+    {
+        text.TextWrapping = TextWrapping.Wrap;
+        Grid.SetColumn(text, 1);
+        return new Grid
+        {
+            ColumnSpacing = 6,
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = GridLength.Auto },
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }
+            },
+            Children = { icon, text }
+        };
+    }
+
     /// <summary>Blue filled accent button.</summary>
     public static Button CreateAccentButton(string text, RoutedEventHandler? onClick = null)
     {
@@ -1654,6 +1701,41 @@ public static class AppTheme
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(element, label);
     }
 
+    /// <summary>UI-8: the box with an X at its right edge while it holds text; a one-line TextBox has its own.</summary>
+    public static Grid WithClearButton(PasswordBox box, string label)
+    {
+        // Focus first: the button collapses once the box is empty, and focus on it would jump elsewhere.
+        var clear = CreateIconButton("\uE711", label, (_, _) =>
+        {
+            box.Focus(FocusState.Programmatic);
+            box.Password = "";
+        });
+        clear.HorizontalAlignment = HorizontalAlignment.Right;
+        clear.Margin = new Thickness(0, 0, 4, 0);
+
+        void ShowWhenFilled() =>
+            clear.Visibility = box.Password.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        box.PasswordChanged += (_, _) => ShowWhenFilled();
+        ShowWhenFilled();
+
+        void MakeRoom(object sender, RoutedEventArgs e)
+        {
+            box.Loaded -= MakeRoom;
+            box.ApplyTemplate();
+            var padding = box.Padding;
+            box.Padding = new Thickness(padding.Left, padding.Top, padding.Right + clear.Width, padding.Bottom);
+            // The show-password button has its own column; the negative margin moves it into the padding, beside the X.
+            if (FindDescendantByName(box, RevealButtonPartName) is { } reveal)
+                reveal.Margin = new Thickness(-clear.Width, 0, clear.Width, 0);
+        }
+        box.Loaded += MakeRoom;
+
+        return new Grid { HorizontalAlignment = HorizontalAlignment.Left, Children = { box, clear } };
+    }
+
+    /// <summary>The PasswordBox template's show-password button.</summary>
+    internal const string RevealButtonPartName = "RevealButton";
+
     /// <summary>
     /// The glyph-only copy button History's rows and Home's last-transcription card share (moved out
     /// of HistoryPage on 2026-10-14 so the second copy is this one, not a duplicate). A tap copies
@@ -1699,7 +1781,8 @@ public static class AppTheme
             feedbackActive = false;
             icon.Glyph = CopyGlyph;
             icon.Foreground = Brush(SubtleText);
-            ToolTipService.SetToolTip(button, label); // back to the hover label
+            // Back to the hover label, read here because Home changes it with the text it shows (ENH-55).
+            ToolTipService.SetToolTip(button, Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(button));
         };
         return button;
     }
@@ -1753,6 +1836,14 @@ public static class AppTheme
         if (tooltip != null) ToolTipService.SetToolTip(link, tooltip);
         return link;
     }
+
+    /// <summary>SET-6: a dialog's link to a setting; the page opens only once the dialog is gone.</summary>
+    internal static TextBlock CreateSettingLink(ContentDialog dialog, SettingEntry setting)
+        => CreateActionLink("Close and open the setting", () =>
+        {
+            dialog.Closed += (_, _) => App.MainWindowInstance?.NavigateToSetting(setting);
+            dialog.Hide();
+        }, accessibleName: $"Close and open the setting {setting.Label}");
 
     /// <summary>Changes the text of a <see cref="CreateActionLink"/> link and keeps the link.</summary>
     public static void SetActionLinkText(TextBlock link, string text)
@@ -1903,18 +1994,60 @@ public static class AppTheme
             // Low priority, so the first layout pass has placed the target.
             page.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
-                if (page.Content is not ScrollViewer scroller || target() is not { IsLoaded: true } element) return;
-                scroller.UpdateLayout(); // a list the page filled on load has to count
-                var top = element.TransformToVisual(scroller)
-                    .TransformPoint(new global::Windows.Foundation.Point(0, 0)).Y + scroller.VerticalOffset;
-                scroller.ChangeView(null, Math.Max(0, top - PagePadding), null, disableAnimation: true);
-                scroller.UpdateLayout();
+                if (!page.IsLoaded) return;
+                page.UpdateLayout(); // a list the page filled on load has to count, and has a width only then
+                if (target() is not { } element) return; // a control added a moment ago is in the tree, but may not say IsLoaded yet
+                if (page.Content is ScrollViewer scroller) // the Log Viewer's page does not scroll
+                {
+                    var top = element.TransformToVisual(scroller)
+                        .TransformPoint(new global::Windows.Foundation.Point(0, 0)).Y + scroller.VerticalOffset;
+                    scroller.ChangeView(null, Math.Max(0, top - PagePadding), null, disableAnimation: true);
+                    scroller.UpdateLayout();
+                }
                 // One turn later, so a drop-down opens where the scrolled picker is.
                 if (then is not null)
-                    page.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => then());
+                    page.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { if (page.IsLoaded) then(); });
             });
         }
     }
+
+    /// <summary>SET-6: opens a page at one setting and focuses it; a setting the page does not show now leaves it at its top.</summary>
+    internal static void ShowSettingOnLoad(Page page, SettingEntry setting)
+    {
+        Control? control = null;
+        ScrollToOnLoad(page, () =>
+        {
+            control = FindSetting(page, setting) ?? (setting.ShownBy.Length > 0 ? FindSetting(page, setting with { Label = setting.ShownBy }) : null);
+            // The title, where there is one: the switch is centred beside a longer text.
+            return (control is null ? null : Microsoft.UI.Xaml.Automation.AutomationProperties.GetLabeledBy(control) as FrameworkElement ?? control)!;
+        }, () =>
+        {
+            control!.AllowFocusWhenDisabled = true; // a switch that waits for another one is still the setting asked for
+            control.Focus(FocusState.Keyboard); // Keyboard, so the focus frame shows which one
+        });
+    }
+
+    private static Control? FindSetting(DependencyObject root, SettingEntry setting)
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            // No width: it sits in a part of the page that is hidden now.
+            if (child is Control { ActualWidth: > 0 } control && SettingsIndex.Names(setting, SpokenName(control))) return control;
+            if (FindSetting(child, setting) is { } found) return found;
+        }
+        return null;
+    }
+
+    private static string? SpokenName(Control control)
+        => Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(control) is { Length: > 0 } name
+            ? name
+            : (Microsoft.UI.Xaml.Automation.AutomationProperties.GetLabeledBy(control) as TextBlock)?.Text;
+
+    /// <summary>Queues UI work for an element; one that left the tree detaches instead, because WinUI 3 does not always deliver Unloaded (HIS-30).</summary>
+    internal static bool EnqueueWhileLoaded(this FrameworkElement element, Action detach, Action work)
+        => element.DispatcherQueue.TryEnqueue(() => { if (element.IsLoaded) work(); else detach(); });
 
     /// <summary>Focuses a picker and opens its list.</summary>
     internal static void OpenPicker(ComboBox combo)

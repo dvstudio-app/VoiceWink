@@ -75,12 +75,14 @@ public sealed class LogViewerPage : Page
 
         Loaded += (_, _) => RefreshView();
 
-        Unloaded += (_, _) =>
-        {
-            _tailTimer.Stop();
-            _searchDebounce.Stop();
-            _searchCts?.Cancel();
-        };
+        Unloaded += (_, _) => Detach();
+    }
+
+    private void Detach()
+    {
+        _tailTimer.Stop();
+        _searchDebounce.Stop();
+        _searchCts?.Cancel();
     }
 
     private void BuildUI()
@@ -114,7 +116,7 @@ public sealed class LogViewerPage : Page
             });
 
         // Clear button — deletes log files and reinitializes Serilog
-        var clearBtn = AppTheme.CreateSecondaryButton("Clear Logs", (_, _) =>
+        var clearBtn = AppTheme.CreateSecondaryButton(LogClear.ButtonText, (_, _) =>
         {
             try
             {
@@ -175,7 +177,7 @@ public sealed class LogViewerPage : Page
         buttonRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         buttonRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         buttonRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        ToolTipService.SetToolTip(clearBtn, "Deletes every log file, prompt logs included");
+        ToolTipService.SetToolTip(clearBtn, LogClear.ButtonTooltip);
         foreach (var (btn, col) in new[] { (clearBtn, 0), (logsFolderBtn, 1), (reportBtn, 2) })
         {
             btn.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -237,6 +239,7 @@ public sealed class LogViewerPage : Page
             BorderBrush = AppTheme.Brush(AppTheme.CardBorderColor),
             BorderThickness = new Thickness(1),
         };
+        AppTheme.LetKeyboardScroll(_scrollViewer, "Log");
 
         // Only the two toggles that change how this VIEW behaves stay here (owner, 2026-08-04).
         // The three REL-17/REL-21 consent toggles moved to Settings -> Diagnostics; with two
@@ -279,7 +282,7 @@ public sealed class LogViewerPage : Page
         }
 
         // Find the most recently modified log file
-        _currentLogPath = Directory.GetFiles(logDir, "voicewink-*.log")
+        _currentLogPath = Directory.GetFiles(logDir, LogSearch.FilePattern)
             .OrderByDescending(File.GetLastWriteTimeUtc)
             .FirstOrDefault();
     }
@@ -318,6 +321,7 @@ public sealed class LogViewerPage : Page
 
     private void OnTailTick(object? sender, object e)
     {
+        if (!IsLoaded) { Detach(); return; } // Unloaded is not always delivered (HIS-30)
         try
         {
             if (_currentLogPath == null || !File.Exists(_currentLogPath))
@@ -338,53 +342,65 @@ public sealed class LogViewerPage : Page
                 return;
             }
 
-            using var fs = new FileStream(_currentLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            if (fs.Length < _lastPosition)
-            {
-                // File was truncated/rotated
-                _lastPosition = 0;
-                if (_query == null)
-                    _logBlock.Blocks.Clear();
-            }
+            // Asked before the read: once a next file exists this one is finished, so the read gets its last lines (REL-72).
+            var next = LogSearch.NextLogFile(_currentLogPath);
+            ReadNewLines(_currentLogPath);
+            if (next == null) return;
 
-            if (fs.Length == _lastPosition) return;
-
-            fs.Seek(_lastPosition, SeekOrigin.Begin);
-            IReadOnlyList<string> lines;
-            if (_query != null)
-            {
-                var complete = new List<string>();
-                _lastPosition = LogSearch.ReadCompleteLines(fs, complete.Add, CancellationToken.None);
-                lines = complete;
-            }
-            else
-            {
-                using var reader = new StreamReader(fs);
-                var newContent = reader.ReadToEnd();
-                _lastPosition = fs.Position;
-                lines = newContent.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            }
-            var matched = 0;
-            foreach (var raw in lines)
-            {
-                var line = raw.TrimEnd('\r');
-                if (_query != null && !LogSearch.Matches(line, _query))
-                    continue;
-                AppendLogLine(line);
-                matched++;
-            }
-            if (_query != null)
-            {
-                if (matched == 0)
-                    return;
-                _searchTotal += matched;
-                ShowSearchSummary();
-            }
-
-            if (_autoScroll)
-                ScrollToBottom();
+            // What is shown stays; the next tick adds the new file's lines below it.
+            _currentLogPath = next;
+            _lastPosition = 0;
         }
         catch { /* file locked or error — retry next tick */ }
+    }
+
+    private void ReadNewLines(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (fs.Length < _lastPosition)
+        {
+            // File was truncated/rotated
+            _lastPosition = 0;
+            if (_query == null)
+                _logBlock.Blocks.Clear();
+        }
+
+        if (fs.Length == _lastPosition) return;
+
+        fs.Seek(_lastPosition, SeekOrigin.Begin);
+        IReadOnlyList<string> lines;
+        if (_query != null)
+        {
+            var complete = new List<string>();
+            _lastPosition = LogSearch.ReadCompleteLines(fs, complete.Add, CancellationToken.None);
+            lines = complete;
+        }
+        else
+        {
+            using var reader = new StreamReader(fs);
+            var newContent = reader.ReadToEnd();
+            _lastPosition = fs.Position;
+            lines = newContent.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        }
+        var matched = 0;
+        foreach (var raw in lines)
+        {
+            var line = raw.TrimEnd('\r');
+            if (_query != null && !LogSearch.Matches(line, _query))
+                continue;
+            AppendLogLine(line);
+            matched++;
+        }
+        if (_query != null)
+        {
+            if (matched == 0)
+                return;
+            _searchTotal += matched;
+            ShowSearchSummary();
+        }
+
+        if (_autoScroll)
+            ScrollToBottom();
     }
 
     private void AppendLogLine(string line)

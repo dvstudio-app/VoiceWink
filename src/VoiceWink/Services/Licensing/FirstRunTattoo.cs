@@ -28,10 +28,10 @@ namespace VoiceWink.Services.Licensing;
 /// is device state that licensing never writes (the owner's VoiceInk rule, 2026-09-06): the grace
 /// key left <c>LicenseStateStringKeys</c>, the activation persist block and
 /// <c>ClearLocalLicenseState</c>, so there is nothing a re-seed could resurrect. Activate on day 2,
-/// deactivate on day 3 ⇒ the remaining days. <see cref="ClearAll"/> remains for support recovery.</item>
+/// deactivate on day 3 ⇒ the remaining days. Support recovery is manual (see <see cref="Merge"/>).</item>
 /// <item><b>Erasure.</b> Settled by the owner (addendum A23, 2026-08-23): the tattoo survives an
-/// uninstall AND a GDPR erasure, no disclosure sentence is added, and <see cref="ClearAll"/> is never
-/// called from the erase path — the value is application state identifying nobody.</item>
+/// uninstall AND a GDPR erasure, no disclosure sentence is added, and the erase path never removes
+/// it — the value is application state identifying nobody.</item>
 /// </list>
 ///
 /// <para><b>Storage.</b> ONE store primitive lives here — the registry value
@@ -116,11 +116,8 @@ internal static class FirstRunTattoo
     /// right place for a <c>now</c>-relative fence here.</para>
     /// <para>So the forward-clock-fault cost stands as the ACCEPTED residual it always was, and the
     /// trade is the right way round: a rare, accidental multi-day forward RTC fault costs a user
-    /// their tryout (fail-CLOSED; the support recovery clears BOTH legs with the app closed —
-    /// <see cref="ClearAll"/> for the registry store plus the two settings keys, because
-    /// <see cref="ClearAll"/> alone leaves the settings leg, which re-seeds the durable store at the
-    /// next launch), where the fence would have cost a licence to anyone willing to change their
-    /// clock.</para>
+    /// their tryout (fail-CLOSED; support recovers it by hand, docs/runbooks/support-licensing.md §9),
+    /// where the fence would have cost a licence to anyone willing to change their clock.</para>
     /// <para>Returns null when no store yields a reading, which is the ordinary first-ever-launch case
     /// AND the undecryptable case. Callers must treat them identically.</para>
     /// <para><b>The <c>now</c> clamp is a READ-TIME view and must never be persisted</b> (PR A
@@ -133,26 +130,10 @@ internal static class FirstRunTattoo
     /// for any caller that wants the view in one call.</para>
     /// </summary>
     internal static Reading? Merge(IEnumerable<Reading?> readings, DateTimeOffset now)
-    {
-        DateTimeOffset? earliest = null, latest = null;
-        foreach (var r in readings)
-        {
-            if (r is not { } v) continue;
-            if (earliest is null || v.FirstRun < earliest) earliest = v.FirstRun;
-            if (latest is null || v.LastSeen > latest) latest = v.LastSeen;
-        }
-        if (earliest is null) return null;
-
-        // A first run cannot be in the future.
-        var first = earliest.Value > now ? now : earliest.Value;
-
-        // A last-seen EARLIER than the first-run is incoherent (hand-edited or a partial write);
-        // clamp rather than reject, so one corrupt store cannot discard a valid first-run. Note this
-        // clamp is NOT now-relative -- it compares two stored values against each other, which is
-        // why it is safe where the reverted last-seen fence was not.
-        var seen = latest is { } l && l > first ? l : first;
-        return new Reading(first, seen);
-    }
+        => Extremes(readings) is { } e
+            // Clamped before Coherent, so a first-run in the future never lifts last-seen past now (LIC-39).
+            ? Coherent(e.FirstRun > now ? e with { FirstRun = now } : e)
+            : null;
 
     /// <summary>
     /// The STORED merge — earliest first-run wins, latest last-seen wins, a last-seen earlier than
@@ -161,19 +142,25 @@ internal static class FirstRunTattoo
     /// exactly what they held. The read-time clamps live in <see cref="Elapsed"/>.
     /// </summary>
     internal static Reading? MergeStored(IEnumerable<Reading?> readings)
+        => Extremes(readings) is { } e ? Coherent(e) : null;
+
+    /// <summary>Earliest first-run and latest last-seen over the stores that have a reading; null when none has.</summary>
+    private static Reading? Extremes(IEnumerable<Reading?> readings)
     {
-        DateTimeOffset? earliest = null, latest = null;
+        Reading? merged = null;
         foreach (var r in readings)
         {
             if (r is not { } v) continue;
-            if (earliest is null || v.FirstRun < earliest) earliest = v.FirstRun;
-            if (latest is null || v.LastSeen > latest) latest = v.LastSeen;
+            merged = merged is not { } m ? v : new Reading(
+                v.FirstRun < m.FirstRun ? v.FirstRun : m.FirstRun,
+                v.LastSeen > m.LastSeen ? v.LastSeen : m.LastSeen);
         }
-        if (earliest is null) return null;
-        var first = earliest.Value;
-        var seen = latest is { } l && l > first ? l : first;
-        return new Reading(first, seen);
+        return merged;
     }
+
+    /// <summary>Raises a last-seen before the first-run up to it, so one corrupt store cannot discard a valid first-run; compares only the reading's own two values.</summary>
+    private static Reading Coherent(Reading r)
+        => r.LastSeen > r.FirstRun ? r : r with { LastSeen = r.FirstRun };
 
     /// <summary>
     /// How much of the window has elapsed at <paramref name="now"/>, over the READ-TIME view of a
@@ -195,10 +182,9 @@ internal static class FirstRunTattoo
     /// <para><b>The failure this buys, stated rather than discovered later:</b> a FORWARD clock fault
     /// larger than the window, while the app is running, stamps last-seen far in the future and
     /// permanently burns an honest user's tryout even after the clock is corrected. Accepted because
-    /// multi-day forward RTC faults are rare, the window is short, and support recovery is "clear
-    /// every trial store, app closed" (the registry store via <see cref="ClearAll"/> AND the two
-    /// settings keys). The alternative — trusting a backward jump — hands the window to anyone who
-    /// changes their clock, which is the gesture this card exists to close.</para>
+    /// multi-day forward RTC faults are rare, the window is short, and support can recover the trial by
+    /// hand (docs/runbooks/support-licensing.md §9). The alternative — trusting a backward jump — hands
+    /// the window to anyone who changes their clock, which is the gesture this card exists to close.</para>
     /// </summary>
     internal static DateTimeOffset EffectiveNow(DateTimeOffset now, DateTimeOffset lastSeen)
         => now > lastSeen ? now : lastSeen;
@@ -299,32 +285,6 @@ internal static class FirstRunTattoo
         {
             Logger.Debug("First-run tattoo registry write failed ({ExType})", ex.GetType().Name);
             return false;
-        }
-    }
-
-    /// <summary>
-    /// Remove the one store this type owns — the registry value. Fail-soft and idempotent.
-    /// <para>Support recovery ONLY (a clock fault that burned an honest user's trial — the accepted
-    /// residual of the clock guard). Neither of the two callers once imagined for it exists:
-    /// activation and deactivation never touch a live trial since LIC-21 PR A, and the erasure path
-    /// never clears the tattoo by owner decision (A23). Deliberately does NOT remove the settings
-    /// keys — those belong to <see cref="TrialWindow"/> — so on its own this does NOT recover a
-    /// trial: the settings leg re-seeds the durable store at the next launch. A recovery clears
-    /// BOTH legs (this, plus <c>licenseFirstRunGraceStartedUtc</c> and
-    /// <c>licenseFirstRunGraceLastSeenUtc</c> in <c>settings.json</c>, or the whole data folder)
-    /// with the app CLOSED, because a running instance re-persists its in-memory snapshot at the
-    /// next hourly write. No code path calls this today; it is a documented manual procedure.</para>
-    /// </summary>
-    internal static void ClearAll()
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(RegistryKeyPath, writable: true);
-            key?.DeleteValue(RegistryValueName, throwOnMissingValue: false);
-        }
-        catch (Exception ex)
-        {
-            Logger.Warning(ex, "First-run tattoo registry clear failed ({ExType})", ex.GetType().Name);
         }
     }
 }

@@ -40,14 +40,16 @@ public sealed class AppModePage : Page
 
         Loaded += (_, _) =>
         {
-            _manager.RuleApplied -= OnRuleApplied;
+            Detach();
             _manager.RuleApplied += OnRuleApplied;
             foreach (var id in _lastAppliedLines.Keys) ShowLastApplied(id);
         };
-        Unloaded += (_, _) => _manager.RuleApplied -= OnRuleApplied;
+        Unloaded += (_, _) => Detach();
     }
 
-    private void OnRuleApplied(string ruleId) => DispatcherQueue.TryEnqueue(() => ShowLastApplied(ruleId));
+    private void Detach() => _manager.RuleApplied -= OnRuleApplied;
+
+    private void OnRuleApplied(string ruleId) => this.EnqueueWhileLoaded(Detach, () => ShowLastApplied(ruleId));
 
     private void ShowLastApplied(string ruleId)
     {
@@ -63,7 +65,7 @@ public sealed class AppModePage : Page
             "App Mode",
             "Create per-app configurations that auto-activate based on the focused window.");
 
-        var addButton = AppTheme.CreateAccentButton("+ Add Configuration", (_, _) =>
+        var addButton = AppTheme.CreateAccentButton("+ Add configuration", (_, _) =>
         {
             // Open the editor on a fresh (not-yet-persisted) config — mirrors the Enhancement
             // page's "+ Add Prompt". The config is added to the manager ONLY on a valid Save
@@ -74,7 +76,7 @@ public sealed class AppModePage : Page
         });
         addButton.HorizontalAlignment = HorizontalAlignment.Left;
 
-        var templateBtn = AppTheme.CreateSecondaryButton("Add from Template", (_, _) =>
+        var templateBtn = AppTheme.CreateSecondaryButton("Add from template", (_, _) =>
         {
             ShowTemplateDialog();
         });
@@ -174,7 +176,8 @@ public sealed class AppModePage : Page
             Text = config.Name,
             FontSize = 15,
             FontWeight = Microsoft.UI.Text.FontWeights.Bold,
-            Foreground = AppTheme.Brush(AppTheme.TextPrimary)
+            Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+            TextWrapping = TextWrapping.Wrap
         };
 
         // ── Process pattern pills ── wrap so many or long patterns never run past a narrow card (UI-48).
@@ -214,12 +217,14 @@ public sealed class AppModePage : Page
             var langDisplay = ModelManagementViewModel.GetLanguageDisplayName(config.LanguageOverride);
             overridePanel.Children.Add(CreateOverrideText($"Language: {langDisplay}"));
         }
-        if (!string.IsNullOrEmpty(config.LinkedEnhancementId))
+        if (config.NoEnhancement)
+            overridePanel.Children.Add(CreateOverrideText("No enhancement"));
+        else if (!string.IsNullOrEmpty(config.LinkedEnhancementId))
         {
-            var promptTitle = _enhancement.GetPrompts()
-                .FirstOrDefault(p => p.Id == config.LinkedEnhancementId)?.Title;
-            if (promptTitle != null)
-                overridePanel.Children.Add(CreateOverrideText($"Enhancement: {promptTitle}"));
+            var linked = _enhancement.GetPrompts()
+                .FirstOrDefault(p => p.Id == config.LinkedEnhancementId);
+            if (linked != null)
+                overridePanel.Children.Add(CreateOverrideText($"Enhancement: {TitleOf(linked)}"));
             else
                 overridePanel.Children.Add(CreateOverrideText("Enhancement: (deleted)",
                     AppTheme.WarningText));
@@ -270,18 +275,13 @@ public sealed class AppModePage : Page
             : "Applies these settings in the apps listed here");
         buttonsRow.Children.Add(activateBtn);
 
-        var configId = config.Id;
         var editBtn = AppTheme.CreateSecondaryButton("Edit", (_, _) =>
         {
             ShowEditConfigDialog(config);
         });
         buttonsRow.Children.Add(editBtn);
 
-        var deleteBtn = AppTheme.CreateDangerButton("Delete", (_, _) =>
-        {
-            _manager.DeleteConfig(configId);
-            RefreshList();
-        });
+        var deleteBtn = AppTheme.CreateDangerButton("Delete", (_, _) => ConfirmDelete(config));
         buttonsRow.Children.Add(deleteBtn);
 
         // ── Assemble card ──
@@ -306,6 +306,23 @@ public sealed class AppModePage : Page
         }
 
         return AppTheme.CreateCard(innerPanel);
+    }
+
+    private async void ConfirmDelete(AppModeConfig config)
+    {
+        try
+        {
+            var dialog = AppDialog.Confirm(
+                string.IsNullOrWhiteSpace(config.Name) ? "Delete this configuration?" : $"Delete \"{config.Name}\"?",
+                "This can't be undone.", "Delete", destructive: true, this.XamlRoot);
+            if (await DialogLease.MainWindow.ShowAsync(dialog, "Delete app mode") != ContentDialogResult.Primary) return;
+            _manager.DeleteConfig(config.Id);
+            RefreshList();
+        }
+        catch (Exception ex)
+        {
+            Logger.Error(ex, "ConfirmDelete failed");
+        }
     }
 
     // ────────────────────────────────────────────────────────────────
@@ -518,13 +535,18 @@ public sealed class AppModePage : Page
             };
             AppTheme.AllowParentScroll(enhancementCombo);
 
-            enhancementCombo.Items.Add(new ComboBoxItem { Content = "None", Tag = "" });
-            var prompts = _enhancement.GetPrompts();
-            foreach (var p in prompts)
-                enhancementCombo.Items.Add(new ComboBoxItem { Content = p.Title, Tag = p.Id });
+            enhancementCombo.Items.Add(new ComboBoxItem { Content = "Use default", Tag = "" });
+            var noEnhancementItem = new ComboBoxItem { Content = "No enhancement" };
+            enhancementCombo.Items.Add(noEnhancementItem);
+            // IMG-43: a hidden enhancement this rule already names stays listed, or saving would drop the link.
+            var usable = _enhancement.GetUsablePrompts();
+            foreach (var p in _enhancement.GetPrompts().Where(p => usable.Contains(p) || p.Id == config.LinkedEnhancementId))
+                enhancementCombo.Items.Add(new ComboBoxItem { Content = TitleOf(p), Tag = p.Id });
 
             enhancementCombo.SelectedIndex = 0;
-            if (!string.IsNullOrEmpty(config.LinkedEnhancementId))
+            if (config.NoEnhancement)
+                enhancementCombo.SelectedItem = noEnhancementItem;
+            else if (!string.IsNullOrEmpty(config.LinkedEnhancementId))
             {
                 foreach (ComboBoxItem item in enhancementCombo.Items)
                 {
@@ -536,7 +558,8 @@ public sealed class AppModePage : Page
                 }
             }
 
-            var enhancementHint = AppDialog.Hint("When this config activates, the selected enhancement runs automatically (even if enhancement is globally disabled).");
+            var enhancementHint = AppDialog.Hint("\"Use default\" follows the AI Enhancement page. A selected enhancement runs even while AI enhancement is off. \"No enhancement\" also ignores trigger words"
+                + (_enhancement.ImageGenerationOn ? ", except for images." : "."));
 
             AppDialog.SetContent(dialog, new StackPanel
             {
@@ -594,6 +617,7 @@ public sealed class AppModePage : Page
                     ? langTag : null;
 
                 // Enhancement override
+                config.NoEnhancement = ReferenceEquals(enhancementCombo.SelectedItem, noEnhancementItem);
                 config.LinkedEnhancementId = enhancementCombo.SelectedItem is ComboBoxItem enhItem
                     && enhItem.Tag is string enhTag && !string.IsNullOrEmpty(enhTag)
                     ? enhTag : null;
@@ -760,6 +784,7 @@ public sealed class AppModePage : Page
             Child = new TextBlock
             {
                 Text = pattern,
+                TextWrapping = TextWrapping.Wrap,
                 FontSize = 12,
                 Foreground = AppTheme.Brush(AppTheme.AccentBlueText),
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
@@ -778,12 +803,17 @@ public sealed class AppModePage : Page
             Child = new TextBlock
             {
                 Text = text,
+                TextWrapping = TextWrapping.Wrap,
                 FontSize = 12,
                 Foreground = AppTheme.Brush(AppTheme.WarningText),
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
             }
         };
     }
+
+    /// <summary>IMG-43: a rule on a hidden image enhancement acts as "Use default", so its name says why.</summary>
+    private string TitleOf(CustomPrompt prompt) =>
+        prompt.IsImageGeneration && !_enhancement.ImageGenerationOn ? $"{prompt.Title} (image generation is off)" : prompt.Title;
 
     private static TextBlock CreateOverrideText(string text, Windows.UI.Color? color = null) => new()
     {

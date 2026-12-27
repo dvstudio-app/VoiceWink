@@ -135,7 +135,7 @@ internal static class AppDialog
     internal static void ApplyStandard(ContentDialog dialog, FrameworkElement content, double height)
     {
         content.Width = ContentWidth;
-        dialog.Content = AppTheme.CreateDialogScroller(content, height);
+        dialog.Content = AppTheme.CreateDialogScroller(dialog, content, height, (string)dialog.Title);
         ApplyStandard(dialog);
     }
 
@@ -211,6 +211,16 @@ internal static class AppDialog
     /// <summary>Body text: 13 px, primary colour.</summary>
     internal static TextBlock Body(string text) => Text(text, BodyFontSize, AppTheme.TextPrimary);
 
+    /// <summary>Selectable text that scrolls inside its own box, by keyboard too, so a long one leaves the rest of the dialog in view.</summary>
+    internal static ScrollViewer ScrollingText(ContentDialog dialog, TextBlock text, string name)
+    {
+        text.IsTextSelectionEnabled = true;
+        var scroller = AppTheme.CreateDialogScroller(text);
+        scroller.MaxHeight = 140;
+        AppTheme.LetKeyboardScroll(dialog, scroller, name);
+        return scroller;
+    }
+
     /// <summary>A note under the content: 12 px, the contrast-checked grey.</summary>
     internal static TextBlock Note(string text) => Text(text, NoteFontSize, AppTheme.SubtleText);
 
@@ -218,6 +228,13 @@ internal static class AppDialog
     internal static void AnnounceLiveRegion(TextBlock target) =>
         (FrameworkElementAutomationPeer.FromElement(target) ?? FrameworkElementAutomationPeer.CreatePeerForElement(target))
             ?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+
+    /// <summary>Scrolls a dialog to an element that was just shown or changed; it is measured first, because WinUI scrolls to the size it already has (REL-80).</summary>
+    internal static void ScrollTo(UIElement target)
+    {
+        target.UpdateLayout();
+        target.StartBringIntoView();
+    }
 
     private static ScrollViewer Wrap(FrameworkElement content)
     {

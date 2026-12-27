@@ -7,22 +7,19 @@ namespace VoiceWink.Services.Maintenance;
 /// Central "is it safe to do something destructive right now?" gate.
 ///
 /// <para>Used by maintenance operations that interrupt the running app
-/// — currently planned consumers are:</para>
+/// or need it idle:</para>
 /// <list type="bullet">
-///   <item><c>IUpdateService.ApplyAndRestartAsync</c> (UPD-1 follow-up;
-///     blocks while a recording / transcription / paste-restore / model
-///     download is in flight so the updater can't yank the binary out
-///     from under live work).</item>
-///   <item>The Reset-all-data Settings button (INS-1 follow-up; same
-///     concern — don't wipe the SQLite DB while a transcription is
-///     writing to it).</item>
+///   <item><c>UpdateService</c>: the updater must not replace the binary under live work.</item>
+///   <item><c>DataErasureService</c>: erasing must not run while a job still writes data.</item>
+///   <item><c>AppRestartService</c>: a requested restart must not cut off live work.</item>
+///   <item><c>SpeechSpeedCheck</c>: the measurement waits until the app is idle.</item>
 /// </list>
 ///
 /// <para><b>Design.</b> The gate is a pull-model aggregator. Subsystems
 /// that have transient "I'm busy" state (the recorder, the audio-file
 /// transcribe pipeline, the model-download manager, the paste-restore
-/// helper, etc.) implement <see cref="IMaintenanceStatusSource"/> and
-/// register with the gate at construction time. The gate iterates its
+/// helper, the image job) each have a source that
+/// <see cref="MaintenanceSourcesWiring"/> registers at startup. The gate iterates its
 /// registered sources whenever <see cref="Check"/> is called and returns
 /// a <see cref="MaintenanceStatus"/> snapshot summarising which sources,
 /// if any, are currently blocking.</para>
@@ -134,22 +131,7 @@ public interface IMaintenanceGate
 
 /// <summary>
 /// One subsystem's contribution to the <see cref="IMaintenanceGate"/>'s
-/// aggregate view. Implementations are typically thin: a `bool` field on the
-/// subsystem becomes the implementation's <see cref="IsBlocking"/> return
-/// value, optionally annotated with a human-readable detail string.
-///
-/// <para>Examples (planned):</para>
-/// <list type="bullet">
-///   <item><c>RecorderMaintenanceSource</c> — blocking while
-///     <c>MainViewModel.RecordingState</c> is not <c>Idle</c>.</item>
-///   <item><c>AudioTranscribeMaintenanceSource</c> — blocking while the
-///     <c>AudioTranscribePage</c> batch transcription is in flight (per
-///     the Codex round-2 override item that explicitly called this out).</item>
-///   <item><c>ModelDownloadMaintenanceSource</c> — blocking while
-///     <c>ModelDownloadManager</c> reports an active download.</item>
-///   <item><c>PasteRestoreMaintenanceSource</c> — blocking while
-///     <c>ClipboardService</c> has a pending clipboard restore queued.</item>
-/// </list>
+/// aggregate view. The app's sources are listed in <see cref="MaintenanceSourcesWiring"/>.
 /// </summary>
 public interface IMaintenanceStatusSource
 {

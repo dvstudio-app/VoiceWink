@@ -60,6 +60,7 @@ internal sealed class SpeechSpeedCheck
     private readonly Func<LocalComputeSnapshot> _snapshot;
     private readonly IMaintenanceGate _gate;
     private readonly Func<LocalRuntimeKind, bool> _selfTestRunning;
+    private static readonly string AnyWhisperModel = PredefinedModels.Models.First(m => m.Runtime == LocalRuntimeKind.Whisper).Name; // one service runs them all
     private readonly Func<float[]?> _clip;
     private readonly object _lock = new();
     private string? _pending;
@@ -188,7 +189,9 @@ internal sealed class SpeechSpeedCheck
             if (_store.MeasuredMs(model, Compute(runtime)) is not null) return;
 
             var waited = TimeSpan.Zero;
-            while (!(_gate.Check().CanProceed && !_selfTestRunning(runtime)))
+            // TRN-130: a cancelled Whisper decode can still run while the app is idle, and it slows a check of either engine.
+            while (!(_gate.Check().CanProceed && !_selfTestRunning(runtime)
+                && _serviceFor(AnyWhisperModel) is not WhisperTranscriptionService { HasHeldDecode: true }))
             {
                 if (waited >= IdleBudget)
                 {

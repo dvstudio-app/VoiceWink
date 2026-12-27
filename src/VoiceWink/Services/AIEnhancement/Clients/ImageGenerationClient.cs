@@ -367,7 +367,7 @@ public sealed class ImageGenerationClient
 
         // IMG-7: written as UTF-8 DIRECTLY. The old path built base64 as a UTF-16 string, then the
         // data URL as another, then the whole JSON as a third, then converted to UTF-8 — measured at
-        // 15.2x (now 5.0x) the input bytes (tools/reference-payload-memory/). Utf8JsonWriter keeps the
+        // 15.2x (now 2.3x) the input bytes (tools/reference-payload-memory/). Utf8JsonWriter keeps the
         // structure and the escaping of ordinary strings; only the data-URL token is raw-emitted,
         // which is safe because base64's alphabet and the whitelisted mime types contain nothing
         // JSON escaping exists for. Property ORDER below is deliberately the old dictionary

@@ -105,7 +105,7 @@ public sealed class LegalAcceptanceDialog : ContentDialog
             termsPanel.Children.Insert(0, AppTheme.CreateCard(changes, 16));
         }
 
-        panel.Children.Add(AppTheme.CreateDialogScroller(termsPanel, 360));
+        panel.Children.Add(AppTheme.CreateDialogScroller(this, termsPanel, 360, "EULA and Privacy Policy"));
         panel.Children.Add(_agreeCheckbox);
         panel.Children.Add(_errorText);
         return panel;
@@ -181,7 +181,7 @@ public sealed class LegalBundleCorruptedDialog : ContentDialog
         PrimaryButtonText = "Exit and reinstall";
         DefaultButton = ContentDialogButton.Primary;
 
-        var note = AppDialog.Note("Your settings, history, and licence are preserved across reinstalls.");
+        var note = AppDialog.Note("Your settings, history, and license are preserved across reinstalls.");
         note.Margin = new Thickness(0, 8, 0, 0);
         // UI-43: the shared width, scroller and blue button; the one button centred.
         AppDialog.ApplyStandard(this, new StackPanel
@@ -189,7 +189,7 @@ public sealed class LegalBundleCorruptedDialog : ContentDialog
             Spacing = 8,
             Children =
             {
-                AppDialog.Body("We can't display VoiceWink's End User Licence Agreement and Privacy Policy from this build. " +
+                AppDialog.Body("We can't display VoiceWink's End User License Agreement and Privacy Policy from this build. " +
                                "Please reinstall the latest version of VoiceWink to repair the bundle."),
                 note,
             },

@@ -24,11 +24,9 @@ namespace VoiceWink.Helpers;
 /// nothing.</para>
 ///
 /// <para><b>APPLY THIS ONLY TO TRANSCRIBER OUTPUT AND THE MACHINE-OWNED STAGES THAT FOLLOW IT.</b>
-/// The three production callers, all on that side of the line: <c>MainViewModel</c> on the RAW
-/// transcript before anything touches it, <c>TextPipelineRunner</c> after the
-/// filter/filler/formatter stages and before <c>WordReplacementService</c>, and the equivalent
-/// point in <c>AudioTranscribePage</c> (which re-implements those stages inline rather than
-/// calling the runner — a pre-existing divergence).</para>
+/// The two pipeline callers, both on that side of the line: <c>MainViewModel</c> on the RAW
+/// transcript before anything touches it, and <c>TextPipelineRunner</c> after the
+/// filter/filler/formatter stages and before <c>WordReplacementService</c>.</para>
 ///
 /// <para><b>Two places it must NOT run, each for its own reason.</b></para>
 ///
@@ -98,7 +96,7 @@ internal static class TranscriptContent
     /// because they render as nothing — a zero-width space is not whitespace to
     /// <c>Rune.IsWhiteSpace</c> (it is <c>Cf</c>), so without this a string of invisibles would
     /// count as content.</summary>
-    private static bool IsContentless(global::System.Text.Rune rune)
+    internal static bool IsContentless(global::System.Text.Rune rune)
     {
         if (global::System.Text.Rune.IsWhiteSpace(rune)) return true;
 

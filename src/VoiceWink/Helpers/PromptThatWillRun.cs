@@ -28,7 +28,7 @@ internal static class PromptThatWillRun
     /// <summary>The route read from the app's own state; the one reader setup, Express and the adopter share.</summary>
     /// <param name="viewModelIsEnabled">The AI page view model's cached switch, not the stored one: setup writes the stored switch directly.</param>
     internal static PromptRoute Route(AIEnhancementService enhancement, Services.System.SettingsService settings, bool viewModelIsEnabled)
-        => Route(enhancement.GetActivePrompt(), enhancement.GetPrompts(),
+        => Route(enhancement.GetActivePrompt(), enhancement.GetUsablePrompts(),
             settings.GetString(AppDefaults.LastActivePromptId, ""), viewModelIsEnabled);
 
     /// <summary>The route of <see cref="Resolve"/>'s prompt; no prompt reads as a text prompt with no overrides.</summary>

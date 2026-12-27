@@ -65,15 +65,6 @@ public interface ITranscriptionService
     HintTransportKind HintTransport => HintTransportKind.None;
 
     /// <summary>
-    /// The ACTUAL model identity behind a <see cref="HintTransportKind.GenerativePrompt"/>
-    /// transport (loaded ggml path for local Whisper, model id for Groq), used to pick
-    /// the tokenizer vocabulary for the hint budget (Codex round 5: deriving it from
-    /// the settings string could diverge from what's really loaded — e.g. the
-    /// missing-model fallback load). Null for non-generative transports.
-    /// </summary>
-    string? GenerativeModelId => null;
-
-    /// <summary>
     /// Transcribe a WAV file. <paramref name="hints"/> carries the Dictionary
     /// vocabulary as STRUCTURED terms (PRM-3) — each implementation composes its own
     /// provider-correct format (Deepgram keyterm/keywords query params, ElevenLabs

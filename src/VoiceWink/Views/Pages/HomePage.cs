@@ -41,6 +41,12 @@ public sealed class HomePage : Page
     private readonly Button _copyButton;
     private readonly Button _correctButton;
     private string? _selectedText;
+    // ENH-55: what the card shows, which is not always the last transcription.
+    private string _cardText = "";
+    private readonly TextBlock _changesLine;
+    private readonly TextBlock _originalLink;
+    private readonly TextBlock _withoutAiLink;
+    private readonly StackPanel _changes;
     private readonly PropertyChangedEventHandler _vmPropertyChanged;
     private bool _vmAttached;
     // REL-68: the three facts about the last take, and what can be done while it is unresolved.
@@ -50,12 +56,13 @@ public sealed class HomePage : Page
     /// <summary>What the last-transcription card says before anything is dictated. It names no way
     /// to record: the hotkey line under the mic is that.</summary>
     internal const string NoTranscriptionText = "No transcriptions yet.";
+    private const string ShowFinalText = "Show final text";
 
     /// <summary>The hotkey line: "Press", the hotkey in bold, "in any app to dictate" (owner's
     /// wording); the detail is its tooltip.</summary>
     internal const string HotkeyLead = "Press";
     internal const string HotkeyTail = "in any app to dictate";
-    internal const string HotkeyLineTooltip = "Text appears at your cursor. Hold to talk, or tap to start and stop. Click the hotkey to change it.";
+    internal const string HotkeyLineTooltip = "Text appears at your cursor. Hold to talk, or tap to start and stop. To cancel a recording, press Esc twice, or once while holding. Click the hotkey to change it.";
 
     // LNC-11: the free-trial line under the title. Resolved by HomeTrialLine from three reads of
     // the licence state (no licensing write; the trial window's last-seen advances as on every
@@ -87,12 +94,13 @@ public sealed class HomePage : Page
     private static readonly TimeSpan StoreRatingHiddenPoll = TimeSpan.FromSeconds(15);
 
     // The time saved (owner, 2026-10-14: a constant reminder of the app's value): a pill under the
-    // title in the app's badge style — clock, the figure, "saved with VoiceWink", a chevron — that
+    // title in the app's badge style — clock, the figure, "saved with VoiceWink (estimate)", a chevron — that
     // opens Metrics. The Metrics page's number (TimeSavedEstimate), shown from the very start
     // (minutes, then hours), re-read on every arrival and whenever a dictation updates the totals.
     private readonly Services.Data.LifetimeMetricsService _metrics;
     private readonly Button _timeSavedPill;
     private readonly Run _timeSavedValue;
+    private readonly Run _timeSavedLabel;
     private bool _metricsAttached;
     private long _timeSavedRefreshVersion;
 
@@ -192,38 +200,18 @@ public sealed class HomePage : Page
             FontWeight = FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
         };
-        var timeSavedText = new TextBlock { FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
-        timeSavedText.Inlines.Add(_timeSavedValue);
-        timeSavedText.Inlines.Add(new Run
+        var timeSavedText = new TextBlock
         {
-            Text = " " + TimeSavedEstimate.HomeLabel,
-            Foreground = accentText,
-        });
+            FontSize = 13,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        timeSavedText.Inlines.Add(_timeSavedValue);
+        _timeSavedLabel = new Run { Foreground = accentText };
+        timeSavedText.Inlines.Add(_timeSavedLabel);
         _timeSavedPill = new Button
         {
-            Content = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 7,
-                Children =
-                {
-                    new FontIcon
-                    {
-                        Glyph = "",   // Clock - the glyph of the Metrics page's "Time Saved" card
-                        FontSize = 13,
-                        Foreground = accentText,
-                        VerticalAlignment = VerticalAlignment.Center,
-                    },
-                    timeSavedText,
-                    new FontIcon
-                    {
-                        Glyph = "",   // ChevronRight
-                        FontSize = 9,
-                        Foreground = accentText,
-                        VerticalAlignment = VerticalAlignment.Center,
-                    },
-                },
-            },
+            Content = BuildPillRow("\uE823", timeSavedText, accentText),   // Clock - the glyph of the Metrics page's "Time Saved" card
             HorizontalAlignment = HorizontalAlignment.Center,
             Padding = new Thickness(10, 5, 12, 5),
             CornerRadius = new CornerRadius(14),
@@ -236,7 +224,6 @@ public sealed class HomePage : Page
         _timeSavedPill.Resources["ButtonBackgroundPressed"] = AppTheme.Brush(ColorHelper.FromArgb(ThemeSwatches.TintAlphaMax, accent.R, accent.G, accent.B));
         foreach (var key in new[] { "ButtonBorderBrush", "ButtonBorderBrushPointerOver", "ButtonBorderBrushPressed" })
             _timeSavedPill.Resources[key] = AppTheme.TransparentBrush;
-        ToolTipService.SetToolTip(_timeSavedPill, TimeSavedEstimate.HomeCardTooltip);
         _timeSavedPill.Click += (_, _) => App.MainWindowInstance?.NavigateToPage("metrics");
 
         // ── Unexpected-exit notice (REL-67) ──────────────────────────
@@ -416,7 +403,7 @@ public sealed class HomePage : Page
         RefreshNextDictation();
 
         // ── Last Transcription section ───────────────────────────────
-        var sectionHeader = AppTheme.CreateSectionHeader("Last Transcription");
+        var sectionHeader = AppTheme.CreateSectionHeader("Last transcription");
         sectionHeader.HorizontalAlignment = HorizontalAlignment.Center;
         sectionHeader.TextAlignment = TextAlignment.Center;
 
@@ -435,7 +422,7 @@ public sealed class HomePage : Page
         _copyButton = AppTheme.CreateCopyButton(
             "Copy text",
             HistoryImagePresentation.CopyFeedbackLabel(isImageItem: false),
-            () => _viewModel.LastTranscription ?? "",
+            () => _cardText,
             clipboard.SetClipboardAsync);
         _copyButton.HorizontalAlignment = HorizontalAlignment.Right;
         _copyButton.VerticalAlignment = VerticalAlignment.Center;
@@ -451,6 +438,32 @@ public sealed class HomePage : Page
                 _selectedText, dictionary, clipboard.SetClipboardAsync));
         _correctButton.HorizontalAlignment = HorizontalAlignment.Right;
         _correctButton.Margin = new Thickness(0, 0, 12, 0);
+
+        _changesLine = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+        };
+        _originalLink = AppTheme.CreateActionLink("", () => ToggleCardText(_viewModel.LastDictation?.Original));
+        _withoutAiLink = AppTheme.CreateActionLink("", () => ToggleCardText(_viewModel.LastDictation?.WithoutAi));
+        _changes = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 8, 0, 0),
+            Children =
+            {
+                _changesLine,
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 16,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Children = { _originalLink, _withoutAiLink },
+                },
+            },
+        };
         ShowLastTranscription();
 
         var transcriptionCard = AppTheme.CreateCard(new Grid
@@ -485,11 +498,11 @@ public sealed class HomePage : Page
         // ── PropertyChanged handler ──────────────────────────────────
         _vmPropertyChanged = (_, e) =>
         {
-            DispatcherQueue.TryEnqueue(() =>
+            this.EnqueueWhileLoaded(Detach, () =>
             {
                 if (e.PropertyName is nameof(MainViewModel.StatusText) or nameof(MainViewModel.RecordingState))
                     RenderStatus();
-                else if (e.PropertyName == nameof(MainViewModel.LastTranscription))
+                else if (e.PropertyName is nameof(MainViewModel.LastTranscription) or nameof(MainViewModel.LastDictation))
                     ShowLastTranscription();
                 // A press without a usable model can end in another one being selected.
                 if (e.PropertyName == nameof(MainViewModel.RecordingState))
@@ -571,6 +584,7 @@ public sealed class HomePage : Page
                 _chipRow,
                 sectionHeader,
                 transcriptionCard,
+                _changes,
                 _takeFacts,
                 _takeActions,
                 // Last, so it never moves the last-dictation report out of view.
@@ -590,19 +604,35 @@ public sealed class HomePage : Page
             ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void ShowLastTranscription()
+    /// <param name="other">ENH-55: the original or the text without AI; null shows the final text.</param>
+    private void ShowLastTranscription(string? other = null)
     {
-        var text = _viewModel.LastTranscription;
-        var hasText = !string.IsNullOrEmpty(text);
-        _transcriptionBlock.Text = hasText ? text : NoTranscriptionText;
+        var dictation = _viewModel.LastDictation;
+        _cardText = other ?? _viewModel.LastTranscription ?? "";
+        var hasText = _cardText.Length > 0;
+        _transcriptionBlock.Text = hasText ? _cardText : NoTranscriptionText;
         _transcriptionBlock.Foreground = AppTheme.Brush(hasText ? AppTheme.TextSecondary : AppTheme.SubtleText);
         _copyButton.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
-        _correctButton.Visibility = _copyButton.Visibility;
+        // UI-70: no dictation behind the text means it is an image prompt.
+        // ENH-55: a correction works on the final text, so it is offered only there.
+        _correctButton.Visibility = hasText && other is null && dictation != null ? Visibility.Visible : Visibility.Collapsed;
         _selectedText = null;
+
+        var (original, withoutAi) = (dictation?.Original, dictation?.WithoutAi);
+        _changes.Visibility = original is null ? Visibility.Collapsed : Visibility.Visible;
+        _changesLine.Text = dictation?.Changes?.Line ?? "";
+        // The link stays and changes its words, so the keyboard focus stays on it.
+        AppTheme.SetActionLinkText(_originalLink, other != null && other == original ? ShowFinalText : "Show original");
+        AppTheme.SetActionLinkText(_withoutAiLink, other != null && other == withoutAi ? ShowFinalText : "Show text without AI");
+        _withoutAiLink.Visibility = withoutAi is null ? Visibility.Collapsed : Visibility.Visible;
+        AppTheme.SetIconLabel(_copyButton, other is null ? "Copy text" : other == original ? "Copy original" : "Copy text without AI");
     }
+
+    private void ToggleCardText(string? text) => ShowLastTranscription(text == _cardText ? null : text);
 
     private void OnTrialTick(object? sender, object e)
     {
+        if (!IsLoaded) { Detach(); return; } // Unloaded is not always delivered (HIS-30)
         RefreshTrialLine();
         // UI-55: a finished download can change the model or switch AI on, and settings raise nothing.
         RefreshNextDictation();
@@ -612,7 +642,7 @@ public sealed class HomePage : Page
     }
 
     /// <summary>UI-55: fail-soft like the trial line, so a read that throws hides the row and never the page.</summary>
-    private void RefreshNextDictation()
+    internal void RefreshNextDictation()
     {
         try
         {
@@ -645,17 +675,23 @@ public sealed class HomePage : Page
             TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        var button = AppTheme.CreateCardButton(BuildPillRow(glyph, text, AppTheme.Brush(AppTheme.SubtleText)), (_, _) => open());
+        button.Padding = new Thickness(10, 5, 12, 5);
+        button.CornerRadius = new CornerRadius(14);
+        return (button, text);
+    }
+
+    /// <summary>An icon, a text and a chevron in one row, for a chip or the time-saved pill; the text gets the width that is left, so it can wrap.</summary>
+    private static Grid BuildPillRow(string glyph, TextBlock text, Brush iconBrush)
+    {
         var grid = new Grid { ColumnSpacing = 7 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Add(new FontIcon { Glyph = glyph, FontSize = 13, Foreground = AppTheme.Brush(AppTheme.SubtleText), VerticalAlignment = VerticalAlignment.Center }, 0);
+        Add(new FontIcon { Glyph = glyph, FontSize = 13, Foreground = iconBrush, VerticalAlignment = VerticalAlignment.Center }, 0);
         Add(text, 1);
-        Add(new FontIcon { Glyph = "\uE76C", FontSize = 9, Foreground = AppTheme.Brush(AppTheme.SubtleText), VerticalAlignment = VerticalAlignment.Center }, 2);
-        var button = AppTheme.CreateCardButton(grid, (_, _) => open());
-        button.Padding = new Thickness(10, 5, 12, 5);
-        button.CornerRadius = new CornerRadius(14);
-        return (button, text);
+        Add(new FontIcon { Glyph = "\uE76C", FontSize = 9, Foreground = iconBrush, VerticalAlignment = VerticalAlignment.Center }, 2);
+        return grid;
 
         void Add(FrameworkElement child, int column)
         {
@@ -923,26 +959,30 @@ public sealed class HomePage : Page
     private async Task RefreshTimeSavedAsync()
     {
         var version = Interlocked.Increment(ref _timeSavedRefreshVersion);
-        string? value;
+        (string Value, string Label, string Tooltip)? pill;
         var dictations = 0;
         try
         {
             var stats = await _metrics.GetAggregateStatsAsync();
             dictations = stats.Total;
-            value = TimeSavedEstimate.HomeValue(TimeSavedEstimate.Minutes(stats.TotalWords, stats.Total));
+            pill = TimeSavedEstimate.HomePill(stats.TotalWords, stats.TotalCharacters, stats.Total);
         }
         catch (Exception ex)
         {
             Logger.Debug(ex, "Home time-saved pill: metrics read failed — hiding the pill");
-            value = null;
+            pill = null;
         }
         DispatcherQueue.TryEnqueue(() =>
         {
             if (version != Volatile.Read(ref _timeSavedRefreshVersion)) return;
-            _timeSavedValue.Text = value ?? "";
-            _timeSavedPill.Visibility = value is not null ? Visibility.Visible : Visibility.Collapsed;
-            if (value is not null)
-                AutomationProperties.SetName(_timeSavedPill, $"{value} {TimeSavedEstimate.HomeLabel}. Open Metrics.");
+            _timeSavedPill.Visibility = pill is not null ? Visibility.Visible : Visibility.Collapsed;
+            if (pill is (var value, var label, var tooltip))
+            {
+                _timeSavedValue.Text = value;
+                _timeSavedLabel.Text = " " + label;
+                ToolTipService.SetToolTip(_timeSavedPill, tooltip);
+                AutomationProperties.SetName(_timeSavedPill, $"{value} {label}. Open Metrics.");
+            }
             RefreshAiHint(dictations);
         });
     }
@@ -1113,7 +1153,9 @@ public sealed class HomePage : Page
         _unexpectedExitNotice.Visibility = Visibility.Collapsed;
     }
 
-    private void OnUnloaded(object sender, RoutedEventArgs e)
+    private void OnUnloaded(object sender, RoutedEventArgs e) => Detach();
+
+    private void Detach()
     {
         _viewModel.PropertyChanged -= _vmPropertyChanged;
         _vmAttached = false;

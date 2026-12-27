@@ -1,13 +1,11 @@
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using Serilog;
-using VoiceWink.Helpers;
 
 namespace VoiceWink.Services.AppMode;
 
 /// <summary>
-/// Foreground window detection.
-/// Uses P/Invoke GetForegroundWindow + GetWindowThreadProcessId.
+/// Process-name lookup by PID, and the App Mode pattern matcher.
 /// </summary>
 public sealed class ActiveWindowService : IActiveWindowService
 {
@@ -16,29 +14,7 @@ public sealed class ActiveWindowService : IActiveWindowService
     private static readonly Dictionary<string, Regex> PatternRegexCache = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Get the process name of the currently focused window.
-    /// </summary>
-    public string? GetActiveProcessName()
-    {
-        try
-        {
-            var hwnd = NativeInterop.GetForegroundWindow();
-            if (hwnd == IntPtr.Zero) return null;
-
-            NativeInterop.GetWindowThreadProcessId(hwnd, out var pid);
-            if (pid == 0) return null;
-
-            return GetProcessNameById((int)pid);
-        }
-        catch (Exception ex)
-        {
-            Logger.Debug(ex, "Failed to get active window process");
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Slow path extracted from <see cref="GetActiveProcessName"/>. Wrap this
+    /// Look up the process name for a previously-captured PID. Wrap this
     /// in <see cref="Helpers.BoundedComCall.RunBoundedAsync{T}"/> when calling
     /// from the UI thread — under heavy CPU contention .NET's
     /// <c>Process.GetProcessById</c> has been observed taking multiple

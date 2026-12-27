@@ -165,6 +165,58 @@ public static class ReferenceImagePolicy
     public static int AdmissionBound(bool isSeed, int perModelBound)
         => isSeed ? AbsoluteMaxReferenceCount : perModelBound;
 
+    /// <summary>UI-50: why a reference may not join the attached ones, or null when it may. In order: count, duplicate, the file's own problem, total size.</summary>
+    /// <param name="describe">Reads one file: its problem (null when usable) and its size, 0 when unreadable. Not called for a count or duplicate refusal.</param>
+    public static string? RefuseReference(string path, IReadOnlyCollection<string> attached,
+        Func<string, (string? Problem, long Bytes)> describe, bool isSeed, int perModelBound)
+    {
+        // IMG-6 (owner: "NO CAP", 2026-08-02): the add bound is the MODEL's published
+        // figure wherever we have one — gpt-image 16 (catalog AND OpenAI's documented edits
+        // route), gemini-3 14, riverflow 10 — and it only ever RAISES, so a model publishing
+        // 1 never drops the bound to 1. That case belongs to the advisory, because the model
+        // is switchable after the photos are chosen.
+        //
+        // THIS is where per-model policy lives. The generation-side read gate deliberately
+        // does NOT re-apply it: doing so meant that attaching 16 under a 16-capable model
+        // and then switching to krea made the app reject the list before the provider saw
+        // it, contradicting the advisory (Codex diff review, blocking). Guidance here,
+        // authority at the provider.
+        var maxReferences = AdmissionBound(isSeed, perModelBound);
+        if (attached.Count >= maxReferences)
+        {
+            // A model switch can leave MORE attached than the new model's bound — they were
+            // added under a higher-limit model and are deliberately never dropped. Naming a
+            // maximum below the visible thumbnail count reads as a bug, so the over-cap case
+            // says the one thing that is both true and actionable.
+            return attached.Count > maxReferences
+                ? "Remove a reference image before adding another."
+                : $"Maximum {maxReferences} reference images.";
+        }
+        if (attached.Any(r => PathsEqual(r, path)))
+            return "Image already added.";
+        var (problem, bytes) = describe(path);
+        if (problem != null)
+            return problem;
+        return bytes + attached.Sum(r => describe(r).Bytes) > MaxTotalBytes
+            ? $"Reference images exceed {MaxTotalBytes / (1024 * 1024)} MB total."
+            : null;
+    }
+
+    private static bool PathsEqual(string a, string b)
+    {
+        try
+        {
+            return string.Equals(
+                global::System.IO.Path.GetFullPath(a),
+                global::System.IO.Path.GetFullPath(b),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     /// <summary>
     /// IMG-6: advisory text when more references are attached than the selected model publishes
     /// support for, or <see langword="null"/> when there is nothing to say.
@@ -222,17 +274,16 @@ public static class ReferenceImagePolicy
     ///
     /// <para><b>Peak allocation — MEASURED, and the cause since FIXED by IMG-7.</b> The old
     /// UTF-16 chain cost 13-17x the input bytes (2,284 MiB at this bound). IMG-7 writes the request
-    /// bodies as UTF-8 directly, measured at <b>5.0x — 750 MiB at 150 MiB input</b>, roughly a 3x
-    /// reduction and ~11x faster. Harness and full table: <c>tools/reference-payload-memory/</c>.
+    /// bodies as UTF-8 directly (750 MiB, ~11x faster), and IMG-8 stopped copying the body per attempt:
+    /// measured at <b>2.3x — 350 MiB at 150 MiB input</b>, retries included. Harness and full table:
+    /// <c>tools/reference-payload-memory/</c>.
     /// </para>
     ///
     /// <para>Three ESTIMATES preceded that measurement and every one was wrong (mine: "3x, ~450 MB";
     /// Codex: "~1.15 GiB"; then a single run reported as a constant when it is a range). The number
     /// above is measured; do not replace it with reasoning.</para>
     ///
-    /// <para>Remaining, and deliberately NOT changed here: <c>RetryingHandler.CloneAsync</c> buffers
-    /// and copies the whole payload per attempt — now the largest single term. Touching shared retry
-    /// infrastructure needs its own plan.</para>
+    /// <para>OpenAI's multipart route is not measured: <c>RetryingHandler</c> still copies that body per attempt.</para>
     /// </remarks>
     public const long MaxTotalBytes = 3 * LargeReferenceBytes;
 
@@ -246,11 +297,25 @@ public static class ReferenceImagePolicy
     /// count. Only several large references together stay divided. Capped at
     /// <see cref="MaxTotalBytes"/>; N=1 returns it unchanged; corrupt counts clamp to 1.
     /// </summary>
-    // shortcut: an 8K reference in a 4-version run builds ~4 x 80 MB x 5 = 1.6 GB transiently; bound it if memory reports appear.
+    // shortcut: an 8K reference in a 4-version run was estimated at ~4 x 80 MB x 5 = 1.6 GB transiently before IMG-8 and is not re-measured; bound it if memory reports appear.
     public static long MaxBatchTotalBytes(int versionCount, long largestReferenceBytes = 0)
     {
         var floor = Math.Min(MaxTotalBytes, Math.Max(LargeReferenceBytes, largestReferenceBytes));
         return Math.Max(floor, MaxTotalBytes / Math.Max(1, versionCount));
+    }
+
+    /// <summary>UI-50: the note shown at confirm when the references are too large for this many versions, or null when they fit.</summary>
+    public static string? RefuseBatch(int versionCount, IEnumerable<long> referenceSizes)
+    {
+        if (versionCount <= 1)
+            return null; // before any size is read: the caller reads files on the UI thread
+        var sizes = referenceSizes.ToList();
+        if (sizes.Count == 0)
+            return null;
+        var budget = MaxBatchTotalBytes(versionCount, sizes.Max());
+        return sizes.Sum() <= budget
+            ? null
+            : $"References exceed {budget / (1024 * 1024)} MB for {versionCount} versions — remove references or lower Versions";
     }
 
     /// <summary>IMG-40: the dialog's warning when an attached reference is over <see cref="LargeReferenceBytes"/>; null otherwise.</summary>

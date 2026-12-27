@@ -10,7 +10,7 @@ namespace VoiceWink.Services.Transcription.Clients;
 public sealed class ElevenLabsClient : ITranscriptionService
 {
     private static ILogger Logger => Log.ForContext<ElevenLabsClient>();
-    private const string BaseUrl = "https://api.elevenlabs.io/v1/speech-to-text";
+    internal const string BaseUrl = "https://api.elevenlabs.io/v1/speech-to-text";
 
     private readonly HttpClient _http;
     private readonly string _apiKey;
@@ -161,6 +161,7 @@ public sealed class ElevenLabsClient : ITranscriptionService
             var lang = detected.GetString();
             if (string.IsNullOrEmpty(lang))
                 return;
+            Helpers.UsedLanguage.Report(lang); // LNG-5
             double? probabilityValue = null;
             if (doc.RootElement.TryGetProperty("language_probability", out var prob) &&
                 prob.ValueKind == JsonValueKind.Number)

@@ -34,7 +34,7 @@ namespace VoiceWink.Helpers;
 /// <para>Pill surfaces are already protected: they route through
 /// <c>MainViewModel.ProviderPillSafeText</c>, which never shows a status-bearing exception message.</para>
 /// Subclasses <see cref="HttpRequestException"/> with <c>StatusCode</c>
-/// preserved, so every existing 401/403 catch filter keeps working. One exception, ENH-29: a 400
+/// preserved, so every catch filter that reads a 401 as a refused key keeps working. One exception, ENH-29: a 400
 /// that <see cref="ProviderInvalidKeyClassifier"/> reads as an invalid key carries 401.
 /// </summary>
 internal sealed class ProviderApiException : HttpRequestException
@@ -105,9 +105,9 @@ internal sealed class ProviderApiException : HttpRequestException
         // LogRedactionEnricher's allowlist (it cannot be — 21 emit sites across 9 files carry
         // ordinary local exception text that is useful in Sentry). The phrase moves to a dedicated
         // property that IS allowlisted, so the local file sink keeps it and Sentry does not.
-        var message = $"{providerName}: HTTP {(int)response.StatusCode}";
+        var message = StatusMessage(providerName, (int)response.StatusCode);
         // ENH-29: a 400 that names an invalid key IS a key rejection — carry it as 401 so every
-        // existing 401/403 catch filter refuses the key, as it does for every other provider. The
+        // existing 401 catch filter refuses the key, as it does for every other provider. The
         // message keeps the wire status, so the log still says what the provider actually sent.
         var status = ProviderInvalidKeyClassifier.IsInvalidKey(response.StatusCode, body)
             ? HttpStatusCode.Unauthorized
@@ -119,20 +119,39 @@ internal sealed class ProviderApiException : HttpRequestException
         };
     }
 
+    /// <summary>REL-64/REL-65 shown when a provider's host cannot be reached; fits the pill's 26-unit fallback reason budget.</summary>
+    internal const string UnreachableProviderMessage = "Can't reach AI provider";
+
+    /// <summary>What a status without usable provider text reads as.</summary>
+    internal static string StatusMessage(string provider, int status) => $"{provider}: HTTP {status}";
+
+    /// <summary>What a request nobody answered in time reads as.</summary>
+    internal static string TimedOutMessage(string provider) => $"{provider}: no response (timed out)";
+
     /// <summary>
     /// UI-surface text selection for a caught provider-path exception: the structured
-    /// provider text when this exception type carried one, else the exception's own
+    /// provider text when this exception type carried one, <see cref="UnreachableProviderMessage"/>
+    /// for a transport failure with no answer, the blocked host for a proxy or filter (NET-16), else the exception's own
     /// (status-only / generic) message. Same UI-only constraint as <see cref="UserMessage"/>.
     /// <para><b>Does NOT mask a 401.</b> A provider's 401 body is credential prose and can echo a key
     /// fragment, so <b>MiniRecorder pill callers must not call this directly</b> — they go through
     /// <c>MainViewModel.ProviderPillSafeText</c> (and its four per-surface wrappers), which replaces a
     /// typed 401's message with app copy first. Three pill paths called this directly until
     /// 2026-07-26 and surfaced those bodies verbatim. Non-pill surfaces (e.g. the model-fetch error
-    /// line, which cannot receive 401/403 — <c>AIEnhancementService</c> rethrows them) may keep using
+    /// line, which cannot receive a 401 — <c>AIEnhancementService</c> rethrows them) may keep using
     /// it.</para>
     /// </summary>
     public static string UserFacingMessage(Exception ex)
-        => (ex as ProviderApiException)?.UserMessage ?? ex.Message;
+        // REL-65: the framework's transport text ("No such host is known. (host:443)") is not UI copy.
+        => ex is Services.Http.NetworkFilterException filtered ? filtered.PageMessage
+            : ex is HttpRequestException
+        {
+            StatusCode: null,
+            HttpRequestError: HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError
+                or HttpRequestError.SecureConnectionError or HttpRequestError.ProxyTunnelError,
+        }
+            ? UnreachableProviderMessage
+            : (ex as ProviderApiException)?.UserMessage ?? ex.Message;
 }
 
 /// <summary>
@@ -205,7 +224,7 @@ internal static class ProviderErrorMessage
 
             return null;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) // ENH-2: GetString() throws the second on a lone \ud800
         {
             return null;
         }

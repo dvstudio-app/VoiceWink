@@ -61,6 +61,9 @@ internal interface IRedoRetryHost
     Task<bool> SetClipboardForPasteAsync(string text);
 
     void RequestImageJobRefusalNotice();
+
+    /// <summary>A notice inside the running dictation's pill, or a plain message when none runs.</summary>
+    void ShowPipelineNotice(string message);
     bool GateImageModelOrRefuse(ImageModelResolution resolution, AIProvider provider,
         ImageGenerationJobService.JobReservation reservation);
     AIProvider ResolvePromptProvider(CustomPrompt? prompt);

@@ -13,7 +13,7 @@ internal readonly record struct VocabularyReach(bool Speech, bool Rewrite)
         (true, true) => "Used by your speech model and AI enhancement.",
         (true, false) => "Used by your speech model.",
         (false, true) => "Used by AI enhancement, not by your speech model.",
-        (false, false) => "Not used by your speech model or AI enhancement. Use Word Replacements.",
+        (false, false) => "Not used by your speech model or AI enhancement. Use word replacements.",
     };
 
     /// <summary>Whether the speech model is sent the words: its provider takes hints and that provider's switch is on.</summary>

@@ -40,7 +40,8 @@ internal sealed class AnotherVersion : IDisposable
     internal static readonly TimeSpan MaxRequest = TimeSpan.FromSeconds(60);
 
     private readonly SpokenRequestRecorder _recorder;
-    private readonly Func<string, CancellationToken, Task<SpokenRequestText>> _transcribe;
+    private readonly Func<string> _language;
+    private readonly Func<string, string, CancellationToken, Task<SpokenRequestText>> _transcribe;
     private readonly EnhancementTry _rewriter;
     private readonly Func<string?> _refusal;
     private readonly Func<RewriteTarget> _target;
@@ -58,7 +59,7 @@ internal sealed class AnotherVersion : IDisposable
     public AnotherVersion(SpokenRequestRecorder recorder, SpokenRequestTranscriber transcriber, EnhancementTry rewriter,
         EnhancementViewModel enhancementPage, AIEnhancementService enhancement, LicenseService license,
         ClipboardService clipboard, MainViewModel main)
-        : this(recorder, transcriber.TranscribeAsync, rewriter,
+        : this(recorder, transcriber.ChosenLanguage, transcriber.TranscribeAsync, rewriter,
             () => FirstRefusal(
                 () => LicenseGate.Allows(license, out var refusal, out _) ? null : refusal,
                 App.IsExclusiveMaintenanceActive,
@@ -72,11 +73,12 @@ internal sealed class AnotherVersion : IDisposable
     }
 
     /// <summary>Test seam: every collaborator given; <paramref name="dictation"/> raises RecordingState changes.</summary>
-    internal AnotherVersion(SpokenRequestRecorder recorder, Func<string, CancellationToken, Task<SpokenRequestText>> transcribe,
+    internal AnotherVersion(SpokenRequestRecorder recorder, Func<string> language, Func<string, string, CancellationToken, Task<SpokenRequestText>> transcribe,
         EnhancementTry rewriter, Func<string?> refusal, Func<RewriteTarget> target, Func<string, Task<bool>> copy,
         Func<bool> isDictating, INotifyPropertyChanged dictation, TimeSpan maxRequest)
     {
         _recorder = recorder;
+        _language = language;
         _transcribe = transcribe;
         _rewriter = rewriter;
         _refusal = refusal;
@@ -133,6 +135,8 @@ internal sealed class AnotherVersion : IDisposable
         // Without a version, the request before this one has nothing left to explain (ENH-50b).
         if (Version is null) Heard = null;
         var shownRequest = Heard;
+        // LNG-3: read before the take, so the language shortcut changes the next one only.
+        var language = _language();
         string? wav = null, message = null;
         try
         {
@@ -152,7 +156,7 @@ internal sealed class AnotherVersion : IDisposable
             Show(AnotherVersionStep.Transcribing);
             wav = await _recorder.StopAsync(take.Token);
             take.Token.ThrowIfCancellationRequested();
-            var heard = await _transcribe(wav!, take.Token);
+            var heard = await _transcribe(wav!, language, take.Token);
             // The words are out, so the audio does not wait for the rewrite (ENH-50b).
             SpokenRequestRecorder.Delete(wav!);
             take.Token.ThrowIfCancellationRequested();
@@ -284,11 +288,9 @@ internal sealed class AnotherVersion : IDisposable
 /// <summary>ENH-50b: the tray's "Another version of the last dictation" form.</summary>
 internal sealed class AnotherVersionDialog : ContentDialog
 {
-    private const double TextMaxHeight = 140;
-
     private readonly AnotherVersion _state;
-    private readonly TextBlock _heard = Selectable();
-    private readonly TextBlock _version = Selectable();
+    private readonly TextBlock _heard = AppDialog.Body("");
+    private readonly TextBlock _version = AppDialog.Body("");
     private readonly StackPanel _heardArea;
     private readonly StackPanel _versionArea;
     private readonly TextBlock _status = AppDialog.Body("");
@@ -303,8 +305,6 @@ internal sealed class AnotherVersionDialog : ContentDialog
         AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
         AutomationProperties.SetLiveSetting(_version, AutomationLiveSetting.Polite);
 
-        var original = Selectable();
-        original.Text = state.Original;
         _heardArea = Area("Your request", _heard);
         _versionArea = Area("New version", _version);
         AppDialog.ApplyStandard(this, new StackPanel
@@ -312,7 +312,7 @@ internal sealed class AnotherVersionDialog : ContentDialog
             Spacing = AppDialog.GroupSpacing,
             Children =
             {
-                Area("Last dictation", original), _heardArea, _versionArea, _status,
+                Area("Last dictation", AppDialog.Body(state.Original)), _heardArea, _versionArea, _status,
                 AppDialog.Note("The new version is not saved in History."),
             },
         });
@@ -330,19 +330,8 @@ internal sealed class AnotherVersionDialog : ContentDialog
         Refresh();
     }
 
-    private static TextBlock Selectable()
-    {
-        var block = AppDialog.Body("");
-        block.IsTextSelectionEnabled = true;
-        return block;
-    }
-
-    private static StackPanel Area(string label, TextBlock text)
-    {
-        var scroller = AppTheme.CreateDialogScroller(text);
-        scroller.MaxHeight = TextMaxHeight;
-        return new StackPanel { Children = { AppDialog.Label(label), scroller } };
-    }
+    private StackPanel Area(string label, TextBlock text) =>
+        new() { Children = { AppDialog.Label(label), AppDialog.ScrollingText(this, text, label) } };
 
     private void Refresh()
     {

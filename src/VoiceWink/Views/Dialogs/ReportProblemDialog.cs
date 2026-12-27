@@ -64,7 +64,8 @@ public sealed class ReportProblemDialog : ContentDialog
     private bool _sendInFlight;
 
     // REL-41: set when the dialog closes, so a hand-off that answers after Cancel touches nothing.
-    private bool _closed;
+    // REL-66: volatile, because the send reads it off the UI thread before each step.
+    private volatile bool _closed;
 
     /// <param name="copy">Puts text on the clipboard; false when it could not (REL-69).</param>
     /// <param name="subject">REL-67: pre-fills the Subject box (Home's unexpected-exit notice).</param>
@@ -118,6 +119,9 @@ public sealed class ReportProblemDialog : ContentDialog
         _rawPromptsAdvisory = Advisory(
             ReportOptionAvailability.RawPromptsAdvisory(_rawTracesExist, logsIncluded: true),
             indent: true);
+        var rawPromptsLink = AppTheme.CreateSettingLink(this, SettingsIndex.LogPrompts);
+        rawPromptsLink.Margin = new Thickness(24, -6, 0, 0);
+        rawPromptsLink.Visibility = _rawTracesExist ? Visibility.Collapsed : Visibility.Visible;
         // The raw trace rides WITH the logs (SupportBundle validates the same rule), so the
         // row's enabled state AND its sentence both follow the parent box.
         _includeLogs.Unchecked += (_, _) =>
@@ -143,6 +147,10 @@ public sealed class ReportProblemDialog : ContentDialog
             IsChecked = false,
             IsEnabled = ReportOptionAvailability.RecordingsSelectable(_recordingsSnapshot.Count),
         };
+
+        var recordingsLink = AppTheme.CreateSettingLink(this, SettingsIndex.KeepRecordings);
+        recordingsLink.Margin = new Thickness(0, -6, 0, 0);
+        recordingsLink.Visibility = _recordingsSnapshot.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         _status = new TextBlock
         {
@@ -200,8 +208,10 @@ public sealed class ReportProblemDialog : ContentDialog
                 Advisory(ReportOptionAvailability.LogsAdvisory),
                 _includeRawPrompts,
                 _rawPromptsAdvisory,
+                rawPromptsLink,
                 _includeRecordings,
                 Advisory(ReportOptionAvailability.RecordingsAdvisory(_recordingsSnapshot.Count)),
+                recordingsLink,
                 _status,
                 new TextBlock
                 {
@@ -221,6 +231,8 @@ public sealed class ReportProblemDialog : ContentDialog
         AppDialog.ApplyStandard(this, form);
 
         PrimaryButtonClick += OnSubmit;
+        // REL-66: Closing comes before the close animation; a close that was refused leaves the dialog open and does not count.
+        Closing += (_, args) => { if (!args.Cancel) _closed = true; };
         Closed += (_, _) => _closed = true;
         // REL-29: the secondary button exists only in the declined state — its text is set there,
         // and a ContentDialog renders no secondary button while the text is empty. This is the
@@ -279,7 +291,7 @@ public sealed class ReportProblemDialog : ContentDialog
         _linkStatus.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
         if (text is null || _closed) return;
         AppDialog.AnnounceLiveRegion(_linkStatus);
-        _linkStatus.StartBringIntoView(); // the last line of a form that can scroll
+        AppDialog.ScrollTo(_linkStatus); // the last line of a form that can scroll
     }
 
     private static TextBlock Advisory(string text, bool indent = false, bool visible = true) => new()
@@ -407,16 +419,16 @@ public sealed class ReportProblemDialog : ContentDialog
                         : null;
                     return firstFlow.Run(
                         VoiceWinkUrls.SupportEmail, firstSubject, firstBody, options, AppPaths.LogsDir, AppPaths.ReportsDir,
-                        firstFooter);
+                        firstFooter, () => _closed);
                 });
             }
 
             // Back on the UI thread (await resumes on WinUI's SynchronizationContext).
             if (_closed)
             {
-                // Cancel closed the dialog while the mail app had the hand-off. Nothing here may
-                // touch it now.
-                Logger.Information("Report dialog closed before the email app answered ({Outcome})", result.Outcome);
+                // Cancel closed the dialog before the hand-off (REL-66: Abandoned) or during it. Nothing
+                // here may touch it now.
+                Logger.Information("Report dialog closed before the send finished ({Outcome})", result.Outcome);
                 // REL-25 item 3: the user never heard of a first attempt's zip; a retry's was promised 7 days.
                 if (!isRetry && result is { Outcome: ReportSendOutcome.MapiDeclined, BundlePath: { } kept })
                     flow.DiscardKeptBundle(kept);
@@ -465,7 +477,7 @@ public sealed class ReportProblemDialog : ContentDialog
                     return;
 
                 default:
-                    // No other member exists today; a future one must not close the dialog silently
+                    // Abandoned returned above (_closed); a future member must not close the dialog silently
                     // (self-review, dialog lens) — keep it open with a generic line.
                     _status.Text = $"Couldn't open your email app. Please email {VoiceWinkUrls.SupportEmail} directly.";
                     _status.Visibility = Visibility.Visible;

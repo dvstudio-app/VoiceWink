@@ -189,7 +189,7 @@ public sealed class AboutPage : Page
 
         var dateFmt = global::System.Globalization.CultureInfo.CurrentCulture;
         content.Children.Add(BuildLegalRow(
-            $"View End User Licence Agreement (v{legal.Eula!.Version}, updated {legal.Eula!.LastUpdated.ToString("d", dateFmt)})",
+            $"View End User License Agreement (v{legal.Eula!.Version}, updated {legal.Eula!.LastUpdated.ToString("d", dateFmt)})",
             Pages.LegalDocument.Eula));
         content.Children.Add(BuildLegalRow(
             $"View Privacy Policy (v{legal.Privacy!.Version}, updated {legal.Privacy!.LastUpdated.ToString("d", dateFmt)})",
@@ -255,7 +255,7 @@ public sealed class AboutPage : Page
         return border;
     }
 
-    /// <summary>Help section (UI-56) — the website's FAQ and key setup guide.</summary>
+    /// <summary>Help section (UI-56) — the website's FAQ, key setup guide and page for IT teams.</summary>
     private static Border BuildHelpCard()
     {
         var header = AppTheme.CreateSectionHeader("Help");
@@ -269,6 +269,7 @@ public sealed class AboutPage : Page
             {
                 new HyperlinkButton { Content = "Frequently asked questions", NavigateUri = new Uri(VoiceWinkUrls.Help) },
                 new HyperlinkButton { Content = AppTheme.KeyGuideText, NavigateUri = new Uri(VoiceWinkUrls.ByokSetup) },
+                new HyperlinkButton { Content = "VoiceWink for IT", NavigateUri = new Uri(VoiceWinkUrls.ForIt) },
             },
         };
 

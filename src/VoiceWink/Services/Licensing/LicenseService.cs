@@ -28,7 +28,7 @@ namespace VoiceWink.Services.Licensing;
 /// </summary>
 public sealed class LicenseService
 {
-    private const string DefaultBaseUrl = "https://api.lemonsqueezy.com/v1";
+    internal const string DefaultBaseUrl = "https://api.lemonsqueezy.com/v1";
     private const int MinimumMatchingComponents = 2;
 
     // Substring LemonSqueezy embeds in activate-refusal errors when the license's
@@ -653,6 +653,11 @@ public sealed class LicenseService
                 LicenseStatus.Unlicensed);
         }
 
+        // Outside the post-send try below: a failure here must never read as a seat possibly taken (LIC-51).
+        var (refusal, usageBefore) = await AskBeforeActivatingAsync(trimmedKey, ct).ConfigureAwait(false);
+        if (refusal is not null)
+            return refusal;
+
         try
         {
             var form = new Dictionary<string, string>
@@ -674,6 +679,21 @@ public sealed class LicenseService
             // mistyped-key case. The status is a verdict; the body is only ever the wording.
             using var resp = await _httpFactory()
                 .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+
+            // No seat notice: it would outlive the retry, and the retry asks before it sends (LIC-51).
+            // Other 5xx pages stay ambiguous: a gateway in front of the real service sends those after passing the request on.
+            if (IsWebPage(resp) && (int)resp.StatusCode is < 500 or 511)
+            {
+                _unconfirmedActivations[trimmedKey] = (usageBefore, Warned: false);
+                Logger.Warning("License activation was answered by a web page (HTTP {Status}) — outcome unknown", (int)resp.StatusCode);
+                return new LicenseActivationResult(false,
+                    "A web page answered instead of the license server, usually because of a network filter, " +
+                    "so this activation can't be confirmed. Try again on another network. VoiceWink will first " +
+                    "check whether this attempt was counted as a device.",
+                    GetCachedStatus());
+            }
+            if (!IsWebPage(resp))
+                _unconfirmedActivations.Remove(trimmedKey);
 
             // Status-first classification, same discipline as CallValidateAsync (Codex round 8).
             // LS documents general License API failures as 4XX bodies carrying only `error` —
@@ -1093,11 +1113,7 @@ public sealed class LicenseService
             // mid-exchange, which a client cannot distinguish; sending every offline user to
             // support instead would be far worse guidance for the common case.
             Logger.Warning(ex, "Network error during license activation");
-            return new LicenseActivationResult(false,
-                "Could not reach the license server. Check your internet connection and try again — " +
-                $"if activation keeps failing, contact {VoiceWinkUrls.SupportEmail} in case an earlier " +
-                "attempt was recorded.",
-                LicenseStatus.Unlicensed);
+            return new LicenseActivationResult(false, ServerUnreachableMessage, LicenseStatus.Unlicensed);
         }
         catch (JsonException ex)
         {
@@ -1108,6 +1124,106 @@ public sealed class LicenseService
                 SeatMayBeConsumed: true);
         }
     }
+
+    /// <summary>
+    /// One key-only validate before an activation is sent: finds a network filter while no seat is at risk, and
+    /// reads the device count that shows whether an earlier unconfirmed attempt took a seat (LIC-51).
+    /// </summary>
+    /// <returns>A refusal when the activation must not be sent, else the device count, null when unknown.</returns>
+    private async Task<(LicenseActivationResult? Refusal, int? Usage)> AskBeforeActivatingAsync(string key, CancellationToken ct)
+    {
+        int? usage;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/licenses/validate")
+            {
+                Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["license_key"] = key }),
+            };
+            RetryingHandler.DisableRetries(req);
+            req.Headers.Accept.Add(new global::System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
+            using var resp = await _httpFactory()
+                .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+
+            if (IsWebPage(resp))
+            {
+                Logger.Warning("License activation not sent: a web page answered the check before it (HTTP {Status})", (int)resp.StatusCode);
+                return (NotSent("A web page answered instead of the license server, usually because a network filter " +
+                    "blocks it. No activation was sent. Try another network, or ask your network administrator to " +
+                    $"allow {req.RequestUri!.Host}."), null);
+            }
+
+            usage = await ReadUsageAsync(resp, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            Logger.Warning("License activation not sent: the check before it timed out");
+            return (NotSent("The license server didn't respond in time. No activation was sent. " +
+                "Try again in a few minutes."), null);
+        }
+        catch (HttpRequestException ex)
+        {
+            Logger.Warning(ex, "License activation not sent: network error during the check before it");
+            return (NotSent(ServerUnreachableMessage), null);
+        }
+
+        if (!_unconfirmedActivations.TryGetValue(key, out var attempt))
+            return (null, usage);
+
+        if (usage is null)
+        {
+            Logger.Warning("License activation not sent: no device count to check the unconfirmed attempt against");
+            return (NotSent("VoiceWink couldn't check whether the last attempt was counted as a device, so no new " +
+                "activation was sent. Try again in a few minutes."), null);
+        }
+
+        if (usage == 0 || usage <= attempt.UsageBefore)
+        {
+            // Kept until something other than a web page answers the retry, which can fail in transit too.
+            _unconfirmedActivations[key] = (usage, Warned: false);
+            return (null, usage);
+        }
+
+        // One lasting seat notice per attempt: a repeated click is still about the same seat.
+        _unconfirmedActivations[key] = attempt with { Warned = true };
+        Logger.Warning("License activation not sent: the unconfirmed attempt may have been counted");
+        return (NotSent("The last activation attempt may have been counted as a device, so no new one was sent. " +
+            $"Contact {VoiceWinkUrls.SupportEmail} to check.") with { SeatMayBeConsumed = !attempt.Warned }, null);
+
+        LicenseActivationResult NotSent(string message) => new(false, message, GetCachedStatus());
+    }
+
+    /// <summary>The key's device count from a validate reply; null when it does not say. Never a verdict on the key (LIC-51).</summary>
+    private static async Task<int?> ReadUsageAsync(HttpResponseMessage resp, CancellationToken ct)
+    {
+        // 400 is how a disabled key is answered, with its counts (LIC-18).
+        var unknownKey = resp.StatusCode == global::System.Net.HttpStatusCode.NotFound;
+        if (!resp.IsSuccessStatusCode && !unknownKey && resp.StatusCode != global::System.Net.HttpStatusCode.BadRequest)
+            return null;
+
+        using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bodyCts.CancelAfter(ResponseBodyReadTimeout);
+        try
+        {
+            var body = await resp.Content.ReadAsStringAsync(bodyCts.Token).ConfigureAwait(false);
+            // A key the server does not know holds no seat; a 404 without its error text is not the server's.
+            if (unknownKey)
+                return TryReadErrorMessage(body) is null ? null : 0;
+            using var doc = JsonDocument.Parse(body);
+            var usage = doc.RootElement.ValueKind == JsonValueKind.Object ? ParseActivationCounts(doc.RootElement).Usage : null;
+            return usage >= 0 ? usage : null;
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>A page or a redirect in place of licence data (LIC-51).</summary>
+    private static bool IsWebPage(HttpResponseMessage resp) =>
+        ((int)resp.StatusCode is >= 300 and < 400 && resp.Headers.Contains("Location"))
+        || (resp.Content.Headers.ContentType?.MediaType is { } type
+            && (type.Equals("text/html", StringComparison.OrdinalIgnoreCase)
+                || type.Equals("application/xhtml+xml", StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>
     /// Deactivate this machine's activation and clear local license state.
@@ -1426,13 +1542,6 @@ public sealed class LicenseService
         LicenseStatus.DisabledReadOnly  => true,
         _ => true, // defensive default: a new, unclassified status blocks until reviewed
     };
-
-    /// <summary>
-    /// Remaining duration of the first-run grace window, or <c>null</c> if the
-    /// window was never started or has already expired. The LicenseViewModel uses this
-    /// to render the countdown on the License page for <see cref="LicenseStatus.FirstRunGrace"/>.
-    /// </summary>
-    public TimeSpan? GetTrialTimeRemaining() => ReadFirstRunGraceState().Remaining;
 
     /// <summary>
     /// True iff the free trial was started on this device AND its window has run out
@@ -1971,6 +2080,10 @@ public sealed class LicenseService
     // Admits exactly one in-flight activation across the whole app — see ActivateAsync.
     private readonly SingleFlight _activationFlight = new();
 
+    // Keys whose last activation a web page answered, with the device count before it; touched only inside the flight (LIC-51).
+    // shortcut: in memory, so a restart forgets it, upgrade when the licence service can look up an attempt (LIC-41).
+    private readonly Dictionary<string, (int? UsageBefore, bool Warned)> _unconfirmedActivations = new(StringComparer.OrdinalIgnoreCase);
+
     // On the singleton so a warning outlives the transient view that raised it; one per operation (LIC-9).
     private readonly object _seatIncidentLock = new();
     private SeatIncident[] _seatIncidents = [];
@@ -2081,11 +2194,11 @@ public sealed class LicenseService
     }
 
     // The complete set of string-typed license-state settings keys written by ActivateAsync's
-    // persist block / cleared by ClearLocalLicenseState. Snapshot source for the activation
-    // rollback — keep in sync with both when adding license state. The free-trial keys are NOT
+    // persist block — keep in sync with it when adding license state. The activation rollback's
+    // snapshot and ClearLocalLicenseState both loop over it. The free-trial keys are NOT
     // here (LIC-21 PR A): the trial window is device state that licensing never writes, restores
     // or clears.
-    private static readonly string[] LicenseStateStringKeys =
+    internal static readonly string[] LicenseStateStringKeys =
     {
         AppDefaults.LicenseKey,
         AppDefaults.LicenseInstanceId,
@@ -2120,6 +2233,11 @@ public sealed class LicenseService
         $"It may still count toward your device limit — contact {VoiceWinkUrls.SupportEmail} to check " +
         "whether it was activated.";
 
+    private static readonly string ServerUnreachableMessage =
+        "Could not reach the license server. Check your internet connection and try again — " +
+        $"if activation keeps failing, contact {VoiceWinkUrls.SupportEmail} in case an earlier " +
+        "attempt was recorded.";
+
     /// <summary>
     /// Clear this machine's license state, reporting WHICH outcome occurred — the caller's
     /// advice differs completely between "a newer activation was deliberately preserved"
@@ -2140,18 +2258,10 @@ public sealed class LicenseService
                 Logger.Information("A newer activation landed during deactivation — preserving its local state");
                 return LicenseClearOutcome.NewerActivationPreserved;
             }
-            _settings.SetString(AppDefaults.LicenseKey, "");
-            _settings.SetString(AppDefaults.LicenseInstanceId, "");
-            _settings.SetString(AppDefaults.LicenseMachineId, "");
-            _settings.SetString(AppDefaults.LicenseLastValidatedUtc, "");
             // The free-trial stamp survives a deactivation (LIC-21 PR A): the user returns to the
             // REMAINING trial, or to "has ended" — never to a fresh window.
-            _settings.SetString(AppDefaults.LicenseDisabledUtc, "");
-            _settings.SetString(AppDefaults.LicenseKeyExpiresAtUtc, "");
-            _settings.SetString(AppDefaults.LicenseBindingProofDigest, "");
-            _settings.SetString(AppDefaults.LicenseIdentityMismatchUtc, "");
-            _settings.SetString(AppDefaults.LicenseBindingMismatchDigest, "");
-            _settings.SetString(AppDefaults.LicenseValidationRefusedUtc, "");
+            foreach (var key in LicenseStateStringKeys)
+                _settings.SetString(key, "");
             // Reset counts to the "unknown" sentinel (-1) — after a deactivate there is no
             // active license; -1 is what GetActivationCounts maps back to null (LIC-17).
             _settings.SetInt(AppDefaults.LicenseActivationLimit, -1);

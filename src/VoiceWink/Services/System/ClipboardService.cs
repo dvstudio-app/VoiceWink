@@ -19,7 +19,7 @@ public sealed class ClipboardService
     private readonly PasteDeliveryVerifier _deliveryVerifier;
 
     // Count of deferred clipboard-restore tasks still pending (paste → wait → restore). Read by
-    // PasteRestoreMaintenanceSource so the update/reset gate waits for an in-flight restore.
+    // MaintenanceSourcesWiring's probe so the update/reset gate waits for an in-flight restore.
     private int _pendingRestores;
 
     // PST-19: the newest scheduled restore, borrowed by a paste inside its delay. Touched under _writeLease.

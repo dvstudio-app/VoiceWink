@@ -202,26 +202,10 @@ public sealed class AppModeManager
 
     /// <summary>
     /// Get templates not yet added. A template is excluded if any of its process patterns
-    /// overlap (case-insensitive) with any existing config's patterns.
+    /// overlap (case-insensitive) with any existing config's patterns, or its SeedKey is present (UPD-4).
     /// </summary>
-    public AppModeTemplate[] GetAvailableTemplates()
-    {
-        var existingPatterns = GetConfigs()
-            .SelectMany(c => c.ProcessPatterns)
-            .Where(p => !string.IsNullOrWhiteSpace(p))
-            .Select(p => p.ToUpperInvariant())
-            .ToHashSet();
-
-        var existingSeedKeys = GetConfigs()
-            .Where(c => !string.IsNullOrEmpty(c.SeedKey))
-            .Select(c => c.SeedKey!)
-            .ToHashSet();
-
-        return AppModeTemplates.All
-            .Where(t => !t.ProcessPatterns.Any(p => existingPatterns.Contains(p.ToUpperInvariant()))
-                     && !existingSeedKeys.Contains(t.Key))  // UPD-4: don't re-offer a renamed/edited seeded default
-            .ToArray();
-    }
+    public AppModeTemplate[] GetAvailableTemplates() =>
+        AppModeTemplates.All.Where(CanAddFromTemplate).ToArray();
 
     /// <summary>
     /// Add a new config from a template. Returns false if patterns overlap with existing configs.
@@ -304,23 +288,6 @@ public sealed class AppModeManager
         !string.IsNullOrEmpty(template.Key) && GetConfigs().Any(c => c.SeedKey == template.Key);
 
     /// <summary>
-    /// Detect active App Mode based on current foreground window.
-    /// Returns matching config or null if no match.
-    /// <para><b>Avoid on the UI thread under contention</b> —
-    /// <see cref="IActiveWindowService.GetActiveProcessName"/> internally
-    /// calls <c>Process.GetProcessById</c>, which blocked the UI dispatcher
-    /// for 2.25 s on 2026-05-21 (Excel + OBS + Teams active). UI-thread
-    /// callers should use
-    /// <see cref="DetectActiveAppModeAsync(int?, TimeSpan, CancellationToken)"/>
-    /// instead.</para>
-    /// </summary>
-    public AppModeConfig? DetectActiveAppMode()
-    {
-        var processName = _activeWindow.GetActiveProcessName();
-        return DetectActiveAppMode(processName);
-    }
-
-    /// <summary>
     /// Detect active App Mode using a previously-captured target-window
     /// PID, with the slow <c>Process.GetProcessById</c> lookup off the UI
     /// thread via <see cref="Helpers.BoundedComCall.RunBoundedAsync{T}"/>.
@@ -396,7 +363,7 @@ public sealed class AppModeManager
 
     /// <summary>
     /// Detect active App Mode for a given process name.
-    /// Internal for testability — allows unit tests to bypass the P/Invoke path.
+    /// Internal for testability — allows unit tests to bypass the process lookup.
     ///
     /// <para><b>Privacy contract (SEC-3).</b> Both values on these lines are PII-class and both
     /// lines are at or above Sentry's <c>Information</c> breadcrumb threshold: the process name
@@ -416,7 +383,7 @@ public sealed class AppModeManager
     internal AppModeConfig? DetectActiveAppMode(string? processName) =>
         DetectAppRule(processName, GetConfigs()).Mode;
 
-    /// <summary>TRN-118: an empty process name, or a timed-out pattern on an earlier local-model rule, leaves the answer unknown.</summary>
+    /// <summary>TRN-118: an empty process name, or a timed-out pattern on an earlier local-model or no-enhancement rule, leaves the answer unknown.</summary>
     internal static AppRuleDetection DetectAppRule(string? processName, IReadOnlyList<AppModeConfig> allConfigs)
     {
         if (string.IsNullOrEmpty(processName))
@@ -438,8 +405,8 @@ public sealed class AppModeManager
             }
             catch (global::System.Text.RegularExpressions.RegexMatchTimeoutException tex)
             {
-                // TRN-118: only a skipped rule that names a local model can hide a local choice.
-                if (Helpers.AppRuleModelGuard.AnyEnabledRuleNamesLocalModel(new[] { config }))
+                // TRN-118/APM-7: only a skipped rule that names a local model or asks for no enhancement can hide such a choice.
+                if (config.NoEnhancement || Helpers.AppRuleModelGuard.AnyEnabledRuleNamesLocalModel(new[] { config }))
                     known = false;
                 Logger.Warning(tex, "App Mode pattern match timed out — skipping to next: appMode={AppModeName}",
                     Helpers.LogValueSanitizer.SingleLine(config.Name));

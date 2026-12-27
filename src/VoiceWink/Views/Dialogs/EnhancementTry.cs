@@ -160,7 +160,7 @@ internal sealed class EnhancementTry
         catch (Exception ex)
         {
             LogRun(OperationTiming.Describe(ex, run.Token));
-            if (ex is HttpRequestException or InvalidOperationException or TimeoutException or InvalidApiKeyFormatException)
+            if (ProviderFailure.IsNoise(ex))
                 Logger.Warning("Enhancement try failed: {ErrorType}: {Error}", ex.GetType().Name, ex.Message);
             else
                 Logger.Write(SessionErrorBudget.LevelFor("enhancement-try:" + ex.GetType().Name), ex, "Enhancement try failed");
@@ -212,7 +212,7 @@ internal sealed class EnhancementTry
         _resultLabel.Visibility = _resultBox.Visibility = Visibility.Collapsed;
         if (text is null) return;
         AppDialog.AnnounceLiveRegion(_status);
-        _status.StartBringIntoView();
+        AppDialog.ScrollTo(_status);
     }
 
     private void ShowResult(string text)
@@ -222,6 +222,6 @@ internal sealed class EnhancementTry
         _resultBox.Text = text;
         _resultLabel.Visibility = _resultBox.Visibility = Visibility.Visible;
         AppDialog.AnnounceLiveRegion(_resultLabel);
-        _resultBox.StartBringIntoView();
+        AppDialog.ScrollTo(_resultBox);
     }
 }

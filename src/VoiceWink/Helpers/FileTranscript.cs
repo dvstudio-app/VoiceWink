@@ -1,6 +1,7 @@
 using System.Text;
 using VoiceWink.Models.Entities;
 using VoiceWink.Services.Data;
+using VoiceWink.Services.System;
 
 namespace VoiceWink.Helpers;
 
@@ -61,6 +62,13 @@ internal sealed class FileTranscript
     public required string ModelName { get; init; }
     public string? Language { get; init; }
     public double AudioSeconds { get; init; }
+
+    /// <summary>TRN-120: parts of the audio the engine returned no text for.</summary>
+    public int LostChunks { get; init; }
+
+    /// <summary>TRN-120: the audio file's full path, to run it again; private data, never logged or stored.</summary>
+    public string? SourcePath { get; init; }
+
     public long FinishedAtTicks { get; init; } = Environment.TickCount64;
 
     public HistoryState History { get; private set; }
@@ -151,6 +159,17 @@ internal sealed class FileTranscript
         RowWriteDisposition.Disabled => "Not saved: turn on History on the History page first.",
         _ => "Couldn't save to History. Try again.",
     };
+
+    /// <summary>How long auto-delete keeps a History entry, read as <c>TranscriptionCleanupService</c> reads it; null while it is off (HIS-27).</summary>
+    public static int? RetentionMinutes(SettingsService settings) =>
+        settings.GetBoolDefaulted(AppDefaults.IsTranscriptionCleanupEnabled)
+            ? settings.GetInt(AppDefaults.TranscriptionRetentionMinutes, 10080)
+            : null;
+
+    /// <summary>The History page's line on how long entries stay (HIS-27).</summary>
+    public static string HistoryKeptLine(int? retentionMinutes) => retentionMinutes is { } minutes
+        ? $"Kept on this PC and deleted after {RetentionText(minutes)}"
+        : "Kept on this PC until you delete it";
 
     private static string RetentionText(int minutes) => minutes switch
     {

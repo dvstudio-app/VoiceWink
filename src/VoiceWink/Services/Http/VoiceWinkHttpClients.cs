@@ -23,13 +23,15 @@ namespace VoiceWink.Services.Http;
 /// <item><c>local-ai</c> (LAI-1) — the user's own AI server: 2 min Timeout, NO retry
 /// handler, connect-bounded + translated, no proxy, no redirects. Its one retry — once, on an
 /// HTTP 5xx — lives in <c>LocalServerClient.EnhanceAsync</c>, not in this pipeline.</item>
-/// <item><c>downloads</c> — 10 min Timeout, untouched: ModelDownloadManager owns its
+/// <item><c>downloads</c> — 10 min Timeout, no retry: ModelDownloadManager owns its
 /// bounded-retry + HTTP-Range-resume + stall machinery.</item>
 /// <item><c>licensing</c> — 30 s Timeout, retry handler attached but disabled
 /// per-request by LicenseService (the user-facing error must reflect the LATEST
 /// server state — do not re-enable, see CLAUDE.md); connect-bounded + translated,
 /// no redirects (LIC-34).</item>
+/// <item><c>connection-check</c> (NET-16) — 10 s Timeout, no retry, no redirects, no cookies: one bare HEAD per address.</item>
 /// </list>
+/// <c>ai</c>, <c>images</c>, <c>transcription</c>, <c>downloads</c> and <c>connection-check</c> also carry <see cref="NetworkFilterHandler"/> (NET-16).
 /// </summary>
 internal static class VoiceWinkHttpClients
 {
@@ -47,6 +49,9 @@ internal static class VoiceWinkHttpClients
 
     /// <summary>LAI-2: the named client for the bundled llama-server (see its registration).</summary>
     internal const string LlamaLocal = "llama-local";
+
+    /// <summary>NET-16: the named client of Settings' Check connection (see its registration).</summary>
+    internal const string ConnectionCheck = "connection-check";
 
     /// <summary>PRV-7: innermost on every client that carries content; GetRequiredService so a container without settings cannot build one.</summary>
     private static LocalOnlyHandler LocalOnly(IServiceProvider sp, bool allowThisPc)
@@ -71,6 +76,7 @@ internal static class VoiceWinkHttpClients
     {
         services.AddTransient<RetryingHandler>();
         services.AddTransient<ConnectTimeoutTranslatingHandler>();
+        services.AddTransient<NetworkFilterHandler>();
 
         services.AddHttpClient("ai", c =>
             {
@@ -79,6 +85,7 @@ internal static class VoiceWinkHttpClients
             })
             .AddHttpMessageHandler<RetryingHandler>()
             .AddHttpMessageHandler<ConnectTimeoutTranslatingHandler>()
+            .AddHttpMessageHandler<NetworkFilterHandler>()
             .AddHttpMessageHandler(sp => LocalOnly(sp, allowThisPc: false))
             .UseSocketsHttpHandler((h, _) => h.ConnectTimeout = ConnectTimeout);
         // 5 min, cut from 10 on 2026-09-16 and set by MEASUREMENT plus the retry arithmetic
@@ -117,6 +124,7 @@ internal static class VoiceWinkHttpClients
         services.AddHttpClient("images", c => c.Timeout = TimeSpan.FromMinutes(5))
             .AddHttpMessageHandler<RetryingHandler>()
             .AddHttpMessageHandler<ConnectTimeoutTranslatingHandler>()
+            .AddHttpMessageHandler<NetworkFilterHandler>()
             .AddHttpMessageHandler(sp => LocalOnly(sp, allowThisPc: false))
             .UseSocketsHttpHandler((h, _) => h.ConnectTimeout = ConnectTimeout);
         services.AddHttpClient("transcription", c =>
@@ -125,6 +133,7 @@ internal static class VoiceWinkHttpClients
                 c.MaxResponseContentBufferSize = HttpResponseExtensions.MaxTextResponseBytes;
             })
             .AddHttpMessageHandler<ConnectTimeoutTranslatingHandler>()
+            .AddHttpMessageHandler<NetworkFilterHandler>()
             .AddHttpMessageHandler(sp => LocalOnly(sp, allowThisPc: false))
             .UseSocketsHttpHandler((h, _) => h.ConnectTimeout = ConnectTimeout);
         // TRN-29: the resident parakeet-server on loopback. NEITHER handler, on purpose: no
@@ -161,7 +170,8 @@ internal static class VoiceWinkHttpClients
                 h.UseProxy = false;
                 h.AllowAutoRedirect = false;
             });
-        services.AddHttpClient("downloads", c => c.Timeout = TimeSpan.FromMinutes(10));
+        services.AddHttpClient("downloads", c => c.Timeout = TimeSpan.FromMinutes(10))
+            .AddHttpMessageHandler<NetworkFilterHandler>();
         // LIC-34: a connect timeout means this connection carried nothing; no redirects, so it is never a hop after a POST that arrived.
         services.AddHttpClient("licensing", c => c.Timeout = TimeSpan.FromSeconds(30))
             .AddHttpMessageHandler<RetryingHandler>()
@@ -171,6 +181,10 @@ internal static class VoiceWinkHttpClients
                 h.ConnectTimeout = ConnectTimeout;
                 h.AllowAutoRedirect = false;
             });
+        // NET-16: the default proxy on purpose, the way the real requests go; the install reports' no-redirect, no-cookie policy.
+        services.AddHttpClient(ConnectionCheck, c => c.Timeout = ConnectTimeout)
+            .AddHttpMessageHandler<NetworkFilterHandler>()
+            .UseSocketsHttpHandler((h, _) => ConfigureInstallReportHandler(h, ConnectTimeout));
         // dvstudio-metrics #85: the one-time first-check report (Privacy §4.5). One GET to
         // updates.voicewink.app whose ANY response ends it. No retry handler — InstallSourceReporter
         // owns the three-attempt budget and counts each attempt before sending, so a handler replay

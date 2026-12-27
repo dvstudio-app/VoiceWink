@@ -58,23 +58,15 @@ public sealed class ModelsPage : Page
         // UI-12: the GPU row's status line follows the self-test as it runs — raised on the
         // warm-up's thread, so hop to the dispatcher and honour the unload fence like every
         // other queued rebuild here.
-        _onGpuSelfTestChanged = () => DispatcherQueue.TryEnqueue(() =>
-        {
-            if (_isUnloaded) return;
-            RefreshGpuAdvisory();
-        });
+        _onGpuSelfTestChanged = () => this.EnqueueWhileLoaded(Detach, RefreshGpuAdvisory);
         // A speech speed check stores its time off the UI thread and raises no ViewModel event,
         // so without this an open page kept the estimate (Kimi diff r2).
-        _onSpeedMeasured = () => DispatcherQueue.TryEnqueue(() =>
-        {
-            if (_isUnloaded) return;
-            RefreshModelList();
-        });
+        _onSpeedMeasured = () => this.EnqueueWhileLoaded(Detach, RefreshModelList);
         _vmPropertyChanged = (_, e) =>
         {
             if (e.PropertyName is nameof(ModelManagementViewModel.SelectedModelName)
                 or nameof(ModelManagementViewModel.SelectedLanguage))
-                RefreshModelList();
+                this.EnqueueWhileLoaded(Detach, RefreshModelList);
         };
         // No constructor rebuild: the fence below starts CLOSED and Loaded performs the
         // initial rebuild (Codex R2 — a page that never loads, e.g. MainWindow's handled
@@ -112,7 +104,10 @@ public sealed class ModelsPage : Page
     // tree can't subscribe anything that no unload will ever detach.
     private bool _isUnloaded = true;
 
-    private void OnUnloaded(object sender, RoutedEventArgs e)
+    private void OnUnloaded(object sender, RoutedEventArgs e) => Detach();
+
+    // Not called from RefreshModelList: Loaded queues the first build, and a wrong IsLoaded there would leave the page empty (HIS-30).
+    private void Detach()
     {
         _isUnloaded = true;
         _viewModel.PropertyChanged -= _vmPropertyChanged;
@@ -142,12 +137,12 @@ public sealed class ModelsPage : Page
         var header = AppTheme.CreatePageHeader("Models", "Select a built-in or cloud model for transcription.");
 
         // ── Default model info card ───────────────────────────────────
-        var activeModelSection = AppTheme.CreateSectionHeader("Active Model");
+        var activeModelSection = AppTheme.CreateSectionHeader("Active model");
         activeModelSection.Margin = new Thickness(0, 0, 0, 12); // reduce top gap after page header
         var defaultModelCard = CreateDefaultModelCard();
 
         // ── Local Models section ──────────────────────────────────────
-        var localSection = AppTheme.CreateSectionHeader("Built-in Models");
+        var localSection = AppTheme.CreateSectionHeader("Built-in models");
         var localRoute = CreateSectionRouteLine("Audio stays on this PC.");
         // UI-11: the GPU acceleration row leads the section, above the rows whose speed stars it
         // governs — those are rendered per engine from LocalComputeSnapshot, so this is the one
@@ -160,7 +155,7 @@ public sealed class ModelsPage : Page
         var languageCombo = BuildLanguageCombo();
 
         // ── Cloud Providers section ─────────────────────────────────
-        var cloudSection = AppTheme.CreateSectionHeader("Cloud Providers");
+        var cloudSection = AppTheme.CreateSectionHeader("Cloud providers");
         var cloudRoute = CreateSectionRouteLine("Audio is sent to the provider you choose.");
         // UI-56: once for the section, because each provider's own header row is full.
         var cloudIntro = new FlowPanel
@@ -366,12 +361,13 @@ public sealed class ModelsPage : Page
 
         var titleBlock = new TextBlock
         {
-            Text = "Transcription Language",
+            Text = "Transcription language",
             FontSize = 14,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
             VerticalAlignment = VerticalAlignment.Center
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLabeledBy(combo, titleBlock); // SET-6: also how a search result finds it
 
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -711,7 +707,7 @@ public sealed class ModelsPage : Page
         PropertyChangedEventHandler stateHandler = (_, e) =>
         {
             if (e.PropertyName is nameof(ModelItemViewModel.IsDownloaded) or nameof(ModelItemViewModel.IsDownloading))
-                RefreshModelList();
+                this.EnqueueWhileLoaded(Detach, RefreshModelList);
         };
         model.PropertyChanged += stateHandler;
         _modelHandlers.Add((model, stateHandler));
@@ -845,9 +841,8 @@ public sealed class ModelsPage : Page
                         // The English-only confirmation dialog that used to sit here is gone with the
                         // rows it guarded (2026-08-03): no catalogue model is English-only, so it could
                         // only ever protect an unreachable state. `EnglishOnlyModelNaming.IsEnglishOnly`
-                        // survives for the two places where getting it wrong is silent — recognition
-                        // language and tokenizer vocabulary — but there is nothing left to warn about
-                        // at selection time.
+                        // survives for the recognition language, where getting it wrong is silent, but
+                        // there is nothing left to warn about at selection time.
                         AppTheme.SetButtonEnabled(select, false, "Loading...");
                         await _viewModel.SelectModelCommand.ExecuteAsync(model);
                         RefreshModelList();
@@ -894,15 +889,32 @@ public sealed class ModelsPage : Page
         {
             var downloadBtn = AppTheme.CreateCompactButton("Download", isAccent: true);
             downloadBtn.MinWidth = AppTheme.ModelCardControlMinWidth;
-            downloadBtn.Click += async (_, _) =>
-            {
-                AppTheme.SetButtonEnabled(downloadBtn, false);
-                rightPanel.Children.Remove(downloadBtn);
-                rightPanel.Children.Add(CreateDownloadProgressPanel(model));
+            var installBtn = AppTheme.CreateCompactButton(InstallFromFileDialog.Title);
 
-                await _viewModel.DownloadModelCommand.ExecuteAsync(model);
+            async Task RunAsync(Func<Task> work)
+            {
+                // The page or this row can be gone by the time a file is picked (NET-16); a panel added then would never let go of the view model.
+                if (!_isUnloaded && rightPanel.IsLoaded)
+                {
+                    rightPanel.Children.Remove(downloadBtn);
+                    rightPanel.Children.Remove(installBtn);
+                    rightPanel.Children.Add(CreateDownloadProgressPanel(model));
+                }
+
+                await work();
                 RefreshModelList();
+            }
+
+            downloadBtn.Click += async (_, _) => await RunAsync(() => _viewModel.DownloadModelCommand.ExecuteAsync(model));
+            installBtn.Click += async (_, _) =>
+            {
+                if (PredefinedModels.Models.FirstOrDefault(m => m.Name == model.Name) is { } descriptor
+                    && await InstallFromFileDialog.OpenAsync(XamlRoot, descriptor) is { } picked)
+                {
+                    await RunAsync(() => _viewModel.InstallModelFromFileAsync(model, picked));
+                }
             };
+            rightPanel.Children.Add(installBtn);
             rightPanel.Children.Add(downloadBtn);
         }
 
@@ -912,13 +924,7 @@ public sealed class ModelsPage : Page
         // removed the same day the flip merged.
 
         // ── Assemble card grid ────────────────────────────────────────
-        var grid = new Grid { ColumnSpacing = 16 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(leftPanel, 0);
-        Grid.SetColumn(rightPanel, 1);
-        grid.Children.Add(leftPanel);
-        grid.Children.Add(rightPanel);
+        var grid = LocalModelsSection.ModelRow(leftPanel, rightPanel);
 
         // Error message (hidden when empty)
         var errorText = new TextBlock
@@ -934,7 +940,7 @@ public sealed class ModelsPage : Page
         {
             if (e.PropertyName == nameof(ModelItemViewModel.ErrorMessage))
             {
-                DispatcherQueue.TryEnqueue(() =>
+                this.EnqueueWhileLoaded(Detach, () =>
                 {
                     errorText.Text = model.ErrorMessage;
                     errorText.Visibility = string.IsNullOrEmpty(model.ErrorMessage)
@@ -1003,7 +1009,7 @@ public sealed class ModelsPage : Page
         {
             if (e.PropertyName == nameof(ModelItemViewModel.DownloadProgress))
             {
-                DispatcherQueue.TryEnqueue(() =>
+                this.EnqueueWhileLoaded(Detach, () =>
                 {
                     progressBar.Value = model.DownloadProgress * 100;
                     progressText.Text = DownloadProgressText.Percent(model.DownloadProgress);
@@ -1062,25 +1068,19 @@ public sealed class ModelsPage : Page
             VerticalAlignment = VerticalAlignment.Center
         }.AsHeading(3);
 
-        var headerLeft = new StackPanel
+        // UI-69: the name left, the key parts right, wrapping where the window is too narrow for one line.
+        var header = new FlowPanel
         {
-            Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalSpacing = 8,
+            VerticalSpacing = 8,
+            StretchItems = true,
+            PushAfterFirst = true,
             Children = { providerName }
         };
 
-        var headerRight = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-
         // The key check's status, on its own line under the header (see AddApiKeyEntry).
-        var keyStatusPanel = new StackPanel
+        var keyStatusPanel = new Border
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
             HorizontalAlignment = HorizontalAlignment.Right,
             Visibility = Visibility.Collapsed
         };
@@ -1097,7 +1097,7 @@ public sealed class ModelsPage : Page
         {
             var (consoleLink, applyConsoleLink) = AppTheme.CreateInlineLink(12);
             applyConsoleLink(consoleUrl, hasKey ? "Manage API key" : "Get API key");
-            headerRight.Children.Add(consoleLink);
+            header.Children.Add(consoleLink);
         }
 
         if (hasKey)
@@ -1139,27 +1139,19 @@ public sealed class ModelsPage : Page
 
             editLink.Tapped += (_, _) =>
             {
-                headerRight.Children.Remove(savedPanel);
-                AddApiKeyEntry(headerRight, keyStatusPanel, providerKey, isEditing: true);
+                header.Children.Remove(savedPanel);
+                AddApiKeyEntry(header, keyStatusPanel, provider, isEditing: true);
             };
 
-            headerRight.Children.Add(savedPanel);
+            header.Children.Add(savedPanel);
         }
         else
         {
             // Show inline API key entry
-            AddApiKeyEntry(headerRight, keyStatusPanel, providerKey);
+            AddApiKeyEntry(header, keyStatusPanel, provider);
         }
 
-        var headerGrid = new Grid();
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(headerLeft, 0);
-        Grid.SetColumn(headerRight, 1);
-        headerGrid.Children.Add(headerLeft);
-        headerGrid.Children.Add(headerRight);
-
-        groupPanel.Children.Add(headerGrid);
+        groupPanel.Children.Add(header);
         groupPanel.Children.Add(keyStatusPanel);
 
         // ── Model cards within this provider ────────────────────
@@ -1176,13 +1168,13 @@ public sealed class ModelsPage : Page
         const string dictionaryToggleLead = "Improves recognition of dictionary and trigger words. ";
         if (provider == ModelProvider.Deepgram)
         {
-            groupPanel.Children.Add(CreateDictionaryToggleRow(
+            groupPanel.Children.Add(CreateDictionaryToggleRow(provider,
                 AppDefaults.DeepgramKeytermsEnabled,
                 dictionaryToggleLead + "Words are sent in the request URL and may be logged."));
         }
         else if (provider == ModelProvider.ElevenLabs)
         {
-            groupPanel.Children.Add(CreateDictionaryToggleRow(
+            groupPanel.Children.Add(CreateDictionaryToggleRow(provider,
                 AppDefaults.ElevenLabsKeytermsEnabled,
                 dictionaryToggleLead + "Up to 100 terms; adds 20% to the transcription cost."));
         }
@@ -1192,7 +1184,7 @@ public sealed class ModelsPage : Page
             // device" while the toggle is off, which is not something this row can promise — AI
             // enhancement can carry vocabulary to a provider by a completely separate path. A
             // privacy claim that is true of one subsystem and false of the app is worse than none.
-            groupPanel.Children.Add(CreateDictionaryToggleRow(
+            groupPanel.Children.Add(CreateDictionaryToggleRow(provider,
                 AppDefaults.OpenAIKeywordsEnabled,
                 // "sent with GPT Transcribe only" is implementation truth. An earlier draft said the
                 // other OpenAI models "don't accept them" — a claim about OpenAI's API we cannot
@@ -1225,7 +1217,7 @@ public sealed class ModelsPage : Page
     /// ABSENT, so a malformed stored value returns whatever literal each caller passed, and a UI
     /// literal that merely happens to match the request literal today is one edit from disagreeing.</para>
     /// </summary>
-    private UIElement CreateDictionaryToggleRow(string settingKey, string disclosureText)
+    private UIElement CreateDictionaryToggleRow(ModelProvider provider, string settingKey, string disclosureText)
     {
         var settings = App.Services.GetRequiredService<SettingsService>();
 
@@ -1268,6 +1260,7 @@ public sealed class ModelsPage : Page
             Margin = new Thickness(12, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, $"{label.Text}, {provider}"); // SET-6: three switches share the label
         toggle.Toggled += (_, _) =>
             settings.SetBool(settingKey, toggle.IsOn);
 
@@ -1287,8 +1280,9 @@ public sealed class ModelsPage : Page
     /// header row it took the width from the provider name, which shrank to "Ele" beside
     /// "Invalid API key" (owner report 2026-10-10).
     /// </summary>
-    private void AddApiKeyEntry(StackPanel container, StackPanel statusPanel, string providerKey, bool isEditing = false)
+    private void AddApiKeyEntry(FlowPanel container, Border statusPanel, ModelProvider provider, bool isEditing = false)
     {
+        var providerKey = provider.ToString().ToLowerInvariant();
         var existingKey = _apiKeyManager.GetApiKey(providerKey);
         var passwordBox = new PasswordBox
         {
@@ -1309,9 +1303,7 @@ public sealed class ModelsPage : Page
             FontSize = 12,
             VerticalAlignment = VerticalAlignment.Center
         };
-        statusPanel.Children.Clear();
-        statusPanel.Children.Add(statusIcon);
-        statusPanel.Children.Add(statusLabel);
+        statusPanel.Child = AppTheme.CreateStatusLine(statusIcon, statusLabel);
         statusPanel.Visibility = Visibility.Collapsed;
 
         var saveBtn = AppTheme.CreateCompactButton("Save", isAccent: true);
@@ -1404,8 +1396,7 @@ public sealed class ModelsPage : Page
                     }
                     statusIcon.Glyph = "\uE7BA"; // Warning
                     statusIcon.Foreground = AppTheme.Brush(AppTheme.WarningText);
-                    statusLabel.Text = check.Reason == Helpers.ApiKeyCheck.ReasonLocalOnly
-                        ? Helpers.LocalOnlyMode.KeySavedText : "Could not validate — key saved";
+                    statusLabel.Text = Helpers.ApiKeyCheck.KeySavedText(check.UserText);
                     statusLabel.Foreground = AppTheme.Brush(AppTheme.WarningText);
                     RefreshRouteTag();
                 }
@@ -1433,7 +1424,7 @@ public sealed class ModelsPage : Page
             }
         };
 
-        container.Children.Add(passwordBox);
+        container.Children.Add(AppTheme.WithClearButton(passwordBox, $"Clear {provider} API key box"));
         container.Children.Add(saveBtn);
 
         if (isEditing)
@@ -1489,6 +1480,7 @@ public sealed class ModelsPage : Page
             FontSize = 14,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = AppTheme.Brush(AppTheme.TextPrimary),
+            TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center
         };
 
@@ -1509,13 +1501,13 @@ public sealed class ModelsPage : Page
             Children = { nameBlock, cloudDescBlock }
         };
 
-        var leftPanel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { iconBorder, cloudTextPanel },
-            Spacing = 10
-        };
+        // A Grid, because a horizontal StackPanel never wraps its text (NET-16).
+        var leftPanel = new Grid { ColumnSpacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        leftPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        leftPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(cloudTextPanel, 1);
+        leftPanel.Children.Add(iconBorder);
+        leftPanel.Children.Add(cloudTextPanel);
 
         // ── Right side: select button or active badge ───────────
         var rightPanel = new StackPanel
@@ -1570,13 +1562,7 @@ public sealed class ModelsPage : Page
         }
 
         // ── Assemble row grid ───────────────────────────────────
-        var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(leftPanel, 0);
-        Grid.SetColumn(rightPanel, 1);
-        grid.Children.Add(leftPanel);
-        grid.Children.Add(rightPanel);
+        var grid = LocalModelsSection.ModelRow(leftPanel, rightPanel);
 
         // Subtle separator line between model rows
         return new Border

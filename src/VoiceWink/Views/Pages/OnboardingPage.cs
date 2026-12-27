@@ -1,6 +1,7 @@
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Serilog;
 using VoiceWink.Controls;
@@ -182,6 +183,9 @@ public sealed class OnboardingPage : Page
         Unloaded += (_, _) => CloseMicrophonePanel();
         Unloaded += (_, _) => _hotkeyCheck?.SetActive(false);
         PreviewKeyDown += (_, e) => e.Handled |= _hotkeyCheck?.Takes(e.Key) == true;
+        // ONB-24: a held Enter, or a second one inside the double-click hold, would press the next step's focused control too.
+        PreviewKeyDown += (_, e) => e.Handled |= e.Key == global::Windows.System.VirtualKey.Enter
+            && (e.KeyStatus.WasKeyDown || !_contentPanel.IsHitTestVisible);
         foreach (var row in _speechModels.Models)
             row.PropertyChanged += OnSpeechDownloadStateChanged;
         Unloaded += (_, _) =>
@@ -283,6 +287,34 @@ public sealed class OnboardingPage : Page
         _pointerHoldTimer.Start();
     }
 
+    private const string BackTag = "setup-back";
+
+    // Set by a step whose first control Enter must not press; such a step is never cached.
+    private Control? _stepFocus;
+
+    /// <summary>ONB-24: each step takes the focus itself; WinUI otherwise hands it to the download card's Cancel when the old step's button goes away.</summary>
+    private void FocusStepWhenShown()
+    {
+        var shown = (FrameworkElement)_contentPanel.Children[^1];
+        shown.Loaded += OnLoaded;
+
+        void OnLoaded(object sender, RoutedEventArgs e)
+        {
+            shown.Loaded -= OnLoaded;
+            var target = _stepFocus ?? FocusManager.FindFirstFocusableElement(_contentPanel);
+            // The speech step shows its own download card above the buttons.
+            var firstIsCancel = _step == SpeechStepIndex && !_useCloudTranscription && _watchedSpeechRow is { IsDownloading: true };
+            if (_stepFocus is null && (firstIsCancel || target is Button { Tag: BackTag }))
+                target = FocusManager.FindLastFocusableElement(_contentPanel);   // Continue
+            // Two option cards: the chosen one, so Enter does not change the choice.
+            else if (target is Button { Parent: Panel options })
+                target = options.Children.OfType<Button>().FirstOrDefault(
+                    card => Microsoft.UI.Xaml.Automation.AutomationProperties.GetItemStatus(card) == "Selected") ?? target;
+            if (target is not null)
+                _ = FocusManager.TryFocusAsync(target, FocusState.Programmatic);
+        }
+    }
+
     private void BuildUI()
     {
         _contentPanel = new StackPanel
@@ -339,6 +371,7 @@ public sealed class OnboardingPage : Page
         CloseMicrophonePanel();
         _hotkeyCheck?.SetActive(false);
         _refreshSpeechDownload = null;
+        _stepFocus = null;
         _step = step;
         _contentPanel.Children.Clear();
         HoldPointerClicksForDoubleClick();
@@ -377,6 +410,7 @@ public sealed class OnboardingPage : Page
         if (shouldCache && _stepCache.TryGetValue(step, out var cached))
         {
             _contentPanel.Children.Add(cached);
+            FocusStepWhenShown();
             if (step == 7) _hotkeyCheck?.SetActive(true);
             return;
         }
@@ -413,6 +447,7 @@ public sealed class OnboardingPage : Page
             _stepCache[step] = wrapper;
             _contentPanel.Children.Add(wrapper);
         }
+        FocusStepWhenShown();
     }
 
     // ────────────────────────────────────────────────────────────────
@@ -458,7 +493,7 @@ public sealed class OnboardingPage : Page
                 _earlySpeech.Want(null);
             ShowStep(OnboardingStepFlow.LegalStepIndex);
         }
-        var startBtn = AppTheme.CreateAccentButton("Get Started");
+        var startBtn = AppTheme.CreateAccentButton("Get started");
         startBtn.Click += (_, _) => Start(licenseFirst: false);
         AddButtonRow(startBtn);
 
@@ -503,8 +538,8 @@ public sealed class OnboardingPage : Page
 
     private void BuildLegalStep()
     {
-        AddStepHeader("Terms and Privacy",
-            "Please review and accept the End User Licence Agreement and Privacy Policy to continue.");
+        AddStepHeader("Terms and privacy",
+            "Please review and accept the End User License Agreement and Privacy Policy to continue.");
 
         var legal = _legal;
         if (!legal.BundleHealthy)
@@ -513,7 +548,7 @@ public sealed class OnboardingPage : Page
             _contentPanel.Children.Add(new TextBlock
             {
                 Text = "We couldn't load the EULA and Privacy Policy from this build. " +
-                       "Please reinstall VoiceWink — your settings, history, and licence are preserved.",
+                       "Please reinstall VoiceWink — your settings, history, and license are preserved.",
                 Foreground = AppTheme.Brush(AppTheme.WarningText),
                 FontSize = 13,
                 TextWrapping = TextWrapping.Wrap,
@@ -521,7 +556,9 @@ public sealed class OnboardingPage : Page
             });
             var exitBtn = AppTheme.CreateDangerButton("Exit");
             exitBtn.Click += (_, _) => Environment.Exit(0);
-            AddButtonRow(CreateBackButton(), exitBtn);
+            var backBtn = CreateBackButton();
+            _stepFocus = backBtn;   // Enter must not quit the app.
+            AddButtonRow(backBtn, exitBtn);
             return;
         }
 
@@ -670,8 +707,8 @@ public sealed class OnboardingPage : Page
 
     private void BuildLanguageStep()
     {
-        AddStepHeader("Choose Your Language",
-            "Select the language you'll speak most often. You can change this later in Settings.");
+        AddStepHeader("Choose your language",
+            "Select the language you'll speak most often. You can change this later on the Models page.");
 
         // Build sorted language list: Auto-detect first, then alphabetical by display name
         var languages = ModelManagementViewModel.SupportedLanguages;
@@ -828,7 +865,7 @@ public sealed class OnboardingPage : Page
 
     private void BuildTranscriptionChoiceStep()
     {
-        AddStepHeader("Choose Transcription Method",
+        AddStepHeader("Choose transcription method",
             "Transcribe using a built-in model or a cloud API. You can change this later.");
 
         // ── Cloud option card ──
@@ -836,14 +873,14 @@ public sealed class OnboardingPage : Page
             "\uE753",
             // NEITHER card says "Recommended" (ONB-1): the ask was a default, not a ranking, and
             // the pre-selected highlight is what carries the default.
-            "Cloud Transcription",
-            "Audio is sent to the provider you choose. Requires a free API key.",
+            "Cloud transcription",
+            "Audio is sent to the provider you choose. Requires an API key.",
             _useCloudTranscription);
 
         // ── Local option card ──
         var localBorder = CreateSelectableOption(
             "\uE7F8",
-            "Built-in Transcription",
+            "Built-in transcription",
             // Size resolves from the same catalogue row step 5 prints, so the mode-choice card and
             // the download screen cannot disagree. This was a hardcoded "~260 MB" defended as
             // deliberately model-agnostic — defensible while the recommendation was Whisper Small
@@ -893,7 +930,7 @@ public sealed class OnboardingPage : Page
     {
         if (_useCloudTranscription)
         {
-            AddStepHeader("Set Up Cloud Transcription",
+            AddStepHeader("Set up cloud transcription",
                 "Choose a provider and enter your API key.\nGroq offers a generous free tier.");
 
             var cloudPanel = new StackPanel { Spacing = 10 };
@@ -903,7 +940,7 @@ public sealed class OnboardingPage : Page
         }
         else
         {
-            AddStepHeader("Download Built-in Model");
+            AddStepHeader("Download built-in model");
 
             var localPanel = new StackPanel { Spacing = 10 };
             BuildLocalDetailPanel(localPanel);
@@ -975,7 +1012,7 @@ public sealed class OnboardingPage : Page
             var modelName = RecommendedLocalModel.Name;
             if (downloaded.Contains(modelName, ModelDiskReconciliation.NameComparer))
             {
-                var continueBtn = AppTheme.CreateAccentButton("Continue with Built-in Model");
+                var continueBtn = AppTheme.CreateAccentButton("Continue with built-in model");
                 continueBtn.Click += (_, _) => ShowStep(6);
                 AddButtonRow(CreateBackButton(), continueBtn);
             }
@@ -1069,12 +1106,12 @@ public sealed class OnboardingPage : Page
         {
             Orientation = Orientation.Horizontal,
             Spacing = 8,
-            Children = { apiKeyBox, saveKeyBtn }
+            Children = { AppTheme.WithClearButton(apiKeyBox, "Clear API key box"), saveKeyBtn }
         };
         // Make the password box stretch
         apiKeyBox.Width = 320;
 
-        cardPanel.Children.Add(CreateLabeledRow("API Key", apiKeyRow));
+        cardPanel.Children.Add(CreateLabeledRow("API key", apiKeyRow));
         cardPanel.Children.Add(keyStatusPanel);
 
         // Model row
@@ -1201,8 +1238,7 @@ public sealed class OnboardingPage : Page
                         return false;
                     }
                     committed = true;
-                    SetKeyStatus("\uE7BA", check.Reason == Helpers.ApiKeyCheck.ReasonLocalOnly
-                        ? Helpers.LocalOnlyMode.KeySavedText : "Could not validate — key saved", AppTheme.WarningText, true);
+                    SetKeyStatus("\uE7BA", Helpers.ApiKeyCheck.KeySavedText(check.UserText), AppTheme.WarningText, true);
                     return true;
                 }
 
@@ -1254,7 +1290,7 @@ public sealed class OnboardingPage : Page
         apiKeyBox.PasswordChanged += (_, _) => _keyInputGeneration++;
 
         // Select button — returned to caller for button row layout
-        var selectBtn = AppTheme.CreateAccentButton("Continue with Cloud Model");
+        var selectBtn = AppTheme.CreateAccentButton("Continue with cloud model");
         selectBtn.Click += async (_, _) =>
         {
             // Save and validate any key in the box (same logic as Save button)
@@ -1320,7 +1356,7 @@ public sealed class OnboardingPage : Page
     /// <c>BuildLocalDetailPanel</c>, which runs during panel CONSTRUCTION, so in that case merely
     /// navigating there rewrites the setting with no tap at all. (If the recommendation is not
     /// downloaded, reaching step 5 writes nothing.) The cloud branch persists only when
-    /// the user taps the dedicated "Continue with Cloud Model" button (see <c>SelectCloudModel</c>),
+    /// the user taps the dedicated "Continue with cloud model" button (see <c>SelectCloudModel</c>),
     /// and with no API key on file only on the SECOND tap, after a warning. So a hardcoded local
     /// default would silently convert a configured cloud user just by walking them to step 5; the old
     /// hardcoded cloud default could not do the reverse. Do NOT restate this as "writes on
@@ -1824,7 +1860,7 @@ public sealed class OnboardingPage : Page
     {
         var enhancement = App.Services.GetRequiredService<Services.AIEnhancement.AIEnhancementService>();
 
-        AddStepHeader("AI Enhancement (Optional)",
+        AddStepHeader("AI Enhancement (optional)",
             "Improve transcriptions with AI or generate images by voice.");
 
         // ── Provider config panel (shown when toggle is on) ──
@@ -1837,7 +1873,7 @@ public sealed class OnboardingPage : Page
 
         var toggleSetting = AppTheme.CreateToggleSetting(
             "Enable AI Enhancement",
-            "Turn on AI enhancement and image generation.",
+            "Clean up transcriptions with AI. You can also set up image generation here.",
             currentEnabled,
             isOn =>
             {
@@ -2177,9 +2213,9 @@ public sealed class OnboardingPage : Page
         {
             Orientation = Orientation.Horizontal,
             Spacing = 8,
-            Children = { apiKeyBox, saveKeyBtn }
+            Children = { AppTheme.WithClearButton(apiKeyBox, isImageModels ? "Clear API key box (images)" : "Clear API key box (text)"), saveKeyBtn }
         };
-        keyDetailsPanel.Children.Add(CreateLabeledRow("API Key", apiKeyRow));
+        keyDetailsPanel.Children.Add(CreateLabeledRow("API key", apiKeyRow));
         keyDetailsPanel.Children.Add(eKeyStatusPanel);
 
         // ── Model selection ──
@@ -2357,7 +2393,7 @@ public sealed class OnboardingPage : Page
                 // no rollback. `committed` (declared above the try) keeps the catch-all honest.
                 bool isValid = false;
                 bool couldNotValidate = false;
-                bool refusedByLocalOnly = false;
+                string? uncheckedReason = null;
                 List<string>? fetchedModels = null;
                 lockProviderBox();
                 try
@@ -2373,10 +2409,10 @@ public sealed class OnboardingPage : Page
                             : global::VoiceWink.Services.AIEnhancement.Providers.ModelCatalogQuery.Text,
                         showAll: false, ct: default);
                     fetchedModels = fetched.Models;
-                    // A NON-auth failure (geo-block, outage, timeout) must not read as a bad key —
+                    // A NON-auth failure (geo-block, refused network, outage, timeout) must not read as a bad key —
                     // it previously did, because Error was ignored and RawCount is 0 on failure.
                     // Aligns onboarding with EnhancementViewModel's posture (Codex plan r2).
-                    if (fetched.Error != null) { couldNotValidate = true; refusedByLocalOnly = fetched.Error == Helpers.LocalOnlyMode.Reason; }
+                    if (fetched.Error != null) { couldNotValidate = true; uncheckedReason = fetched.Error; }
                     else
                     // RawCount, not Models.Count: "the provider returned nothing" is what makes a
                     // key invalid. Judging it on the filtered list lets a filtering rule roll back
@@ -2384,8 +2420,7 @@ public sealed class OnboardingPage : Page
                     // curated away would have its key rejected here.
                     isValid = fetched.RawCount > 0;
                 }
-                catch (HttpRequestException ex) when (ex.StatusCode is global::System.Net.HttpStatusCode.Unauthorized
-                                                           or global::System.Net.HttpStatusCode.Forbidden)
+                catch (HttpRequestException ex) when (Helpers.ApiKeyCheck.IsKeyRefusal(ex.StatusCode))
                 {
                     isValid = false;
                 }
@@ -2413,6 +2448,12 @@ public sealed class OnboardingPage : Page
                         return false;
                     }
                     committed = true;
+                    if (isImageModels)
+                    {
+                        // IMG-43: only a key typed here counts; a stored one may be ENH-47's copy of the text key.
+                        Services.AIEnhancement.ImageGenerationFeature.Set(_settings, true);
+                        ((App)App.Current).RegisterPromptHotkeys();
+                    }
                     if (!RowShows(provider)) return true; // the row no longer shows this provider
                     onKeySaved?.Invoke(provider);
 
@@ -2423,8 +2464,9 @@ public sealed class OnboardingPage : Page
                     }
                     else
                     {
-                        SetEnhKeyStatus("\uE7BA", refusedByLocalOnly
-                            ? Helpers.LocalOnlyMode.KeySavedText : "Could not validate — key saved", AppTheme.WarningText, true);
+                        modelLoadGeneration++; // the shown models, or a load in flight, belong to the previous key
+                        modelRow.Visibility = Visibility.Collapsed;
+                        SetEnhKeyStatus("\uE7BA", Helpers.ApiKeyCheck.KeySavedText(uncheckedReason), AppTheme.WarningText, true);
                     }
                     return true;
                 }
@@ -2542,7 +2584,7 @@ public sealed class OnboardingPage : Page
             KeyboardLayoutProfile.AnyInstalledLayoutNeedsAltGrForTyping());
         // The paste-last and redo-last hotkeys are set in Settings only (owner, 2026-10-13): setup
         // asks for the one key a first dictation needs.
-        AddStepHeader("Choose Your Hotkey");
+        AddStepHeader("Choose your hotkey");
 
         // ── Warning text for conflict-prone keys (declared before selectors so lambdas can capture) ──
         var warningText = new TextBlock
@@ -2661,7 +2703,7 @@ public sealed class OnboardingPage : Page
 
         var recordingEditor = new HotkeyBindingEditor(
             recordingTitle, includeNone: false, _selectedHotkey!,
-            description: "Quick tap = hands-free • Hold = push-to-talk", stackPickers: true);
+            description: "Quick tap = hands-free • Hold = push-to-talk • Cancel = Esc twice, or once while holding", stackPickers: true);
         recordingEditor.IncompleteChanged += () =>
         {
             // This is the row Codex hit: Ctrl + C, modifier to "No modifier", key box blanks, and
@@ -2986,6 +3028,8 @@ public sealed class OnboardingPage : Page
             FontFamily = new FontFamily("Consolas"),
         };
         keyBox.TextChanged += (_, _) => vm.LicenseKeyInput = keyBox.Text;
+        if (variant == OnboardingLicenseCardVariant.Start)
+            _stepFocus = keyBox;   // Enter must not start the free trial.
         var keyStatus = CreateLicenseStatusLine();
         // Exactly one control leads the step. Buy is the accent the moment the free path is gone
         // and value has been felt — the trial ended on this device, or the stored key expired —
@@ -3497,7 +3541,7 @@ public sealed class OnboardingPage : Page
             _refreshSpeechDownload = RefreshDownloadNote;
         }
 
-        var finishBtn = AppTheme.CreateAccentButton("Start Using VoiceWink");
+        var finishBtn = AppTheme.CreateAccentButton("Start using VoiceWink");
         finishBtn.Click += (_, _) =>
         {
             // First, before ANY write: the recording hotkey must clash with nothing. The Hotkeys
@@ -3804,18 +3848,13 @@ public sealed class OnboardingPage : Page
     /// Creates a key validation status panel (FontIcon + TextBlock) and a setter action.
     /// Used for API key validation feedback in both cloud transcription and AI enhancement steps.
     /// </summary>
-    private static (StackPanel panel, Action<string, string, Windows.UI.Color, bool> setStatus) CreateKeyStatusPanel()
+    private static (Grid panel, Action<string, string, Windows.UI.Color, bool> setStatus) CreateKeyStatusPanel()
     {
         var icon = new FontIcon { FontSize = 14, VerticalAlignment = VerticalAlignment.Center };
         var label = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-        var panel = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            Visibility = Visibility.Collapsed,
-            Margin = new Thickness(0, 2, 0, 0),
-            Children = { icon, label }
-        };
+        var panel = AppTheme.CreateStatusLine(icon, label);
+        panel.Visibility = Visibility.Collapsed;
+        panel.Margin = new Thickness(0, 2, 0, 0);
 
         void SetStatus(string glyph, string text, Windows.UI.Color color, bool visible = true)
         {
@@ -3873,20 +3912,24 @@ public sealed class OnboardingPage : Page
             Text = title,
             FontSize = 15,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = AppTheme.Brush(isSelected ? AppTheme.AccentBlueText : AppTheme.TextSecondary)
+            Foreground = AppTheme.Brush(isSelected ? AppTheme.AccentBlueText : AppTheme.TextSecondary),
+            TextWrapping = TextWrapping.Wrap
         });
         textPanel.Children.Add(new TextBlock
         {
             Text = subtitle,
             FontSize = 12,
-            Foreground = AppTheme.Brush(AppTheme.SubtleText)
+            Foreground = AppTheme.Brush(AppTheme.SubtleText),
+            TextWrapping = TextWrapping.Wrap
         });
 
-        var row = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Children = { iconBlock, textPanel }
-        };
+        // The star column bounds the texts' width, so they wrap at a larger Windows text size (ONB-22).
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(textPanel, 1);
+        row.Children.Add(iconBlock);
+        row.Children.Add(textPanel);
 
         var background = new SolidColorBrush();
         var borderBrush = new SolidColorBrush();
@@ -3895,7 +3938,7 @@ public sealed class OnboardingPage : Page
             CornerRadius = new CornerRadius(10),
             Padding = new Thickness(20, 14, 20, 14),
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Left,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Background = background,
             BorderBrush = borderBrush,
             // A click leaves focus where it was, as the Border did; Tab still reaches the card.
@@ -3936,7 +3979,7 @@ public sealed class OnboardingPage : Page
     /// </summary>
     private static void UpdateOptionChildColors(Button card, bool isSelected)
     {
-        if (card.Content is StackPanel row && row.Children.Count >= 2)
+        if (card.Content is Grid row && row.Children.Count >= 2)
         {
             if (row.Children[0] is FontIcon icon)
                 icon.Foreground = AppTheme.Brush(isSelected ? AppTheme.AccentBlueText : AppTheme.TextSecondary);
@@ -4163,6 +4206,7 @@ public sealed class OnboardingPage : Page
     private Button CreateBackButton()
     {
         var btn = AppTheme.CreateSecondaryButton("Back");
+        btn.Tag = BackTag;
         btn.Click += (_, _) => ShowStep(_step - 1);
         return btn;
     }

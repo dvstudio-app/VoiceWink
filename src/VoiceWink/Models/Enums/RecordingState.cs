@@ -9,6 +9,5 @@ public enum RecordingState
     Starting,
     Recording,
     Transcribing,
-    Enhancing,
-    [System.Obsolete("Unused — state machine never transitions to Busy")] Busy
+    Enhancing
 }

@@ -15,6 +15,11 @@ public static class PartialDecodeNotice
     /// <summary>PST-27: the same notice when the user chose to keep the text.</summary>
     public const string KeptMessage = "Part wasn't transcribed — the rest is on Home";
 
+    /// <summary>TRN-120: the line on a finished file transcript.</summary>
+    internal static string FileMessage(int lostChunks) => lostChunks == 1
+        ? "1 part of the audio wasn't transcribed. Another speech model may transcribe it."
+        : $"{lostChunks} parts of the audio weren't transcribed. Another speech model may transcribe them.";
+
     /// <summary>Offer Retry whenever the recording is still on disk, a failed copy included (REL-71); a withheld translation keeps its own pill and redo.</summary>
     internal static bool ShouldOfferRetry(int lostChunks, PasteAttemptOutcome outcome, bool wavStillExists)
         => lostChunks > 0 && wavStillExists && outcome is not PasteAttemptOutcome.Withheld;

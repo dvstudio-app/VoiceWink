@@ -10,12 +10,85 @@ https://github.com/dvstudio-app/VoiceWink/releases.
      keep the Unreleased heading at the top - scripts/bump-version.ps1 rolls that section on every
      bump, and the in-app What's-new dialog parses these headings. The script decides the section
      has content by looking for bullet lines, not for sub-headings. Bullets render verbatim in
-     that dialog, so keep them short. Do not repeat a literal version heading anywhere in this
+     that dialog, so keep them short. Putting a sidebar page's name in bold in one bullet gives that
+     release a "Show me" button under it, which opens the page (the first such bullet counts).
+     Do not repeat a literal version heading anywhere in this
      preamble (this comment included): the roll finds the Unreleased section with a plain substring
      search, so an earlier copy of that heading text silently captures it and the release ships
      without a changelog entry. -->
 
 ## [Unreleased]
+
+## [1.141.445] - 2026-12-27
+
+- Set a hotkey by clicking it and pressing the new one; the lists are behind the arrow beside it.
+- A new optional hotkey in Settings switches between the languages in My languages on Models; the pill shows which one is in use.
+- The API key boxes now have an X that empties them.
+- When an API key cannot be checked, setup and the Models page now say why.
+- A good API key is no longer called invalid when the provider blocks your network, for example a VPN.
+- Settings has a new search box that finds a setting on any page and takes you to it.
+- Four rarely changed settings, such as the clipboard restore delay, are now under Advanced at the bottom of Settings.
+- Some messages on Transcribe File, in Report a problem and in Correct a word now link to the setting or page they mention.
+- Image generation now has its own switch on the AI Enhancement page. It starts off unless you have used it.
+- Home now says which steps changed the text of your last dictation, and can show the original.
+- The recorder pill and History now tell you to check the numbers when an AI clean-up or translation may have changed one.
+- Some labels and messages now use plainer words, such as "Label speakers" on Transcribe File.
+- Home and the tray menu now show the language the speech model used for your last dictation, when it is known.
+- Transcribe File now has the same name in the sidebar and on its page, and titles and buttons use capitals more consistently.
+- A mouse's Back or Forward button can now be a hotkey.
+- Settings can now check the connection to the addresses VoiceWink uses, with a list to copy for your IT team.
+- The About page now links to a page for IT teams.
+- You can now import your word list from Handy on the Dictionary page.
+- New on the Dictionary page: snippets. Say only a trigger phrase, such as "my address", to paste a saved text.
+- Retry now shows the download progress when the speech model has to be downloaded first.
+- Time saved is now marked as an estimate. If most of your text has no spaces between words, Home shows your number of dictations instead.
+- History now says how long it is kept, with a link to the auto-delete setting.
+- History has a new button that shows the preview beside the list instead of below it.
+- History now shows "On this PC" on new dictations that used only built-in models.
+- Report a problem: the email now keeps the line breaks in your description.
+- Report a problem: pressing Enter on a link no longer opens the email too.
+- Report a problem: the email no longer opens after you press Cancel while it is being prepared.
+- "Correct a word" always opens with the cursor in the box to type in.
+- Long text in dialogs, History and the Log Viewer can now be scrolled with the keyboard.
+- A model download that you cancel, or that stops when you change the language in setup, now usually continues where it stopped.
+- Transcribe File now says when parts of the audio weren't transcribed, and lets you run the file again.
+- Models and AI Enhancement now say so when an Ollama model sends your text to Ollama's cloud.
+- The Log Viewer keeps showing new lines after midnight.
+- Home and setup now say how to cancel a recording with Esc.
+- VoiceWink now plays a sound when something fails (Settings → Sound feedback).
+- Pressing the hotkey while the last dictation is still processing now shows a message.
+- A dictation keeps the Whisper model it started with when you switch models or transcribe a file during it.
+- Activating a license behind a web filter no longer gives a false device warning.
+- VoiceWink now says when your settings could not be read and changes are not being saved.
+- An **App Mode** rule can now say "No enhancement": dictation in that app is not rewritten, not even after a trigger word.
+- Deleting an App Mode rule now asks first.
+- The License page now thanks you when you activate a license, with a link to tell a friend.
+- Setup's option cards now show all their text at larger Windows text sizes.
+- Home now shows your last transcription after a restart or an update.
+- In a narrow window, the Save button and status beside an API key are no longer cut off.
+- AI Enhancement now says when it can't reach the AI provider, instead of showing a Windows error.
+- Transcribe File: a file too large for your cloud provider can now be transcribed with an installed local model.
+- During a dictation's AI rewrite, the recorder's stop button is now a skip button: "Paste without AI".
+- Creating an image no longer replaces your last transcription on Home.
+- Clearer wording for "Delete all data" in Settings.
+- The Updates page no longer shows technical error text when a check or an update fails.
+- Settings → Your data now shows how long logs are kept, with a button to clear them.
+- Export CSV in History now opens the same save window as the other exports.
+- Built-in AI models now accept text about twice as long as before.
+- When a company proxy or web filter may be blocking an address, error messages now name it.
+- AI Enhancement now folds its model and API key settings into one line once a model works.
+- Enhancement cards now show Activate, Try and Edit, with the other buttons under More.
+- What's new can now take you to a new feature, with a "Show me" button.
+- The tray icon's tooltip now names a new recording hotkey right away.
+- VoiceWink's window no longer freezes on a slow disk while a built-in AI model or Parakeet starts.
+- First setup: pressing Enter to continue no longer cancels a running model download.
+- You can now dictate again right after cancelling a Whisper transcription with "My languages" set.
+- "Copied." in Report a problem, and the results in Correct a word and Try an enhancement, now scroll into view.
+- The sidebar no longer cuts off page names at larger Windows text sizes.
+- You can now install a speech or built-in AI model from a file you downloaded yourself.
+- In a narrow window, several pages no longer cut off text and buttons.
+- The New image form now also works after a dictation made while it was open.
+- Home and the tray icon's tooltip now say when your speech model can't run on this PC.
 
 ## [1.140.444] - 2026-12-23
 

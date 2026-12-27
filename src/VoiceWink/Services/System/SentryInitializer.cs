@@ -1,5 +1,3 @@
-using global::System.Security.Cryptography;
-using global::System.Text;
 using Sentry;
 using Serilog;
 using VoiceWink.Helpers;
@@ -60,42 +58,12 @@ internal static class SentryInitializer
     /// <summary>
     /// Initialize the SDK if opt-in is enabled and a DSN is available. Idempotent.
     /// Returns true when the SDK is live after the call.
-    ///
-    /// <para>When already initialized and fresh license context is supplied, refreshes
-    /// the <c>license.status</c> / <c>license.hash</c> scope tags. <b>No in-repo caller
-    /// passes license context today</b> — the signature is wired for the REL-1a consent
-    /// wizard / LIC-2 onboarding rewrite, where <c>LicenseService</c> will call
-    /// <c>TryInit(true, status, key)</c> after resolving license state. Until then,
-    /// the <c>license.*</c> tags simply stay unset.</para>
     /// </summary>
-    public static bool TryInit(bool optIn, string? licenseStatus = null, string? licenseKey = null)
+    public static bool TryInit(bool optIn)
     {
         lock (_lock)
         {
-            if (_sdkHandle != null)
-            {
-                // Future-use path (REL-1a): refresh license tags without re-initializing.
-                if (!string.IsNullOrEmpty(licenseStatus) || !string.IsNullOrEmpty(licenseKey))
-                {
-                    try
-                    {
-                        SentrySdk.ConfigureScope(scope =>
-                        {
-                            if (!string.IsNullOrEmpty(licenseStatus))
-                                scope.SetTag("license.status", licenseStatus);
-                            if (!string.IsNullOrEmpty(licenseKey))
-                                scope.SetTag("license.hash", HashLicense(licenseKey));
-                        });
-                    }
-                    catch (Exception ex)
-                    {
-                        // The SDK is still live — don't let a tag-refresh failure
-                        // propagate and make the caller think init failed.
-                        Logger.Warning(ex, "Sentry license tag refresh failed; SDK remains live with stale tags");
-                    }
-                }
-                return true;
-            }
+            if (_sdkHandle != null) return true;
             if (!optIn)
             {
                 Logger.Debug("Sentry init skipped: opt-in disabled");
@@ -165,10 +133,6 @@ internal static class SentryInitializer
                                  global::System.Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString(),
                                  global::System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString()))
                         scope.SetTag(key, value);
-                    if (!string.IsNullOrEmpty(licenseStatus))
-                        scope.SetTag("license.status", licenseStatus);
-                    if (!string.IsNullOrEmpty(licenseKey))
-                        scope.SetTag("license.hash", HashLicense(licenseKey));
                 });
 
                 _sdkHandle = newHandle;
@@ -413,12 +377,5 @@ internal static class SentryInitializer
     {
         var ver = typeof(SentryInitializer).Assembly.GetName().Version;
         return ver != null ? $"voicewink@{ver.Major}.{ver.Minor}.{ver.Build}" : "voicewink@unknown";
-    }
-
-    private static string HashLicense(string licenseKey)
-    {
-        var bytes = Encoding.UTF8.GetBytes(licenseKey);
-        var hash = SHA256.HashData(bytes);
-        return Convert.ToHexString(hash).Substring(0, 16).ToLowerInvariant();
     }
 }

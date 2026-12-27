@@ -112,7 +112,7 @@ public sealed class HotkeyService : IDisposable
     // trigger beside an old modifier requirement — see HotkeyConfiguration's remarks for the
     // torn-publication defect that shape prevents.
     private volatile HotkeyConfiguration _config = new(
-        new HotkeyBinding(HotkeyModifiers.None, KeyCode.VcRightAlt), null, null, null);
+        new HotkeyBinding(HotkeyModifiers.None, KeyCode.VcRightAlt), null, null, null, null);
 
     /// <summary>
     /// Serialises the two config WRITERS. Readers stay lock-free — they take one volatile read.
@@ -157,6 +157,10 @@ public sealed class HotkeyService : IDisposable
     private volatile KeyCode _pasteLastHeldKey = KeyCode.VcUndefined;
     private volatile KeyCode _redoLastHeldKey = KeyCode.VcUndefined;
     private volatile KeyCode _generateImageHeldKey = KeyCode.VcUndefined;
+    // LNG-3: per key still down, whether its press was swallowed; repeats and release get the same answer whatever is bound since.
+    private readonly global::System.Collections.Concurrent.ConcurrentDictionary<KeyCode, bool> _switchLanguagePresses = new();
+    // LNG-3: the last key let through to the app and still down; Windows repeats only the last key pressed.
+    private volatile KeyCode _lastPassedKey = KeyCode.VcUndefined;
 
     /// <summary>Which hotkey key currently "owns" the state machine. VcUndefined = no key active.</summary>
     private volatile KeyCode _activeHotkeyCode = KeyCode.VcUndefined;
@@ -279,6 +283,9 @@ public sealed class HotkeyService : IDisposable
     /// <summary>Test-only: generate-image key-repeat guard (IMG-1; true while any key holds the action).</summary>
     internal bool GenerateImageKeyDownForTesting => _generateImageHeldKey != KeyCode.VcUndefined;
 
+    /// <summary>Test-only: switch-language key-repeat guard (LNG-3; true while any key holds the action).</summary>
+    internal bool SwitchLanguageKeyDownForTesting => _switchLanguagePresses.Values.Contains(true);
+
     /// <summary>Test-only: action captured by the most recent recording-hotkey key-down dispatch. Null if no key-down has run yet.</summary>
     internal KeyDownAction? LastDispatchedActionForTesting => (KeyDownAction?)_lastDispatchedActionBox;
 
@@ -295,6 +302,8 @@ public sealed class HotkeyService : IDisposable
 
     /// <summary>ONB-17: lets presses through while setup's hotkey check is on screen.</summary>
     internal HotkeyCheckPassThrough CheckPassThrough { get; } = new();
+
+    private readonly MouseHotkeyButtons _mouseButtons = new();
 
     /// <summary>True if the most recent stop was triggered by push-to-talk (long press release).</summary>
     public bool WasPushToTalk { get; private set; }
@@ -319,6 +328,7 @@ public sealed class HotkeyService : IDisposable
     public IDisposable BeginSuppressPromptActions()
     {
         global::System.Threading.Interlocked.Increment(ref _suppressPromptActions);
+        HotkeyCapture.BeginPaste(); // HKY-5
         return new SuppressPromptActionsLease(this);
     }
 
@@ -331,8 +341,9 @@ public sealed class HotkeyService : IDisposable
         public void Dispose()
         {
             var owner = global::System.Threading.Interlocked.Exchange(ref _owner, null);
-            if (owner != null)
-                global::System.Threading.Interlocked.Decrement(ref owner._suppressPromptActions);
+            if (owner == null) return;
+            global::System.Threading.Interlocked.Decrement(ref owner._suppressPromptActions);
+            HotkeyCapture.EndPaste();
         }
     }
 
@@ -348,6 +359,9 @@ public sealed class HotkeyService : IDisposable
     /// <summary>Raised on UI thread when the new-image-generation dialog is requested (IMG-1).</summary>
     public event Action? GenerateImageRequested;
 
+    /// <summary>Raised on UI thread when the next transcription language is requested (LNG-3).</summary>
+    public event Action? SwitchLanguageRequested;
+
     /// <summary>Raised on UI thread when a prompt-specific hotkey is pressed. Arg = prompt ID.</summary>
     public event Action<string>? PromptHotkeyPressed;
 
@@ -356,6 +370,9 @@ public sealed class HotkeyService : IDisposable
 
     /// <summary>Raised on the hook thread each time the global hook is installed (HKY-9). Handlers must not block.</summary>
     internal event Action? HookEnabled;
+
+    /// <summary>UI-65: raised on the thread that called <see cref="ReloadHotkeys"/>, outside its lock, once a different recording hotkey is in use.</summary>
+    internal event Action? RecordingHotkeyChanged;
 
     /// <summary>Raised on UI thread when Escape cancels the live recording (HKY-11). Arg = which gesture.</summary>
     public event Action<string>? CancelRecordingRequested;
@@ -394,23 +411,28 @@ public sealed class HotkeyService : IDisposable
         // KEY-owned and only the hook thread writes them — a reload-time clear would
         // race a concurrent key-down of the new binding (publish-then-clear could wipe
         // a latch the new key just set, letting its next repeat re-fire the action).
-        if (!previous.Recording.Equals(updated.Recording))
+        var recordingChanged = !previous.Recording.Equals(updated.Recording);
+        if (recordingChanged)
         {
             Logger.Information("Hotkey changed from {Old} to {New}",
                 previous.Recording.Canonical, updated.Recording.Canonical);
         }
         WarnOnShadowedRoles(updated);
+        if (!recordingChanged) return;
+        try { RecordingHotkeyChanged?.Invoke(); }
+        catch (Exception ex) { Logger.Error(ex, "RecordingHotkeyChanged subscriber failed"); }
     }
 
     /// <summary>
-    /// Read all four role bindings from settings into a new snapshot, carrying the prompt map
+    /// Read all five role bindings from settings into a new snapshot, carrying the prompt map
     /// across unchanged.
     /// </summary>
     private HotkeyConfiguration ResolveRoleBindings(HotkeyConfiguration current) => current.WithRoles(
         ResolveRecordingBinding(),
         ResolveOptionalBinding(AppDefaults.PasteLastHotkeyModifier, "paste-last"),
         ResolveOptionalBinding(AppDefaults.RedoLastHotkeyModifier, "redo-last"),
-        ResolveOptionalBinding(AppDefaults.GenerateImageHotkeyModifier, "generate-image"));
+        ResolveOptionalBinding(AppDefaults.GenerateImageHotkeyModifier, "generate-image"),
+        ResolveOptionalBinding(AppDefaults.SwitchLanguageHotkeyModifier, "switch-language"));
 
     /// <summary>
     /// A single-key role binding cannot be told apart from a combo on the same trigger once the
@@ -444,6 +466,7 @@ public sealed class HotkeyService : IDisposable
         if (config.PasteLast.HasValue) yield return config.PasteLast.Value;
         if (config.RedoLast.HasValue) yield return config.RedoLast.Value;
         if (config.GenerateImage.HasValue) yield return config.GenerateImage.Value;
+        if (config.SwitchLanguage.HasValue) yield return config.SwitchLanguage.Value;
     }
 
     /// <summary>
@@ -520,6 +543,9 @@ public sealed class HotkeyService : IDisposable
     public static readonly string[] ExtraKeys =
         ["Pause", "ScrollLock", "Insert", "NumLock"];
 
+    /// <summary>The mouse's side buttons, their own picker section (HKY-22).</summary>
+    public static readonly string[] MouseButtonKeys = ["MouseBack", "MouseForward"];
+
     /// <summary>The space bar — its own picker section (owner, 2026-08-30): it is the single most
     /// likely combo trigger (Ctrl+Space is the peer-standard dictation hotkey), so it leads the
     /// typing keys rather than sitting behind 36 of them.</summary>
@@ -549,9 +575,9 @@ public sealed class HotkeyService : IDisposable
     /// </remarks>
     public static readonly string[] TypingKeys = [.. SpaceKeys, .. LetterKeys, .. DigitKeys];
 
-    /// <summary>All available hotkey names (modifiers + function + extra + typing).</summary>
+    /// <summary>All available hotkey names (modifiers + function + extra + mouse buttons + typing).</summary>
     public static readonly string[] AllKeys =
-        [.. ModifierKeys, .. FunctionKeys, .. ExtraKeys, .. TypingKeys];
+        [.. ModifierKeys, .. FunctionKeys, .. ExtraKeys, .. MouseButtonKeys, .. TypingKeys];
 
     /// <summary>
     /// Start the global keyboard hook. Must be called from UI thread to capture DispatcherQueue.
@@ -805,8 +831,9 @@ public sealed class HotkeyService : IDisposable
 
         // GlobalHookType.All installs a low-level mouse hook in addition to the keyboard hook,
         // so native callbacks still sit in the OS mouse pipeline. We subscribe to mouse
-        // MOVE and DRAG in addition to click/release/wheel — and never read or persist payload
-        // fields from the mouse event args. Movement is essential: GetLastInputInfo (the
+        // MOVE and DRAG in addition to click/release/wheel. The one payload field read is the
+        // button of a press or release, to match a side-button hotkey (HKY-22); no button is
+        // logged unless it is that hotkey. Movement is essential: GetLastInputInfo (the
         // watchdog's "Windows saw input" signal) advances on plain cursor movement, but movement
         // flows through neither our keyboard hook nor a click/wheel-only mouse hook. Without a
         // mouse-MOVE signal of our own, the watchdog mistook "user moving the mouse without
@@ -819,8 +846,8 @@ public sealed class HotkeyService : IDisposable
         var hook = new SimpleGlobalHook(GlobalHookType.All);
         hook.KeyPressed += OnKeyPressed;
         hook.KeyReleased += OnKeyReleased;
-        hook.MousePressed += OnMouseEvent;
-        hook.MouseReleased += OnMouseEvent;
+        hook.MousePressed += OnMousePressed;
+        hook.MouseReleased += OnMouseReleased;
         hook.MouseMoved += OnMouseEvent;
         hook.MouseDragged += OnMouseEvent;
         hook.MouseWheel += OnMouseWheel;
@@ -949,6 +976,7 @@ public sealed class HotkeyService : IDisposable
         // Hook-state-only reset preserves _isHandsFreeMode so a tap immediately
         // after the restart resolves to the correct action (the user's hands-free
         // recording survives the hook lifecycle).
+        HotkeyCapture.EndAny(); // HKY-5: its presses went to the hook that died
         ResetHookState();
 
         // Brief delay before restarting to avoid tight restart loops
@@ -967,7 +995,7 @@ public sealed class HotkeyService : IDisposable
     /// (<see cref="_activeHotkeyCode"/> / <see cref="_activeKeyDownTimestamp"/>): a still-held
     /// hotkey keeps suppressing its own auto-repeats, and its eventual physical release
     /// completes inertly (the classification sees <c>startedRecording == false</c>) and clears
-    /// ownership itself. Dedicated-key latches (paste-last / redo-last / generate-image) are
+    /// ownership itself. Dedicated-key latches (paste-last / redo-last / generate-image / switch-language) are
     /// untouched — <see cref="ResetState"/> is the broad variant. <see cref="WasPushToTalk"/>
     /// is deliberately preserved: the transcribe pipeline reads it AFTER the stop transition
     /// that routinely fires this method.
@@ -1005,7 +1033,7 @@ public sealed class HotkeyService : IDisposable
     /// <summary>
     /// Full reset of all state: the semantic gesture (via
     /// <see cref="InvalidateRecordingGesture"/>) PLUS all hook-thread bookkeeping including
-    /// key ownership and the dedicated-key latches. Called when a recording start is refused
+    /// key ownership and the dedicated-key latches, except switch-language's (LNG-3). Called when a recording start is refused
     /// or fails (error, cancel, license-block) — contexts where dropping ownership is correct.
     /// Routine pipeline-transition sync uses the narrow <see cref="InvalidateRecordingGesture"/>
     /// instead. Reconfiguration paths (<see cref="ReloadHotkeys"/>,
@@ -1047,6 +1075,10 @@ public sealed class HotkeyService : IDisposable
         lock (_gestureLock)
         {
             ResetHookStateLocked();
+            // LNG-3: not in ResetState, or the repeats of a key held across a cancelled recording switch again.
+            // A press the app received stays its own across a restart, or the app never gets the release.
+            foreach (var press in _switchLanguagePresses)
+                if (press.Value) _switchLanguagePresses.TryRemove(press);
         }
     }
 
@@ -1150,6 +1182,8 @@ public sealed class HotkeyService : IDisposable
         "ScrollLock" => KeyCode.VcScrollLock,
         "Insert" => KeyCode.VcInsert,
         "NumLock" => KeyCode.VcNumLock,
+        "MouseBack" => MouseHotkeyButtons.Back,
+        "MouseForward" => MouseHotkeyButtons.Forward,
         // HKY-3 typing keys — combo triggers only (see TypingKeys).
         "Space" => KeyCode.VcSpace,
         "A" => KeyCode.VcA, "B" => KeyCode.VcB, "C" => KeyCode.VcC, "D" => KeyCode.VcD,
@@ -1217,6 +1251,8 @@ public sealed class HotkeyService : IDisposable
         KeyCode.VcScrollLock => 0x91,    // VK_SCROLL
         KeyCode.VcInsert => 0x2D,        // VK_INSERT
         KeyCode.VcNumLock => 0x90,       // VK_NUMLOCK
+        MouseHotkeyButtons.Back => 0x05,    // VK_XBUTTON1
+        MouseHotkeyButtons.Forward => 0x06, // VK_XBUTTON2
         // HKY-3 typing keys. VK_SPACE, then the ASCII-aligned VK ranges: 'A'..'Z' = 0x41..0x5A
         // and '0'..'9' = 0x30..0x39.
         KeyCode.VcSpace => 0x20,
@@ -1274,6 +1310,13 @@ public sealed class HotkeyService : IDisposable
     /// </summary>
     internal bool HandleKeyDown(KeyCode keyCode, long timestampMs)
     {
+        var swallowed = DecideKeyDown(keyCode, timestampMs);
+        if (!swallowed && !MouseHotkeyButtons.IsSideButton(keyCode)) _lastPassedKey = keyCode;
+        return swallowed;
+    }
+
+    private bool DecideKeyDown(KeyCode keyCode, long timestampMs)
+    {
         // HKY-11: a hotkey held through a cancel owns its repeats until release. Ahead of ownership,
         // which ResetState drops while the key is still down; repeats refresh the stamp.
         if (keyCode != KeyCode.VcUndefined)
@@ -1295,12 +1338,14 @@ public sealed class HotkeyService : IDisposable
         if (keyCode == KeyCode.VcEscape)
             return HandleEscapeDown(timestampMs);
 
+        if (_switchLanguagePresses.TryGetValue(keyCode, out var swallowed)) return swallowed;
+
         // ── Gesture ownership FIRST (F4, 2026-07-14): an event for the key that owns
         // the in-flight press lifecycle belongs to the GESTURE, regardless of what the
         // key is currently bound to. A reconfiguration mid-hold (ReloadHotkeys /
         // RegisterPromptHotkeys) swaps the binding tables — it must not let a held
         // key's repeats leak to the foreground app or fire a newly-bound dedicated
-        // action. This block therefore precedes the paste-last/redo-last/generate-image
+        // action. This block therefore precedes the paste-last/redo-last/generate-image/switch-language
         // branches AND the binding-membership checks below.
         if (_activeHotkeyCode != KeyCode.VcUndefined && keyCode == _activeHotkeyCode)
         {
@@ -1318,19 +1363,19 @@ public sealed class HotkeyService : IDisposable
             }
             // Gap too large for any key-repeat — key-up was genuinely lost.
             Logger.Warning("Lost key-up detected ({Key}, gap {Gap}ms) — auto-resetting",
-                _activeHotkeyCode, timestampMs - _lastKeyDownTimestamp);
+                KeyCodeToName(_activeHotkeyCode), timestampMs - _lastKeyDownTimestamp);
             // Hook-only reset: the user's hands-free state (if any) survives this
             // recovery, otherwise a stuck-key would silently flip the recording mode.
             // Active becomes Undefined, so this press falls through below as a genuine
             // fresh press of whatever the key is bound to NOW.
-            ResetHookState();
+            lock (_gestureLock) ResetHookStateLocked(); // LNG-3: a held language key keeps its press
         }
 
         // A held DEDICATED key owns its repeats until physical release too (F4 diff
         // review R1): its original press was suppressed, so a mid-hold rebind must not
         // reinterpret its auto-repeats under the NEW binding table — a repeat could
         // otherwise start a recording, fire another action, or leak to the foreground.
-        if (keyCode == _pasteLastHeldKey || keyCode == _redoLastHeldKey || keyCode == _generateImageHeldKey)
+        if (IsDedicatedHeldKey(keyCode))
         {
             return true; // repeat of a suppressed dedicated press — inert until release
         }
@@ -1342,6 +1387,9 @@ public sealed class HotkeyService : IDisposable
         // configurations.
         var config = _config;
 
+        // A paste injects keys, never a mouse button, and a Back let through would navigate the paste target (HKY-22).
+        var swallowDuringPaste = MouseHotkeyButtons.IsSideButton(keyCode);
+
         // Check paste-last hotkey (simple press, no tap/hold)
         // When SuppressPromptActions is set (during paste), let key through so programmatic Ctrl+V works.
         // HKY-3: a trigger match whose MODIFIERS are unsatisfied falls THROUGH to the branches
@@ -1349,7 +1397,7 @@ public sealed class HotkeyService : IDisposable
         // by a plain-F6 paste-last binding that never fires.
         if (Matches(config.PasteLast, keyCode))
         {
-            if (SuppressPromptActions) return false;
+            if (SuppressPromptActions) return swallowDuringPaste;
             if (_pasteLastHeldKey != KeyCode.VcUndefined) return true; // action already held — repeat guard
             _pasteLastHeldKey = keyCode;
             _dispatcherQueue?.TryEnqueue(() => PasteLastRequested?.Invoke());
@@ -1359,7 +1407,7 @@ public sealed class HotkeyService : IDisposable
         // Check redo-last hotkey (simple press, opens model picker for last enhancement)
         if (Matches(config.RedoLast, keyCode))
         {
-            if (SuppressPromptActions) return false;
+            if (SuppressPromptActions) return swallowDuringPaste;
             if (_redoLastHeldKey != KeyCode.VcUndefined) return true; // action already held — repeat guard
             _redoLastHeldKey = keyCode;
             _dispatcherQueue?.TryEnqueue(() => RedoLastRequested?.Invoke());
@@ -1369,11 +1417,22 @@ public sealed class HotkeyService : IDisposable
         // Check generate-image hotkey (simple press, opens the new-image dialog — IMG-1)
         if (Matches(config.GenerateImage, keyCode))
         {
-            if (SuppressPromptActions) return false;
+            if (SuppressPromptActions) return swallowDuringPaste;
             if (_generateImageHeldKey != KeyCode.VcUndefined) return true; // action already held — repeat guard
             _generateImageHeldKey = keyCode;
             _dispatcherQueue?.TryEnqueue(() => GenerateImageRequested?.Invoke());
             return true;
+        }
+
+        // Check switch-language hotkey (simple press, moves to the next language — LNG-3)
+        if (Matches(config.SwitchLanguage, keyCode))
+        {
+            var duringPaste = SuppressPromptActions;
+            if (duringPaste && swallowDuringPaste) return true;
+            var swallow = !duringPaste && keyCode != _lastPassedKey; // the app has the press of a key bound while held
+            _switchLanguagePresses[keyCode] = swallow;
+            if (swallow) TryDispatch(() => SwitchLanguageRequested?.Invoke());
+            return swallow;
         }
 
         // Determine if this is a recording hotkey (main or prompt)
@@ -1384,7 +1443,7 @@ public sealed class HotkeyService : IDisposable
         // Not ours, or ours but without its modifiers held: pass the key through UNSUPPRESSED.
         // The second case is what lets a bare Space keep typing a space while Ctrl+Space records.
         if (!isMainHotkey && !isPromptHotkey) return false;
-        if (isPromptHotkey && SuppressPromptActions) return false;
+        if (isPromptHotkey && SuppressPromptActions) return swallowDuringPaste;
 
         // AltGr detection: on European keyboards, pressing RightAlt (AltGr) sends a phantom
         // LeftControl key-down immediately before RightAlt. If LeftControl was just caught as a
@@ -1430,12 +1489,15 @@ public sealed class HotkeyService : IDisposable
         {
             if (timestampMs - _lastKeyDownTimestamp < 2000)
                 return true; // Other hotkey is genuinely held — suppress.
-            if (KeyDownProbe(_activeHotkeyCode))
+            // A swallowed mouse press never shows as held, so its recording answers instead (HKY-22).
+            if (MouseHotkeyButtons.IsSideButton(_activeHotkeyCode)
+                    ? _keyDownStartedRecording
+                    : KeyDownProbe(_activeHotkeyCode))
                 return true; // Key is still physically down — modifier held for long PTT, suppress.
             Logger.Warning("Stale active hotkey ({Stale}, gap {Gap}ms, key not physically down) — resetting so {NewKey} can proceed",
-                _activeHotkeyCode, timestampMs - _lastKeyDownTimestamp, keyCode);
+                KeyCodeToName(_activeHotkeyCode), timestampMs - _lastKeyDownTimestamp, KeyCodeToName(keyCode));
             // Hook-only reset — preserve hands-free state across the recovery.
-            ResetHookState();
+            lock (_gestureLock) ResetHookStateLocked(); // LNG-3: a held language key keeps its press
             // Fall through to fresh key-down handling below
         }
 
@@ -1541,6 +1603,8 @@ public sealed class HotkeyService : IDisposable
     /// </summary>
     internal bool HandleKeyUp(KeyCode keyCode, long timestampMs)
     {
+        if (keyCode == _lastPassedKey) _lastPassedKey = KeyCode.VcUndefined;
+
         // HKY-11: Escape's up is swallowed exactly when its press was.
         if (keyCode == KeyCode.VcEscape)
             return _escapeGesture.OnEscapeUp();
@@ -1566,7 +1630,7 @@ public sealed class HotkeyService : IDisposable
         // the event debounce: a lost completion latches the machine, and after
         // completion the active code clears, so duplicate chatter ups fall into the
         // inert paths below. It also precedes the dedicated-action latch blocks — a
-        // held key rebound to paste-last/redo-last/generate-image mid-gesture must
+        // held key rebound to paste-last/redo-last/generate-image/switch-language mid-gesture must
         // finish the gesture, not fire the new action's latch path.
         bool ownsGesture;
         long pressDurationMs = 0;
@@ -1650,6 +1714,9 @@ public sealed class HotkeyService : IDisposable
         // HKY-11: its repeats were swallowed, so its up is too — even for a combo, whose idle up passes.
         if (releasedCancelledKey) return true;
 
+        // LNG-3: let through during a paste, whose own modifier releases must arrive.
+        if (_switchLanguagePresses.TryRemove(keyCode, out var swallowed)) return swallowed && !SuppressPromptActions;
+
         if (CheckPassThrough.OnUp(keyCode)) return false;
 
         var config = _config;
@@ -1666,22 +1733,15 @@ public sealed class HotkeyService : IDisposable
         // held, the down passed through to the app — suppressing its up on a trigger match
         // alone would deliver a key-down with no key-up and leave the key stuck in the target.
         // The held-latch clause still covers every combo press that actually fired.
-        if (keyCode == _pasteLastHeldKey || IsIdleSingleKeyRelease(config.PasteLast, keyCode))
+        //
+        // One test for all actions, so a held key rebound to another action still clears its own latch.
+        if (IsDedicatedHeldKey(keyCode)
+            || IsIdleSingleKeyRelease(config.PasteLast, keyCode)
+            || IsIdleSingleKeyRelease(config.RedoLast, keyCode)
+            || IsIdleSingleKeyRelease(config.GenerateImage, keyCode))
         {
             if (keyCode == _pasteLastHeldKey) _pasteLastHeldKey = KeyCode.VcUndefined;
-            return !SuppressPromptActions;
-        }
-
-        // Redo-last key up
-        if (keyCode == _redoLastHeldKey || IsIdleSingleKeyRelease(config.RedoLast, keyCode))
-        {
             if (keyCode == _redoLastHeldKey) _redoLastHeldKey = KeyCode.VcUndefined;
-            return !SuppressPromptActions;
-        }
-
-        // Generate-image key up (IMG-1)
-        if (keyCode == _generateImageHeldKey || IsIdleSingleKeyRelease(config.GenerateImage, keyCode))
-        {
             if (keyCode == _generateImageHeldKey) _generateImageHeldKey = KeyCode.VcUndefined;
             return !SuppressPromptActions;
         }
@@ -1718,6 +1778,19 @@ public sealed class HotkeyService : IDisposable
         return true;
     }
 
+    /// <summary>A mouse button's press; true swallows it. Internal for testing.</summary>
+    internal bool HandleMouseDown(MouseButton button, long timestampMs)
+        => _mouseButtons.OnPressed(button, timestampMs, HandleKeyDown);
+
+    /// <summary>A mouse button's release; true swallows it. Internal for testing.</summary>
+    internal bool HandleMouseUp(MouseButton button, long timestampMs)
+        => _mouseButtons.OnReleased(button, timestampMs, HandleKeyUp, KeyDownProbe);
+
+    /// <summary>Whether this key's press started a dedicated action and it is not released yet.</summary>
+    private bool IsDedicatedHeldKey(KeyCode keyCode)
+        => keyCode == _pasteLastHeldKey || keyCode == _redoLastHeldKey
+           || keyCode == _generateImageHeldKey;
+
     /// <summary>
     /// True for the idle release of a bound SINGLE-KEY binding — the pre-HKY-3 pass-through
     /// semantics, deliberately not extended to combos (see the call sites' comment).
@@ -1752,7 +1825,7 @@ public sealed class HotkeyService : IDisposable
     /// <summary>
     /// VKs the paste pipeline may force-release when physically reported down at
     /// send time: the modifiers currently serving as VoiceWink hotkeys — main,
-    /// paste-last, redo-last, AND every registered prompt hotkey. All of these
+    /// every other action, AND every registered prompt hotkey. All of these
     /// flow through this hook's suppression, which is what makes their key state
     /// phantom-prone. Reads volatile snapshots only — safe from any thread.
     /// </summary>
@@ -1775,6 +1848,7 @@ public sealed class HotkeyService : IDisposable
             config.PasteLast.HasValue ? ModifierKeyCodeToName(config.PasteLast.Value.Trigger) : null,
             config.RedoLast.HasValue ? ModifierKeyCodeToName(config.RedoLast.Value.Trigger) : null,
             config.GenerateImage.HasValue ? ModifierKeyCodeToName(config.GenerateImage.Value.Trigger) : null,
+            config.SwitchLanguage.HasValue ? ModifierKeyCodeToName(config.SwitchLanguage.Value.Trigger) : null,
         };
         foreach (var keyCode in config.Prompts.Keys)
             names.Add(ModifierKeyCodeToName(keyCode));
@@ -1817,8 +1891,46 @@ public sealed class HotkeyService : IDisposable
     // HKY-9: lets HotkeyEventTrace re-install itself ahead of this hook in the chain.
     private void OnHookEnabled(object? sender, HookEventArgs e)
     {
+        RememberPassedLanguageKey();
         try { HookEnabled?.Invoke(); }
         catch (Exception ex) { Logger.Error(ex, "HookEnabled subscriber failed"); }
+    }
+
+    internal void RememberPassedLanguageKey()
+    {
+        // LNG-3: Windows received presses that began while the hook was absent.
+        if (_config.SwitchLanguage is { } binding
+            && !MouseHotkeyButtons.IsSideButton(binding.Trigger)
+            && KeyDownProbe(binding.Trigger))
+            _switchLanguagePresses.TryAdd(binding.Trigger, false);
+    }
+
+    private void OnMousePressed(object? sender, MouseHookEventArgs e)
+    {
+        OnMouseEvent(sender, e);
+        try
+        {
+            if (HandleMouseDown(e.Data.Button, Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency))
+                e.SuppressEvent = true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Error(ex, "Unhandled exception in OnMousePressed");
+        }
+    }
+
+    private void OnMouseReleased(object? sender, MouseHookEventArgs e)
+    {
+        OnMouseEvent(sender, e);
+        try
+        {
+            if (HandleMouseUp(e.Data.Button, Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency))
+                e.SuppressEvent = true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Error(ex, "Unhandled exception in OnMouseReleased");
+        }
     }
 
     private void OnMouseEvent(object? sender, MouseHookEventArgs e)
@@ -1962,8 +2074,8 @@ public sealed class HotkeyService : IDisposable
         if (hook == null) return false;
         hook.KeyPressed -= OnKeyPressed;
         hook.KeyReleased -= OnKeyReleased;
-        hook.MousePressed -= OnMouseEvent;
-        hook.MouseReleased -= OnMouseEvent;
+        hook.MousePressed -= OnMousePressed;
+        hook.MouseReleased -= OnMouseReleased;
         hook.MouseMoved -= OnMouseEvent;
         hook.MouseDragged -= OnMouseEvent;
         hook.MouseWheel -= OnMouseWheel;

@@ -107,8 +107,8 @@ public partial class UpdateViewModel : ObservableObject
 
     /// <summary>
     /// Friendly status line shown under the version: "You're on the latest
-    /// version", "Update available: v X.Y.Z", "Couldn't check for updates:
-    /// &lt;error&gt;", etc. Empty until the user first runs a check.
+    /// version", "Update available: v X.Y.Z", <see cref="CheckFailedText"/>,
+    /// etc. Empty until the user first runs a check.
     /// </summary>
     [ObservableProperty] private string _statusText = "";
 
@@ -418,6 +418,14 @@ public partial class UpdateViewModel : ObservableObject
         return result.Effective;
     }
 
+    /// <summary>A failed check on screen; the exception's own text is in the log (UPD-19).</summary>
+    internal const string CheckFailedText =
+        "Couldn't check for updates. Check your internet connection or try again later.";
+
+    /// <summary>A failed download or install on screen; the exception's own text is in the log (UPD-19).</summary>
+    internal const string ApplyFailedText =
+        "Couldn't install the update. Check your internet connection or try again later.";
+
     [RelayCommand(CanExecute = nameof(CanCheckForUpdates))]
     public async Task CheckForUpdatesAsync()
     {
@@ -438,8 +446,7 @@ public partial class UpdateViewModel : ObservableObject
                     "You're on the latest version.",
                 UpdateCheckOutcome.UpdateAvailable =>
                     $"Update available: v{result.AvailableVersion}",
-                UpdateCheckOutcome.Error =>
-                    $"Couldn't check for updates: {result.ErrorMessage}",
+                UpdateCheckOutcome.Error => CheckFailedText,
                 _ => "",
             };
         }
@@ -451,7 +458,7 @@ public partial class UpdateViewModel : ObservableObject
             // violation can't crash the UI.
             Logger.Warning(ex, "Update check unexpectedly threw out of IUpdateService.CheckForUpdatesAsync");
             LastOutcome = UpdateCheckOutcome.Error;
-            StatusText = $"Couldn't check for updates: {ex.Message}";
+            StatusText = CheckFailedText;
         }
         finally
         {
@@ -479,7 +486,7 @@ public partial class UpdateViewModel : ObservableObject
             // IUpdateService is contracted not to throw out of ApplyAndRestartAsync (it returns
             // an Error outcome). Defense-in-depth so a contract violation can't crash the UI.
             Logger.Warning(ex, "Apply unexpectedly threw out of IUpdateService.ApplyAndRestartAsync");
-            ApplyStatus = $"Update failed: {ex.Message}";
+            ApplyStatus = ApplyFailedText;
         }
         finally
         {
@@ -504,7 +511,7 @@ public partial class UpdateViewModel : ObservableObject
             // available" — pulled / superseded by a concurrent re-check — vs the generic case) are
             // distinguishable, matching the Blocked/Error arms.
             ApplyOutcome.NotPending => string.IsNullOrEmpty(result.Detail) ? "No update to apply." : result.Detail,
-            ApplyOutcome.Error => $"Update failed: {result.Detail}",
+            ApplyOutcome.Error => result.DetailIsUserFacing ? $"Update failed: {result.Detail}" : ApplyFailedText,
             _ => "",
         };
 

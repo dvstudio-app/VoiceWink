@@ -4,35 +4,13 @@ using Microsoft.Extensions.DependencyInjection;
 namespace VoiceWink.Services.Maintenance;
 
 /// <summary>
-/// Centralizes the DI registration + eager resolution of every
-/// <see cref="IMaintenanceStatusSource"/> adapter so the wiring is
-/// unit-testable without launching WinUI.
-///
-/// <para><b>Why this exists.</b> <see cref="IMaintenanceStatusSource"/>
-/// adapters self-register with <see cref="IMaintenanceGate"/> in their
-/// constructor. .NET DI singletons are lazy by default — without an
-/// eager <c>GetRequiredService&lt;T&gt;()</c> call somewhere during
-/// startup, the source is never constructed and the gate never sees it.
-/// A test against just the source class can't catch that mistake (the
-/// source's own unit tests construct it directly, bypassing DI). This
-/// helper makes the production wiring callable from a test against a
-/// fresh <see cref="IServiceCollection"/>, so a regression that deletes
-/// either the registration or the eager resolve breaks the test.</para>
-///
-/// <para>Per the App-side caller in <c>App.xaml.cs</c>: each new adapter
-/// gets two lines — one in <see cref="Register"/> and one in
-/// <see cref="Resolve"/>. Once two or more adapters exist, consider
-/// switching to bulk <c>IEnumerable&lt;IMaintenanceStatusSource&gt;</c>
-/// injection instead.</para>
+/// Registers every <see cref="IMaintenanceStatusSource"/> with the <see cref="IMaintenanceGate"/>, here so tests can run it without WinUI.
+/// DI singletons are lazy: until <see cref="Resolve"/> runs, the gate sees no source and lets maintenance proceed.
 /// </summary>
 internal static class MaintenanceSourcesWiring
 {
     /// <summary>
-    /// Register every maintenance status source in DI. Each <c>Func&lt;bool&gt;</c> probe is bound
-    /// to the production signal that indicates the subsystem is busy; in production these resolve
-    /// the live singletons lazily (<c>AudioTranscribePage.IsTranscribing</c>,
-    /// <c>MainViewModel.RecordingState</c>, <c>ModelDownloadManager.IsDownloading</c>,
-    /// <c>ClipboardService.IsRestorePending</c>); in tests they point to local mutable bools.
+    /// Registers one singleton that binds all five sources to the gate when resolved; the probes read live state only when the gate checks.
     /// </summary>
     public static void Register(
         IServiceCollection services,
@@ -49,16 +27,14 @@ internal static class MaintenanceSourcesWiring
         ArgumentNullException.ThrowIfNull(pasteRestoreProbe);
         ArgumentNullException.ThrowIfNull(imageGenerationProbe);
 
-        services.AddSingleton(sp => new AudioTranscribeMaintenanceSource(
-            sp.GetRequiredService<IMaintenanceGate>(), audioTranscribeProbe));
-        services.AddSingleton(sp => new RecorderMaintenanceSource(
-            sp.GetRequiredService<IMaintenanceGate>(), recorderProbe));
-        services.AddSingleton(sp => new ModelDownloadMaintenanceSource(
-            sp.GetRequiredService<IMaintenanceGate>(), modelDownloadProbe));
-        services.AddSingleton(sp => new PasteRestoreMaintenanceSource(
-            sp.GetRequiredService<IMaintenanceGate>(), pasteRestoreProbe));
-        services.AddSingleton(sp => new ImageGenerationJobMaintenanceSource(
-            sp.GetRequiredService<IMaintenanceGate>(), imageGenerationProbe));
+        // REL-47: the names reach the user in update, restart and erasure messages, in this order.
+        services.AddSingleton(sp => new SourceRegistrations(
+            sp.GetRequiredService<IMaintenanceGate>(),
+            new("Audio file transcription", audioTranscribeProbe),
+            new("Recording in progress", recorderProbe),
+            new("Model download in progress", modelDownloadProbe),
+            new("Clipboard restore pending", pasteRestoreProbe),
+            new("Image generation in progress", imageGenerationProbe)));
 
         // Not a status SOURCE — a once-per-launch background pass, composed here because this is
         // the startup-composition seam for maintenance and routing it through the same place is
@@ -75,9 +51,7 @@ internal static class MaintenanceSourcesWiring
     }
 
     /// <summary>
-    /// Eagerly resolve every registered source so each ctor runs and
-    /// self-registers with <see cref="IMaintenanceGate"/>. Without this
-    /// call, the singletons stay un-constructed and the gate sees nothing.
+    /// Registers every source with the <see cref="IMaintenanceGate"/>, without calling a probe.
     ///
     /// <para><b>Returns the <see cref="StartupMaintenance"/> handle</b> rather than starting it,
     /// so <c>App</c> can trigger the background pass off a call it ALREADY makes — no new
@@ -89,13 +63,27 @@ internal static class MaintenanceSourcesWiring
     {
         ArgumentNullException.ThrowIfNull(provider);
 
-        _ = provider.GetRequiredService<AudioTranscribeMaintenanceSource>();
-        _ = provider.GetRequiredService<RecorderMaintenanceSource>();
-        _ = provider.GetRequiredService<ModelDownloadMaintenanceSource>();
-        _ = provider.GetRequiredService<PasteRestoreMaintenanceSource>();
-        _ = provider.GetRequiredService<ImageGenerationJobMaintenanceSource>();
+        _ = provider.GetRequiredService<SourceRegistrations>();
 
         // Constructed, NOT started — see the summary. The caller decides when work begins.
         return provider.GetRequiredService<StartupMaintenance>();
+    }
+
+    private sealed class ProbeMaintenanceSource(string name, Func<bool> probe) : IMaintenanceStatusSource
+    {
+        public string Name => name;
+
+        public bool IsBlocking(out string? detail)
+        {
+            detail = null;
+            return probe();
+        }
+    }
+
+    private sealed class SourceRegistrations(IMaintenanceGate gate, params ProbeMaintenanceSource[] sources) : IDisposable
+    {
+        private readonly IDisposable[] _handles = Array.ConvertAll(sources, source => gate.Register(source));
+
+        public void Dispose() => Array.ForEach(_handles, handle => handle.Dispose());
     }
 }

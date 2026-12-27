@@ -19,8 +19,7 @@ internal sealed class LocalServerClient
     /// The context window asked of Ollama. Its default (4096 on current releases, 2048 on older
     /// ones) truncates the prompt FROM THE FRONT once the ~1,000-token system envelope plus the
     /// dictation exceed it, so the cleanup rules are what gets cut. 8192 holds the envelope and
-    /// ~4,000 words of dictation with room for the answer — the same figure the plan picks for the
-    /// bundled engine (LAI-4).
+    /// ~4,000 words of dictation with room for the answer.
     /// </summary>
     internal const int OllamaContextTokens = 8192;
 

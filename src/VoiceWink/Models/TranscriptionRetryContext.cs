@@ -39,7 +39,8 @@ public sealed record TranscriptionRetryContext(
                                           // back to settings — this is per-run only (owner rule)
     string? UserLanguagePick = null,      // ditto for the recognition language
     uint TargetPid = 0,                   // PST-27: TargetWindow's process, so a recycled handle never reads as the original
-    bool KeepText = false)                // PST-27: this run neither pastes nor copies; never carried by Build
+    bool KeepText = false,                // PST-27: this run neither pastes nor copies; never carried by Build
+    bool NoEnhancement = false)           // APM-7: the recording's app rule said no text enhancement
 {
     /// <summary>
     /// The ONLY pipeline construction point for <see cref="TranscriptionRetryContext"/> —
@@ -55,6 +56,7 @@ public sealed record TranscriptionRetryContext(
         string? modelOverride,
         string? languageOverride,
         string? linkedEnhancementId,
+        bool noEnhancement,
         CustomPrompt? hotkeyPromptOverride,
         IntPtr targetWindow,
         uint targetPid,
@@ -73,5 +75,6 @@ public sealed record TranscriptionRetryContext(
             // re-opens defaulted back to the global setting the user just chose against.
             UserModelPick: consumedRetry?.UserModelPick,
             UserLanguagePick: consumedRetry?.UserLanguagePick,
-            TargetPid: consumedRetry?.TargetPid ?? targetPid);
+            TargetPid: consumedRetry?.TargetPid ?? targetPid,
+            NoEnhancement: noEnhancement);
 }

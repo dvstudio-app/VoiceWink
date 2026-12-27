@@ -107,7 +107,7 @@ public readonly record struct TraceMeta(
 /// description's character count) — REL-21's "neither file, not even a masked sidecar line"
 /// is superseded for the sidecar by the always-written rule above; the main application log
 /// already records provider/model/options/description-length per generation
-/// (<c>AIEnhancementService</c>), so the masked line adds no fact the log does not hold, and
+/// (<c>AIEnhancementService</c> and the image clients), so the masked line adds no fact the log does not hold, and
 /// the option's promise is about the TEXT, which still never lands. Both raw gates live in
 /// <see cref="ShouldWriteRaw"/>.</para>
 ///

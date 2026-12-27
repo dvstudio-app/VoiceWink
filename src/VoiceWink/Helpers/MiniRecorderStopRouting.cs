@@ -23,9 +23,8 @@ public enum MiniRecorderStopAction
 /// fall-through called ToggleRecord, so the instant a stop tap cancelled the background image
 /// job (4 ms), the SAME button pixels flipped from "cancel the job" to "start a recording"
 /// and the user's follow-up tap started one. At Idle the button now cancels the running image
-/// job or is inert — and an unknown/future state is inert too, never a recording trigger
-/// (the obsolete, never-transitioned-to Busy lands there). Pinned by
-/// <c>MiniRecorderStopRoutingTests</c> incl. a RecordingState count pin so a new state gets a
+/// job or is inert — and an unknown/future state is inert too, never a recording trigger.
+/// Pinned by <c>MiniRecorderStopRoutingTests</c> incl. a RecordingState count pin so a new state gets a
 /// conscious arm.
 /// </summary>
 internal static class MiniRecorderStopRouting
@@ -40,18 +39,22 @@ internal static class MiniRecorderStopRouting
             _ => MiniRecorderStopAction.None
         };
 
+    internal const string KeepPlainTextLabel = "Keep the plain text";
+
     /// <summary>
     /// The stop button's tooltip and accessible name: what a tap does now, read off
     /// <see cref="Decide"/> so the label and the routing cannot disagree (2026-10-14 tooltip pass).
-    /// "Stop enhancing" rather than "Skip": a tap skips a text enhancement and keeps the transcript,
-    /// but cancels the whole run where there is nothing to fall back to (MainViewModel.ClassifyStopTap).
-    /// Null when a tap does nothing.
+    /// <paramref name="skipsRewrite"/> (PILL-15) marks a text enhancement whose stop goes on with the plain
+    /// transcript, pasted unless <paramref name="skipPastes"/> is false; any other Enhancing has nothing to fall back to, so a tap cancels the whole run
+    /// (MainViewModel.ClassifyStopTap). Null when a tap does nothing.
     /// </summary>
-    public static string? TooltipFor(RecordingState state, bool isImageJobRunning)
+    public static string? TooltipFor(RecordingState state, bool isImageJobRunning, bool skipsRewrite = false, bool skipPastes = true)
         => Decide(state, isImageJobRunning) switch
         {
             MiniRecorderStopAction.ToggleRecording => "Stop recording",
-            MiniRecorderStopAction.CancelPipeline => state == RecordingState.Enhancing ? "Stop enhancing" : "Cancel transcription",
+            MiniRecorderStopAction.CancelPipeline => state != RecordingState.Enhancing ? "Cancel transcription"
+                : !skipsRewrite ? "Stop enhancing"
+                : skipPastes ? "Paste without AI" : KeepPlainTextLabel,
             MiniRecorderStopAction.CancelImageJob => "Cancel image",
             _ => null
         };

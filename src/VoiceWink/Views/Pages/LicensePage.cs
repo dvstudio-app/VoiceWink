@@ -34,6 +34,7 @@ public sealed class LicensePage : Page
     // in the ctor, before Loaded fires). The first call flips this to false; from then
     // on _statePanelHost.IsLoaded gates rebuilds against detached-element callbacks.
     private bool _isInitialBuild = true;
+    private bool _detached;
 
     // The activity line, and the deliberate reason it is NOT part of a panel (LIC-15):
     // RebuildStatePanel replaces the panel subtree wholesale, and IsBusy is excluded from the rebuild
@@ -229,7 +230,13 @@ public sealed class LicensePage : Page
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        var missedChanges = _detached; // read before Detach: a page that never left must not rebuild its key box (LIC-15)
+        Detach(); // a missed Unloaded would otherwise subscribe twice
+        _detached = false;
         _vm.PropertyChanged += OnViewModelPropertyChanged;
+        // A change while detached is not raised again, so the page redraws from the view model (HIS-30).
+        if (missedChanges)
+            DispatcherQueue.TryEnqueue(() => { RebuildStatePanel(); UpdateActivityLine(); });
         if (_takeForcedInitialRefresh?.Invoke() == true)
         {
             _ = _vm.StartupReconcileAsync();
@@ -240,18 +247,15 @@ public sealed class LicensePage : Page
         }
 
         _reprojectTimer ??= new DispatcherTimer { Interval = ReprojectInterval };
-        // Unsubscribe before subscribing: `??=` guards the timer's CREATION but not the handler, and
-        // this file's own RebuildStatePanel comment records that WinUI 3's Unloaded "is not always
-        // reliable" — so a Loaded without an intervening Unloaded would subscribe twice and tick
-        // twice (Kimi diff round advisory, 2026-09-04). Idempotent either way, but a duplicated
-        // handler on a detached page is not worth carrying.
-        _reprojectTimer.Tick -= OnReprojectTick;
         _reprojectTimer.Tick += OnReprojectTick;
         _reprojectTimer.Start();
     }
 
-    private void OnUnloaded(object sender, RoutedEventArgs e)
+    private void OnUnloaded(object sender, RoutedEventArgs e) => Detach();
+
+    private void Detach()
     {
+        _detached = true;
         _vm.PropertyChanged -= OnViewModelPropertyChanged;
 
         // Stopped AND unsubscribed: a DispatcherTimer holds a strong reference to its handler, so a
@@ -264,7 +268,11 @@ public sealed class LicensePage : Page
         }
     }
 
-    private void OnReprojectTick(object? sender, object e) => _vm.ReprojectLocalState();
+    private void OnReprojectTick(object? sender, object e)
+    {
+        if (!IsLoaded) { Detach(); return; } // Unloaded is not always delivered (HIS-30)
+        _vm.ReprojectLocalState();
+    }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
@@ -295,7 +303,8 @@ public sealed class LicensePage : Page
             or nameof(LicenseViewModel.StoredKeyExpired)
             or nameof(LicenseViewModel.KeyExpiresAt)
             or nameof(LicenseViewModel.TryoutEnded)
-            or nameof(LicenseViewModel.CanAskFoundUs))
+            or nameof(LicenseViewModel.CanAskFoundUs)
+            or nameof(LicenseViewModel.JustActivated))
         {
             DispatcherQueue.TryEnqueue(RebuildStatePanel);
         }
@@ -359,7 +368,7 @@ public sealed class LicensePage : Page
             _vm.Status, _vm.ActivateFormRequested, _vm.TryoutEnded, _vm.StoredKeyExpired);
         // LNC-14: which feedback links this panel carries — the same pure-decision shape, beside the
         // plan, so this method still decides nothing itself.
-        var feedback = FeedbackLinks.ForLicensePanel(plan, _vm.DaysOfUse, _vm.CanAskFoundUs);
+        var feedback = FeedbackLinks.ForLicensePanel(plan, _vm.DaysOfUse, _vm.CanAskFoundUs, _vm.JustActivated);
 
         // The refresh icon shows exactly where a key is stored (LIC-25) — the plan's call, not the
         // page's. Collapsed, not hidden: the activity text slides left into its place, and the row's
@@ -502,9 +511,26 @@ public sealed class LicensePage : Page
                     // Execute alone would start a second launch while the first is pending.
                     if (_vm.OpenReviewCommand.CanExecute(null)) _vm.OpenReviewCommand.Execute(null);
                 }, "Microsoft Store"));
-        row.Children.Add(AppTheme.CreateActionLink(FeedbackLinks.TellAFriendText, () => _ = TellAFriendAsync()));
+        // The thank-you holds this link while it shows, so the panel never has two (LIC-50).
+        if (!feedback.ShowsActivationThanks) row.Children.Add(TellAFriendLink());
         return row;
     }
+
+    /// <summary>LIC-50: the thank-you after an activation the user just did, with Tell a friend beside it.</summary>
+    private FlowPanel BuildActivationThanks()
+    {
+        var link = TellAFriendLink();
+        link.Margin = new Thickness(0, 1, 0, 0); // a 12 px link beside a 13 px sentence, top-aligned
+        return new FlowPanel
+        {
+            HorizontalSpacing = 12,
+            VerticalSpacing = 4,
+            Children = { BodyText(FeedbackLinks.ActivationThanksText, bold: true), link },
+        };
+    }
+
+    private TextBlock TellAFriendLink() =>
+        AppTheme.CreateActionLink(FeedbackLinks.TellAFriendText, () => _ = TellAFriendAsync());
 
     private async Task AskFoundUsAsync()
     {
@@ -605,7 +631,10 @@ public sealed class LicensePage : Page
         // window clipped this row at the card's edge with "View my order" cut mid-word (UAT 176.29).
         var buttonRow = ButtonRow(portalBtn, deactivateBtn);
 
-        var panel = new StackPanel { Spacing = 10, Children = { keyLine, validatedLine } };
+        var panel = new StackPanel { Spacing = 10 };
+        if (feedback.ShowsActivationThanks) panel.Children.Add(BuildActivationThanks());
+        panel.Children.Add(keyLine);
+        panel.Children.Add(validatedLine);
         // Device-count line only renders when we know the limit — an older activation
         // (pre-LIC-6) or a 0-limit response omits it instead of printing "0 of 0".
         if (!string.IsNullOrEmpty(_vm.DeviceCountLabel))

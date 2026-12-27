@@ -57,8 +57,8 @@ internal static class LocalPromptClassifier
     internal static string? TargetLanguage(CustomPrompt? prompt) =>
         TranslationPrompt.LanguageOf(prompt) is { } language ? TranslationPrompt.DetectorTag(language) : null;
 
-    /// <summary>The ceiling on custom prompts' output, in tokens.</summary>
-    internal const int CustomCeiling = 4096;
+    /// <summary>The ceiling on custom prompts' output, in tokens: half the engine's context, so a rewrite of any admitted text fits (LAI-42).</summary>
+    internal const int CustomCeiling = 8192;
 
     /// <summary>
     /// The output cap in the SERVER's tokens for a source transcript of <paramref name="inputTokens"/>
@@ -78,7 +78,7 @@ internal static class LocalPromptClassifier
             LocalPromptClass.EmailChat => Math.Max((13 * input + 9) / 10 + 32, 512),
             // max(3·in + 64, 256).
             LocalPromptClass.Translate => Math.Max(3 * input + 64, 256),
-            // min(max(2·in + 64, 1024), 4096).
+            // min(max(2·in + 64, 1024), 8192).
             _ => Math.Min(Math.Max(2 * input + 64, 1024), CustomCeiling),
         };
     }

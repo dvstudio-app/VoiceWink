@@ -18,8 +18,12 @@ internal static class AudioTranscribeLanguage
                 activePrompt, activePrompt == null ? PromptSource.None : PromptSource.Active, enhancementEnabled).Prompt,
             appModeLanguage: null,
             globalLanguage: globalSetting);
-        return new(requested, EffectiveTranscriptionLanguage.ForModelName(modelName, requested).Language);
+        return new(requested, EffectiveFor(modelName, requested));
     }
+
+    /// <summary>What a model decodes the requested language as; asked again when the job changes model (TRN-117).</summary>
+    internal static string EffectiveFor(string? modelName, string requested)
+        => EffectiveTranscriptionLanguage.ForModelName(modelName, requested).Language;
 
     /// <summary>The page's model line; an unlisted language code is never echoed (imported settings can carry any string).</summary>
     internal static string DisplayLine(string modelName, string? requestedLanguage)

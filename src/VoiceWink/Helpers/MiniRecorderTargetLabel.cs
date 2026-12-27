@@ -28,11 +28,26 @@ internal static class MiniRecorderTargetLabel
     /// keeps only what is specific to the pill: the arrow prefix and the 24-char column budget.
     /// (That prefix is exactly why the sanitizer had to be extracted rather than reused in
     /// place — a caller wanting clean text would have got an arrow too.)</para>
+    /// <para>LNG-3: a <paramref name="languageCode"/> goes in front ("NL → Word"), or stands alone without a name.</para>
     /// </summary>
-    public static string? Compose(string? appName)
+    public static string? Compose(string? appName, string? languageCode = null)
     {
         var clean = UntrustedTextSanitizer.Sanitize(appName, MaxNameLength);
-        return clean is null ? null : "→ " + clean;
+        if (clean is null)
+        {
+            return languageCode;
+        }
+        return languageCode is null ? "→ " + clean : $"{languageCode} → {clean}";
+    }
+
+    /// <summary>LNG-3: the language the model really runs with, as the pill shows it ("NL", "EN/NL", "Auto"); null for a value that is no known code, which an imported file can hold.</summary>
+    public static string? LanguageCode(string? model, string? language)
+    {
+        var effective = EffectiveTranscriptionLanguage.ForModelName(model, language).Language;
+        if (string.Equals(effective, "auto", StringComparison.OrdinalIgnoreCase))
+            return "Auto";
+        var codes = LanguageSet.Codes(effective);
+        return codes.Count == 0 ? null : string.Join('/', codes).ToUpperInvariant();
     }
 
     /// <summary>

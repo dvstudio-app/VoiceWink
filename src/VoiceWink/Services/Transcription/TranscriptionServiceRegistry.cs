@@ -96,6 +96,9 @@ public sealed class TranscriptionServiceRegistry
     public bool HasKeyFor(ModelProvider provider)
         => _apiKeys.HasApiKey(provider.ToString().ToLowerInvariant());
 
+    /// <summary>UI-68: the engine that serves a local model, or null when none claims the name.</summary>
+    internal ILocalTranscriptionRuntime? LocalRuntimeFor(string modelName) => _localModels.TryResolve(modelName)?.Runtime;
+
     public ITranscriptionService GetCloudService(TranscriptionModelInfo model)
     {
         var providerKey = model.Provider.ToString().ToLowerInvariant();

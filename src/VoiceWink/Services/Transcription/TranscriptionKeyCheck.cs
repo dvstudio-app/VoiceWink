@@ -25,15 +25,15 @@ internal static class TranscriptionKeyCheck
     public static async Task<ApiKeyCheckResult> RunAsync(HttpClient http, string providerKey, string key,
         CancellationToken ct = default)
     {
-        ITranscriptionService? client = providerKey switch
+        (string Name, ITranscriptionService? Client) provider = providerKey switch
         {
-            "groq" => new GroqClient(http, key),
-            "deepgram" => new DeepgramClient(http, key),
-            "elevenlabs" => new ElevenLabsClient(http, key),
-            "openai" => new OpenAITranscriptionClient(http, key),
-            _ => null
+            "groq" => ("Groq", new GroqClient(http, key)),
+            "deepgram" => ("Deepgram", new DeepgramClient(http, key)),
+            "elevenlabs" => ("ElevenLabs", new ElevenLabsClient(http, key)),
+            "openai" => ("OpenAI", new OpenAITranscriptionClient(http, key)),
+            _ => (providerKey, null)
         };
-        if (client is null)
+        if (provider.Client is not { } client)
         {
             Logger.Information("API key check for {Provider}: no check for this provider", providerKey);
             return new ApiKeyCheckResult(ApiKeyCheckOutcome.Valid, null, ApiKeyCheck.ReasonAccepted);
@@ -57,6 +57,17 @@ internal static class TranscriptionKeyCheck
 
         Logger.Information("API key check for {Provider}: {Outcome} ({Reason}, HTTP {HttpStatus})",
             providerKey, result.Outcome, result.Reason, result.HttpStatus?.ToString() ?? "none");
-        return result;
+        return result.Outcome == ApiKeyCheckOutcome.Unverified
+            ? result with { UserText = UserText(result, provider.Name, key) }
+            : result;
+    }
+
+    /// <summary>ENH-2: why the key could not be checked, worded as AI Enhancement words it; never any part of the key.</summary>
+    private static string UserText(ApiKeyCheckResult result, string provider, string key)
+    {
+        var appText = result.Reason == ApiKeyCheck.ReasonTimeout ? ProviderApiException.TimedOutMessage(provider)
+            : result.HttpStatus is { } status ? ProviderApiException.StatusMessage(provider, status)
+            : "";
+        return ApiKeyCheck.WithoutKey(result.UserText ?? appText, key, appText);
     }
 }

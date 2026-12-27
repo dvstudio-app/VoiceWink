@@ -11,13 +11,15 @@ namespace VoiceWink.Helpers;
 /// <param name="Language">The recognition language resolved at the press.</param>
 /// <param name="LanguageSource">Where that language came from.</param>
 /// <param name="AnyLocalRuleAtStart">Whether any enabled rule named a local model at the press; null when the stored rules could not be read.</param>
+/// <param name="NoEnhancement">APM-7: this recording gets no text enhancement.</param>
 internal sealed record RecordingRule(
     bool Known,
     AppModeConfig? AppMode,
     string? Model,
     string Language,
     LanguageSource LanguageSource,
-    bool? AnyLocalRuleAtStart);
+    bool? AnyLocalRuleAtStart,
+    bool NoEnhancement);
 
 /// <summary>TRN-118: never send a dictation to a cloud model a rule did not name when the rule could not be checked.</summary>
 internal static class AppRuleModelGuard
@@ -35,4 +37,9 @@ internal static class AppRuleModelGuard
     /// <summary>Stop when the rule is unknown, the attempt would go to the cloud, and a rule may name a local model (null = maybe).</summary>
     public static bool MustStop(bool ruleUnknown, bool attemptIsCloud, bool? anyRuleNamesLocal) =>
         ruleUnknown && attemptIsCloud && anyRuleNamesLocal != false;
+
+    /// <summary>APM-7: the rule's own choice when the app is known; otherwise plain whenever a rule may ask for it.</summary>
+    public static bool NoEnhancement(bool known, AppModeConfig? mode, (IReadOnlyList<AppModeConfig> Configs, bool Unreadable) snapshot) =>
+        known ? mode?.NoEnhancement == true
+            : snapshot.Unreadable || snapshot.Configs.Any(c => c.IsEnabled && c.NoEnhancement);
 }

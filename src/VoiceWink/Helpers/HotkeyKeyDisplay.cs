@@ -23,7 +23,7 @@ namespace VoiceWink.Helpers;
 /// </remarks>
 internal static class HotkeyKeyDisplay
 {
-    // Canonical → display for the six modifier KEY tokens — the only names that differ.
+    // Canonical → display for the modifier KEY tokens and the mouse buttons — the only names that differ.
     // "Control" abbreviates to "Ctrl" per the Windows shortcut convention (Ctrl+C, Ctrl+V …).
     private static readonly (string Canonical, string Display)[] TokenMap =
     [
@@ -33,6 +33,8 @@ internal static class HotkeyKeyDisplay
         ("LeftControl", "Left Ctrl"),
         ("RightShift", "Right Shift"),
         ("LeftShift", "Left Shift"),
+        ("MouseBack", "Mouse Back"),
+        ("MouseForward", "Mouse Forward"),
     ];
 
     /// <summary>One canonical token → its display form. Identity for unmapped tokens.</summary>

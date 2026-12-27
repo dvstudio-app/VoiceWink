@@ -108,6 +108,20 @@ public partial class EnhancementViewModel : ObservableObject
         set => GpuAccelerationPreference.Write(_settings, value);
     }
 
+    /// <summary>IMG-43: shows image generation; a change also binds or frees the image enhancements' own hotkeys, which the caller re-registers.</summary>
+    internal bool ImageGenerationOn
+    {
+        get => ImageGenerationFeature.IsOn(_settings);
+        set
+        {
+            ImageGenerationFeature.Set(_settings, value);
+            _enhancement.SyncOnThisPcResidency(); // it can change which prompt is active
+        }
+    }
+
+    /// <summary>IMG-43: the prompts to show; <see cref="Prompts"/> stays complete because it is what gets saved.</summary>
+    internal IReadOnlyList<CustomPrompt> UsablePrompts => ImageGenerationFeature.Usable(Prompts, _settings);
+
     /// <summary>LAI-24: the built-in models think before they reply; a change restarts the loaded model.</summary>
     public bool BuiltInThinkingEnabled
     {
@@ -265,6 +279,9 @@ public partial class EnhancementViewModel : ObservableObject
         LoadImageApiKey();
         ApiKeyStatus = ApiKeyStatus.Unknown;
         ImageApiKeyStatus = ApiKeyStatus.Unknown;
+        // ENH-52: an earlier visit's fetch error would hold setup open; the refetch that follows reports its own.
+        ModelFetchError = null;
+        ImageModelFetchError = null;
     }
 
     partial void OnIsEnabledChanged(bool value)
@@ -286,16 +303,16 @@ public partial class EnhancementViewModel : ObservableObject
                 SetActivePrompt(active); // toggles it off + saves
             }
         }
-        else if (!Prompts.Any(p => p.IsActive))
+        else if (!UsablePrompts.Any(p => p.IsActive))
         {
             // Restore last active prompt, or fall back to the default Improve Transcription prompt.
             // Match the fallback by immutable SeedKey, not Title — the title is user-facing and was
             // renamed (Improve Accuracy → Improve Transcription, 2026-07-22); SeedKey never changes.
             var lastId = _settings.GetString(AppDefaults.LastActivePromptId, "");
             var toActivate = !string.IsNullOrEmpty(lastId)
-                ? Prompts.FirstOrDefault(p => p.Id == lastId)
+                ? UsablePrompts.FirstOrDefault(p => p.Id == lastId)
                 : null;
-            toActivate ??= Prompts.FirstOrDefault(p => p.SeedKey == PromptTemplates.ImproveAccuracy.Key);
+            toActivate ??= UsablePrompts.FirstOrDefault(p => p.SeedKey == PromptTemplates.ImproveAccuracy.Key);
             if (toActivate != null)
                 SetActivePrompt(toActivate);
         }
@@ -319,6 +336,36 @@ public partial class EnhancementViewModel : ObservableObject
             Services.AIEnhancement.LocalEngine.OnThisPcAvailability.IsOffered,
             id => LocalModels?.IsInstalled(id) == true, out model);
 
+    /// <summary>ENH-52: whether the page's model and key settings must stay open, and the model in use to name while they are folded.</summary>
+    internal (bool NeedsUser, string? InUse) SetupState()
+    {
+        var (route, readiness, model) = TextModelCheck();
+        var refused = _enhancement.IsBlockedByLocalOnly(route);
+        var imageProvider = route.ProviderOverride ?? _enhancement.SelectedImageProvider;
+        var imageKeyMissing = route.IsImage && !_apiKeys.HasApiKey(ApiKeySlots.Image(imageProvider));
+        var textFailed = ModelFetchError is not null || LocalServerError is not null || ApiKeyStatus == ApiKeyStatus.Invalid;
+        // Local only refuses every image provider, which matters only to an image enhancement in use.
+        var imageFailed = ImageGenerationOn && (ImageApiKeyStatus == ApiKeyStatus.Invalid
+            || (ImageModelFetchError is not null && !_enhancement.IsBlockedByLocalOnly(SelectedImageProvider)));
+        var needsUser = AiSetupFold.NeedsUser(new AiSetupFacts(
+            TextModelMissing: ReadinessOf(default, out _) != TextReadiness.Ready
+                || Prompts.Select(p => PromptThatWillRun.Route(p, [], "", IsEnabled))
+                    .Any(r => r.HasTextOverride && ReadinessOf(r, out _) != TextReadiness.Ready),
+            RefusedByLocalOnly: refused || _enhancement.IsBlockedByLocalOnly(default(PromptRoute)),
+            TextFailed: textFailed,
+            ImageKeyMissing: imageKeyMissing,
+            ImageFailed: imageFailed,
+            ProviderNotSaved: SelectedProvider != _enhancement.SelectedProvider
+                || (ImageGenerationOn && SelectedImageProvider != _enhancement.SelectedImageProvider),
+            Downloading: LocalModels?.IsDownloading == true));
+        if (refused || imageKeyMissing || (route.IsImage ? imageFailed : textFailed))
+            return (needsUser, null);
+        var imageModel = !route.IsImage ? null
+            : string.IsNullOrWhiteSpace(route.ModelOverride) ? _enhancement.ResolveEffectiveImageModel(null, imageProvider)
+            : route.ModelOverride;
+        return (needsUser, AiSetupFold.InUse(route, readiness, model, imageModel));
+    }
+
     /// <summary>PRV-7: the switch, for the Models page's data route tag.</summary>
     internal bool LocalOnly => LocalOnlyMode.IsOn(_settings);
 
@@ -330,7 +377,7 @@ public partial class EnhancementViewModel : ObservableObject
         var route = PromptThatWillRun.Route(_enhancement, _settings, viewModelIsEnabled: true);
         if (_enhancement.IsBlockedByLocalOnly(route)) // PRV-7: nothing is sent, so no destination is named.
             return (true, null);
-        return (true, DataRouteTag.Text(route, ReadinessOf(route, out _), _enhancement.SelectedProvider, LocalServerRemoteHost));
+        return (true, DataRouteTag.Text(route, ReadinessOf(route, out var model), _enhancement.SelectedProvider, model, LocalServerRemoteHost));
     }
 
     /// <summary>ENH-49: whether AI enhancement, once turned on, would clean dictations with a built-in model, from the stored provider.</summary>
@@ -490,6 +537,18 @@ public partial class EnhancementViewModel : ObservableObject
     public string? LocalServerRemoteHost
         => LocalServerEndpoints.RemoteHost(LocalServerEndpoints.EffectiveBaseUrl(StoredLocalServerApi(), StoredLocalServerUrl()));
 
+    /// <summary>UI-71: the card's line when the selected model's text leaves this PC, else null; Local only sends nothing, so it names no destination.</summary>
+    public string? LocalServerSentToNote
+    {
+        get
+        {
+            var host = LocalServerRemoteHost;
+            return LocalOnly || DataRouteTag.LocalServerSentTo(_enhancement.SelectedModel, host) is not { } to
+                ? null
+                : $"{(host is null ? "Cloud model" : "Remote server")}: your text is sent to {to}.";
+        }
+    }
+
     private static string LocalServerUrlKey => AppDefaults.AiBaseUrlPrefix + AIProvider.LocalServer.ToString().ToLowerInvariant();
 
     private LocalServerApi StoredLocalServerApi()
@@ -605,7 +664,7 @@ public partial class EnhancementViewModel : ObservableObject
             LocalServerError = null;
         }
         finally { _loadingLocalServer = false; }
-        OnPropertyChanged(nameof(LocalServerRemoteHost));
+        OnPropertyChanged(nameof(LocalServerSentToNote));
         OnPropertyChanged(nameof(LocalServerRunsOnProcessor));
     }
 
@@ -641,7 +700,7 @@ public partial class EnhancementViewModel : ObservableObject
         _settings.SetString(LocalServerUrlKey, url);
         _enhancement.InvalidateModelLists(AIProvider.LocalServer);
         LocalServerError = null;
-        OnPropertyChanged(nameof(LocalServerRemoteHost));
+        OnPropertyChanged(nameof(LocalServerSentToNote));
         Logger.Information("Local server set: api={Api}, remote={Remote}", api, LocalServerEndpoints.RemoteHost(url) is not null);
 
         if (IsLocalServerSelected)
@@ -673,7 +732,7 @@ public partial class EnhancementViewModel : ObservableObject
         // Fetch image models for the new provider (loading-flag reset: see text mirror)
         AvailableImageModels.Clear();
         IsLoadingImageModels = false;
-        if (hasImageKey)
+        if (hasImageKey && ImageGenerationOn)
             _ = FetchImageModelsAsync();
     }
 
@@ -688,6 +747,7 @@ public partial class EnhancementViewModel : ObservableObject
         // LAI-8: the processor hint is keyed on the selected model, and the card re-reads it only
         // on this notification.
         OnPropertyChanged(nameof(LocalServerRunsOnProcessor));
+        OnPropertyChanged(nameof(LocalServerSentToNote));
     }
 
     partial void OnSelectedImageModelChanged(string value)
@@ -771,8 +831,9 @@ public partial class EnhancementViewModel : ObservableObject
             // one. ONE fetch answers both questions: RawCount decides whether the KEY works (so
             // judging it on a FILTERED list would let a curation rule masquerade as a bad key),
             // while testModels is the display list.
+            var showAll = ShowAllModels;
             var (testModels, rawModelCount, fetchError) = await _enhancement.ValidateCandidateKeyAsync(
-                provider, newKey, Providers.ModelCatalogQuery.Text, showAll: ShowAllModels, ct: default);
+                provider, newKey, Providers.ModelCatalogQuery.Text, showAll: showAll, ct: default);
 
             if (fetchError != null)
             {
@@ -818,9 +879,10 @@ public partial class EnhancementViewModel : ObservableObject
             // so curation ran inside the fetch. No second request, and no window where the dropdown
             // sits empty next to "Key valid".
             AvailableModels.ReplaceAll(testModels);
+            if (showAll != ShowAllModels)
+                await FetchModelsAsync(); // the commit cancelled the refresh that "Show all" started
         }
-        catch (HttpRequestException ex) when (ex.StatusCode is global::System.Net.HttpStatusCode.Unauthorized
-                                                   or global::System.Net.HttpStatusCode.Forbidden)
+        catch (HttpRequestException ex) when (Helpers.ApiKeyCheck.IsKeyRefusal(ex.StatusCode))
         {
             // Rejected. Nothing was ever written, so the stored key is already correct.
             RejectCandidate(providerKey, generation, provider);
@@ -875,7 +937,10 @@ public partial class EnhancementViewModel : ObservableObject
             return false;
         }
 
-        return TextRowStillShows(provider);
+        if (!TextRowStillShows(provider))
+            return false;
+        CancelPendingTextFetch(); // NET-17: a refresh begun with the old key must not repaint the new verdict
+        return true;
     }
 
     /// <summary>
@@ -941,8 +1006,9 @@ public partial class EnhancementViewModel : ObservableObject
 
         try
         {
+            var showAll = ShowAllImageModels;
             var (testModels, rawModelCount, fetchError) = await _enhancement.ValidateCandidateKeyAsync(
-                provider, newKey, Providers.ModelCatalogQuery.Image, showAll: ShowAllImageModels, ct: default);
+                provider, newKey, Providers.ModelCatalogQuery.Image, showAll: showAll, ct: default);
 
             if (fetchError != null)
             {
@@ -976,9 +1042,10 @@ public partial class EnhancementViewModel : ObservableObject
             AdoptImageProvider(provider);
 
             AvailableImageModels.ReplaceAll(testModels);
+            if (showAll != ShowAllImageModels)
+                await FetchImageModelsAsync(); // see SaveApiKeyAsync
         }
-        catch (HttpRequestException ex) when (ex.StatusCode is global::System.Net.HttpStatusCode.Unauthorized
-                                                   or global::System.Net.HttpStatusCode.Forbidden)
+        catch (HttpRequestException ex) when (Helpers.ApiKeyCheck.IsKeyRefusal(ex.StatusCode))
         {
             RejectImageCandidate(providerKey, generation, provider);
             Logger.Warning("API key invalid for image provider {Provider}, not saved ({Status})", provider, ex.StatusCode);
@@ -1015,7 +1082,10 @@ public partial class EnhancementViewModel : ObservableObject
             return false;
         }
 
-        return ImageRowStillShows(provider);
+        if (!ImageRowStillShows(provider))
+            return false;
+        CancelPendingImageFetch(); // NET-17: see CommitKeyAndOwnRow
+        return true;
     }
 
     /// <summary>Image-row twin of <see cref="RejectCandidate"/> — nothing was written.</summary>
@@ -1036,7 +1106,7 @@ public partial class EnhancementViewModel : ObservableObject
     /// provider. Every fetch-owned observable mutation (model list, fetch error, key
     /// status, loading flag) must pass this — a stale fetch completing after a provider
     /// switch or a newer fetch must not touch the newer state (ENH-1 round-3 review:
-    /// the old 401/403 and finally branches checked provider equality only, so a stale
+    /// the old auth-failure and finally branches checked provider equality only, so a stale
     /// auth failure could mark the CURRENT provider invalid).
     /// </summary>
     private bool IsCurrentTextFetch(CancellationTokenSource cts, AIProvider provider)
@@ -1123,7 +1193,8 @@ public partial class EnhancementViewModel : ObservableObject
             // ShowAllModels escape hatch still returns everything; toggling it already re-fetches
             // (OnShowAllModelsChanged).
             var (allModels, _, fetchError) = await _enhancement.TryFetchAvailableModelsAsync(
-                Providers.ModelCatalogQuery.Text, showAll: ShowAllModels, providerOverride: provider, ct: cts.Token);
+                Providers.ModelCatalogQuery.Text, showAll: ShowAllModels, providerOverride: provider, ct: cts.Token,
+                checkKey: ApiKeyStatus != ApiKeyStatus.Valid);
 
             // If a newer call has replaced _fetchCts, our `cts` may be disposed — reading
             // cts.Token would throw ObjectDisposedException. Compare identities first.
@@ -1157,8 +1228,7 @@ public partial class EnhancementViewModel : ObservableObject
                 allModels.Count, provider, AvailableModels.Count, ShowAllModels, fetchError != null);
         }
         catch (OperationCanceledException) { }
-        catch (HttpRequestException ex) when (ex.StatusCode is global::System.Net.HttpStatusCode.Unauthorized
-                                                   or global::System.Net.HttpStatusCode.Forbidden)
+        catch (HttpRequestException ex) when (Helpers.ApiKeyCheck.IsKeyRefusal(ex.StatusCode))
         {
             Logger.Warning("API key invalid for text provider {Provider}: {Status}", provider, ex.StatusCode);
             if (IsCurrentTextFetch(cts, provider))
@@ -1205,7 +1275,8 @@ public partial class EnhancementViewModel : ObservableObject
         try
         {
             var (allModels, _, fetchError) = await _enhancement.TryFetchAvailableModelsAsync(
-                Providers.ModelCatalogQuery.Image, showAll: ShowAllImageModels, providerOverride: provider, ct: cts.Token);
+                Providers.ModelCatalogQuery.Image, showAll: ShowAllImageModels, providerOverride: provider, ct: cts.Token,
+                checkKey: ImageApiKeyStatus != ApiKeyStatus.Valid);
 
             // See comment in FetchModelsAsync: avoid touching potentially-disposed cts.Token.
             if (!IsCurrentImageFetch(cts, provider))
@@ -1224,8 +1295,7 @@ public partial class EnhancementViewModel : ObservableObject
                 allModels.Count, provider, AvailableImageModels.Count, fetchError != null);
         }
         catch (OperationCanceledException) { }
-        catch (HttpRequestException ex) when (ex.StatusCode is global::System.Net.HttpStatusCode.Unauthorized
-                                                   or global::System.Net.HttpStatusCode.Forbidden)
+        catch (HttpRequestException ex) when (Helpers.ApiKeyCheck.IsKeyRefusal(ex.StatusCode))
         {
             Logger.Warning("API key invalid for image provider {Provider}: {Status}", provider, ex.StatusCode);
             if (IsCurrentImageFetch(cts, provider))
@@ -1356,7 +1426,8 @@ public partial class EnhancementViewModel : ObservableObject
         var allSeedKeys = Prompts.Where(p => !string.IsNullOrEmpty(p.SeedKey)).Select(p => p.SeedKey!).ToHashSet();
         return
         [
-            .. PromptTemplates.All.Where(t => !allTitles.Contains(t.Title) && !allSeedKeys.Contains(t.Key)),
+            .. PromptTemplates.All.Where(t => !allTitles.Contains(t.Title) && !allSeedKeys.Contains(t.Key)
+                && (ImageGenerationOn || !t.IsImageGeneration)),
             PromptTemplates.Translation,
         ];
     }

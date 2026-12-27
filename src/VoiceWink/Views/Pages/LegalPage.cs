@@ -42,7 +42,7 @@ public sealed class LegalPage : Page
     private void BuildUI()
     {
         var backButton = BuildBackButton();
-        var header = AppTheme.CreatePageHeader("Legal", "End User Licence Agreement and Privacy Policy.");
+        var header = AppTheme.CreatePageHeader("Legal", "End User License Agreement and Privacy Policy.");
 
         if (!_service.BundleHealthy)
         {
@@ -56,7 +56,7 @@ public sealed class LegalPage : Page
                     AppTheme.CreateCard(new TextBlock
                     {
                         Text = "We couldn't load the EULA and Privacy Policy from this build. " +
-                               "Please reinstall VoiceWink — your settings, history, and licence are preserved.",
+                               "Please reinstall VoiceWink — your settings, history, and license are preserved.",
                         Foreground = AppTheme.Brush(AppTheme.WarningText),
                         TextWrapping = TextWrapping.Wrap,
                         FontSize = 13,

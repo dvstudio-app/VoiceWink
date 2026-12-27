@@ -889,12 +889,6 @@ VoiceWink ships pre-built `whisper.dll` native binaries via the `Whisper.net.Run
 
 ---
 
-## OpenAI Whisper tokenizer data (bundled)
-
-VoiceWink ships the Whisper BPE tokenizer rank files `multilingual.tiktoken` and `gpt2.tiktoken` (in `Assets/Tokenizer/`), copied verbatim from the OpenAI Whisper repository (Copyright © 2022 OpenAI), distributed under the **MIT licence**: https://github.com/openai/whisper/blob/main/LICENSE
-
----
-
 ## Microsoft.Web.WebView2
 
 The WebView2 runtime is distributed under Microsoft Software License Terms. VoiceWink does not redistribute the WebView2 runtime itself; users are expected to have the Microsoft Edge WebView2 runtime installed via Windows Update, the Microsoft Web Installer, or another Microsoft-sanctioned channel.

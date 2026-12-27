@@ -18,6 +18,8 @@ internal sealed class MicrophoneCheckPanel : StackPanel
     private TextBlock? _listening;
     private ProgressBar? _progress;
     private Action? _action;
+    private Button? _button;
+    private FocusState _replacedFocus;
     private int _lastTenths = -1;
     private bool _recording;
     private bool _closed;
@@ -246,6 +248,9 @@ internal sealed class MicrophoneCheckPanel : StackPanel
     {
         _progress = null;
         _listening = null;
+        // A button replaced before it loaded passes on the focus it was waiting for.
+        if (_button is not { IsLoaded: false })
+            _replacedFocus = _button?.FocusState ?? FocusState.Unfocused;
         var content = new StackPanel { Spacing = _inDialog ? AppDialog.GroupSpacing : 8 };
         _host.Child = content;
         _host.Tag = state;
@@ -305,6 +310,13 @@ internal sealed class MicrophoneCheckPanel : StackPanel
             : AppTheme.CreateSecondaryButton(text, (_, _) => action());
         button.HorizontalAlignment = HorizontalAlignment.Center;
         button.Margin = new Thickness(0, 8, 0, 0);
+        // ONB-24: the button this one replaces had the focus, which would otherwise go to Back or a download's Cancel.
+        if (_replacedFocus != FocusState.Unfocused)
+        {
+            var focus = _replacedFocus;
+            button.Loaded += (_, _) => button.Focus(focus);
+        }
+        _button = button;
         content.Children.Add(button);
     }
 

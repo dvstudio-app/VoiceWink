@@ -143,8 +143,8 @@ public interface IUpdateService
     /// is written to <c>DateTime.UtcNow</c> BEFORE the source call, so
     /// the "Last checked" UI line updates whether the call succeeds or
     /// throws. The source call is wrapped in try/catch; any exception
-    /// surfaces as <see cref="UpdateCheckOutcome.Error"/> with the
-    /// exception message — an unhandled exception from a background
+    /// is logged and surfaces as <see cref="UpdateCheckOutcome.Error"/>
+    /// — an unhandled exception from a background
     /// timer tick would otherwise crash the WinUI dispatcher loop.</para>
     ///
     /// <para><b>Exception contract.</b> Returns an
@@ -188,7 +188,7 @@ public interface IUpdateService
 /// shaped to drive the four UI states the Settings → Updates page renders
 /// (Disabled → "Auto-updates not enabled in this build", UpToDate → "You're
 /// on the latest version", UpdateAvailable → "v X.Y.Z available", Error →
-/// "Couldn't reach update server: ...").
+/// a plain sentence that never quotes the error).
 /// </summary>
 public enum UpdateCheckOutcome
 {
@@ -212,10 +212,8 @@ public enum UpdateCheckOutcome
     UpdateAvailable,
 
     /// <summary>
-    /// Source threw or returned a malformed response.
-    /// <see cref="UpdateCheckResult.ErrorMessage"/> carries the diagnostic
-    /// text suitable for display (the exception message, not the full
-    /// stack trace).
+    /// Source threw or returned a malformed response. The exception is in
+    /// the log only.
     /// </summary>
     Error,
 }
@@ -234,14 +232,6 @@ public sealed class UpdateCheckResult
     /// <see cref="UpdateCheckOutcome.UpdateAvailable"/>; <c>null</c> otherwise.
     /// </summary>
     public string? AvailableVersion { get; init; }
-
-    /// <summary>
-    /// Human-readable error description when <see cref="Outcome"/> is
-    /// <see cref="UpdateCheckOutcome.Error"/>; <c>null</c> otherwise.
-    /// Sourced from the underlying exception's <c>Message</c> — never
-    /// the full stack trace, which is logged separately.
-    /// </summary>
-    public string? ErrorMessage { get; init; }
 
     /// <summary>
     /// UTC timestamp of the check, or <c>null</c> when the outcome is
@@ -272,8 +262,11 @@ public sealed class ApplyResult
     /// <summary>What happened. See <see cref="ApplyOutcome"/>.</summary>
     public required ApplyOutcome Outcome { get; init; }
 
-    /// <summary>Human-readable error or block reason for the UI/log; <c>null</c> on the happy path.</summary>
+    /// <summary>Error or block reason; <c>null</c> on the happy path. An error's is for the log only, unless <see cref="DetailIsUserFacing"/>.</summary>
     public string? Detail { get; init; }
+
+    /// <summary>True when an <see cref="ApplyOutcome.Error"/> detail is the app's own sentence, so the page may show it (UPD-19).</summary>
+    public bool DetailIsUserFacing { get; init; }
 
     /// <summary>
     /// Active blocker descriptions when <see cref="Outcome"/> is <see cref="ApplyOutcome.Blocked"/>;

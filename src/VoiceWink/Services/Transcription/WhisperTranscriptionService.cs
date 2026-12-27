@@ -30,6 +30,13 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
     private string _language = AutoLanguage;
     private string? _prompt;
 
+    /// <summary>TRN-130: the decode that owns the model lock now, one object so a reader without the lock never sees half of it.</summary>
+    private sealed record HeldDecode(string? Path, string Language, string? ModelName, CancellationToken Token);
+    private volatile HeldDecode? _heldDecode;
+
+    /// <summary>TRN-130: a decode still owns the engine, one whose caller cancelled and left included.</summary>
+    internal bool HasHeldDecode => _heldDecode is not null;
+
     public WhisperTranscriptionService() : this(GpuWarmup.Instance)
     {
     }
@@ -41,7 +48,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
     }
 
     /// <summary>Test seam: pretend a catalog model is loaded (the gate needs a name, not a processor).</summary>
-    internal void SetLoadedModelForTest(string? modelName) => _loadedModelName = modelName;
+    internal void SetLoadedModelForTest(string? modelName, string? modelPath = null) => (_loadedModelName, _loadedModelPath) = (modelName, modelPath);
 
     /// <summary>The catalog name of the model loaded now (volatile read), or null — what the speech
     /// speed check asks before it times a decode, so a time is never recorded under another model.</summary>
@@ -74,6 +81,16 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
             && (string.Equals(loaded, modelName, StringComparison.OrdinalIgnoreCase) || _warmup.WhisperSessionRefusesEveryModel))
         {
             Logger.Information("Whisper model {Model} is refused by the GPU self-test on this process - load skipped (TRN-49)", modelName);
+            return;
+        }
+        // TRN-130: a recording starting after a cancel needs no load when the abandoned decode holds this very model.
+        // shortcut: one that needs another model or language waits for that decode, revisit if a start after a cancel is reported slow.
+        if (_heldDecode is { Token.IsCancellationRequested: true } held
+            && held.Path == modelPath
+            && (language is null || held.Language == NormalizeLanguage(language))
+            && (modelName is null || string.Equals(held.ModelName, modelName, StringComparison.OrdinalIgnoreCase)))
+        {
+            Logger.Information("Model already loaded, a cancelled decode is still ending: {Path}", modelPath);
             return;
         }
         await _modelLock.WaitAsync(ct).ConfigureAwait(false);
@@ -394,7 +411,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
             {
                 if (pinForSelfTest)
                 {
-                    await RestoreAutoProcessorAfterSelfTestAsync(selfTestProcessor).ConfigureAwait(false);
+                    await DrainAndRebuildProcessorAsync(selfTestProcessor).ConfigureAwait(false);
                 }
             }
         }
@@ -404,17 +421,17 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         }
     }
 
-    /// <summary>TRN-75: the second half of the self-test's English decode — drain and dispose the
-    /// throwaway processor, then rebuild the auto processor from the same factory. Caller holds the
+    /// <summary>TRN-75: the second half of the self-test's English decode, and the end of a cancelled one (TRN-130) — drain and
+    /// dispose the processor that ran it, then rebuild the shared processor from the same factory. Caller holds the
     /// model lock. A rebuild that throws is logged and leaves <c>_processor</c> null, which the next
     /// prepare heals (<see cref="LoadModelCoreAsync"/> rebuilds a missing processor from the loaded
     /// factory) and a decode without one refuses with "No Whisper model loaded"; it never masks the
     /// decode's own outcome.</summary>
-    private async Task RestoreAutoProcessorAfterSelfTestAsync(WhisperProcessor? selfTestProcessor)
+    private async Task DrainAndRebuildProcessorAsync(WhisperProcessor? busy)
     {
         try
         {
-            if (selfTestProcessor is not null)
+            if (busy is not null)
             {
                 // UNBOUNDED, under the model lock (Codex + Kimi, TRN-75 r2): DisposeAsync waits for
                 // a cancelled decode's native worker to exit, and the shared factory must outlive
@@ -422,7 +439,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
                 // or shutdown free the factory under it. A wedged worker therefore keeps the lock,
                 // the same as every pre-TRN-75 processor dispose; the TRN-64 watchdog refuses
                 // decodes outside the lock and shutdown already bounds its own lock wait.
-                await selfTestProcessor.DisposeAsync().ConfigureAwait(false);
+                await busy.DisposeAsync().ConfigureAwait(false);
             }
             if (_factory is not null)
             {
@@ -431,7 +448,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         }
         catch (Exception ex)
         {
-            Logger.Warning("Whisper: could not restore the auto-detect processor after the GPU self-test ({ExceptionType}) - the next prepare rebuilds it (TRN-75)",
+            Logger.Warning("Whisper: could not rebuild the processor after a GPU self-test or a cancelled decode ({ExceptionType}) - the next prepare rebuilds it (TRN-75)",
                 ex.GetType().Name);
         }
     }
@@ -560,7 +577,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
 
     /// <summary>TRN-72: the same decode, reporting the audio position each segment ends at as a share of the file.</summary>
     public Task<string> TranscribeAsync(string wavFilePath, string? language, Models.TranscriptionHints? hints,
-        bool diarize, string? modelName, IProgress<double> progress, CancellationToken ct)
+        bool diarize, string modelName, IProgress<double>? progress, CancellationToken ct)
         => TranscribeCoreAsync(wavFilePath, language, modelName, progress, ct);
 
     private async Task<string> TranscribeCoreAsync(string wavFilePath, string? language, string? modelName, IProgress<double>? progress, CancellationToken ct)
@@ -575,21 +592,23 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         // Hold the model lock for the entire transcription to prevent SetLanguageAsync
         // or LoadModelAsync from disposing _processor mid-transcription.
         await _modelLock.WaitAsync(ct).ConfigureAwait(false);
-        if (gatedModel is not null && !string.Equals(_loadedModelName, gatedModel, StringComparison.OrdinalIgnoreCase))
+        // TRN-125: keyed on the loaded model, so one that arrived after an ungated start (nothing loaded then) is gated too.
+        if (_loadedModelName is not null && !string.Equals(_loadedModelName, gatedModel, StringComparison.OrdinalIgnoreCase))
         {
             _modelLock.Release();
             gatedModel = await AwaitGpuSelfTestGateAsync(ct).ConfigureAwait(false);
             await _modelLock.WaitAsync(ct).ConfigureAwait(false);
-            if (gatedModel is not null && !string.Equals(_loadedModelName, gatedModel, StringComparison.OrdinalIgnoreCase))
+            if (_loadedModelName is not null && !string.Equals(_loadedModelName, gatedModel, StringComparison.OrdinalIgnoreCase))
             {
                 _modelLock.Release();
                 Logger.Warning("Whisper decode refused: the loaded model changed twice while its GPU self-test was awaited (TRN-64)");
                 throw new GpuSelfTestRefusedException(GpuSelfTestRefusedException.Reason.Unstable, null);
             }
         }
+        var ownsLock = true;
         try
         {
-            // TRN-118: under the lock the decode keeps, so a model picked on Models after the job's prepare never decodes the file.
+            // TRN-118: under the lock the decode keeps, so a model loaded after the job's prepare never decodes its audio.
             if (modelName is not null && !string.Equals(_loadedModelName, modelName, StringComparison.OrdinalIgnoreCase))
                 throw new SpeechModelNotReadyException(SpeechModelNotReadyReason.ModelChanged);
 
@@ -610,7 +629,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
             // what empty hints always produced and the reload comparison below cannot
             // oscillate between two spellings of "no prompt".
             var requestedPrompt = NormalizePrompt(null);
-            if (_loadedModelPath != null && (_language != requestedLanguage || _prompt != requestedPrompt))
+            if (_loadedModelPath != null && (_processor == null || _language != requestedLanguage || _prompt != requestedPrompt))
             {
                 // Already hold the lock — call the inner implementation directly
                 await LoadModelCoreAsync(_loadedModelPath, requestedLanguage, requestedPrompt, ct).ConfigureAwait(false);
@@ -632,61 +651,104 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
                 return string.Empty;
             }
 
-            // Process through Whisper
-            var segments = new List<string>();
-            var noSpeechProbabilities = new List<float>();
-            string? detectedLanguage = null;
-            var audioSeconds = samples.Length / (double)WhisperSampleRate;
-            var listed = Helpers.LanguageSet.Normalize(language);
-            var listProcessor = Helpers.LanguageSet.IsSet(listed)
-                ? await BuildProcessorForListAsync(samples, Helpers.LanguageSet.Codes(listed), ct).ConfigureAwait(false)
-                : null;
-            try
-            {
-                await foreach (var segment in (listProcessor ?? _processor).ProcessAsync(samples, ct))
-                {
-                    progress?.Report(Math.Clamp(segment.End.TotalSeconds / audioSeconds, 0, 1));
-                    segments.Add(segment.Text);
-                    noSpeechProbabilities.Add(segment.NoSpeechProbability);
-                    detectedLanguage ??= segment.Language;
-                }
-            }
-            finally
-            {
-                // Awaited in full under the lock: a cancelled decode's native worker still uses the factory.
-                if (listProcessor is not null)
-                    await listProcessor.DisposeAsync().ConfigureAwait(false);
-            }
-
-            var result = string.Join(" ", segments).Trim();
-            Logger.Information("Transcription complete: {Length} chars", result.Length);
-            // Observability only (numbers, never text): real-world data for a future
-            // decoder-side no-speech corroboration decision. Deliberately NOT a gate —
-            // confident hallucinations carry deceptively low values (2026-07-23 research).
-            var noSpeechStats = Helpers.WhisperSegmentStats.Format(noSpeechProbabilities);
-            if (noSpeechStats != null)
-            {
-                Logger.Information("Local no-speech probability: {Stats}", noSpeechStats);
-            }
-            // Detected-language observability (owner request 2026-07-26), auto mode only —
-            // with a pinned language the segment value just echoes the request, and
-            // labeling it "detected" would mislead (same rule as the cloud clients).
-            if (IsAutoLanguage(requestedLanguage) && !string.IsNullOrEmpty(detectedLanguage))
-            {
-                Logger.Information("Local Whisper detected language: {DetectedLanguage}", detectedLanguage);
-                Helpers.PromptTraceLog.Write(Helpers.PromptTraceOp.DetectedLanguage,
-                    new Helpers.TraceMeta(Provider: "LocalWhisper",
-                        Model: _loadedModelPath is null ? null : Path.GetFileNameWithoutExtension(_loadedModelPath),
-                        Language: detectedLanguage),
-                    $"whisper (local) detected language · {(_loadedModelPath is null ? "unknown" : Path.GetFileNameWithoutExtension(_loadedModelPath))}",
-                    detectedLanguage);
-            }
-            return result;
+            ct.ThrowIfCancellationRequested();
+            // Only now: the audio file is closed, so a caller that leaves on a cancel can delete it (TRN-130).
+            ownsLock = false;
+            return await RunHeldAsync(() => DecodeSamplesAsync(samples, language, requestedLanguage, progress, ct), ct).ConfigureAwait(false);
         }
         finally
         {
-            _modelLock.Release();
+            if (ownsLock) _modelLock.Release();
         }
+    }
+
+    /// <summary>TRN-130: runs <paramref name="decode"/> under the lock the caller hands over; a cancelled caller leaves at once, the lock when the decode ends.</summary>
+    internal async Task<string> RunHeldAsync(Func<Task<string>> decode, CancellationToken ct)
+    {
+        _heldDecode = new HeldDecode(_loadedModelPath, _language, _loadedModelName, ct);
+        return await OwnAsync().WaitAsync(ct).ConfigureAwait(false);
+
+        async Task<string> OwnAsync()
+        {
+            using var userWork = _warmup.BeginWhisperUserWork(); // TRN-49: the caller's own guard ends when it leaves
+            try
+            {
+                return await decode().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ct.IsCancellationRequested && ex is not OperationCanceledException)
+            {
+                Logger.Warning("Whisper: a cancelled decode ended with {ExceptionType} (TRN-130)", ex.GetType().Name);
+                throw new OperationCanceledException(ct);
+            }
+            finally
+            {
+                _heldDecode = null; // before the release: the next holder may load another model
+                _modelLock.Release();
+            }
+        }
+    }
+
+    /// <summary>The native part of a transcription. Caller holds the model lock until this has ended.</summary>
+    private async Task<string> DecodeSamplesAsync(float[] samples, string? language, string requestedLanguage, IProgress<double>? progress, CancellationToken ct)
+    {
+        // Process through Whisper
+        var segments = new List<string>();
+        var noSpeechProbabilities = new List<float>();
+        string? detectedLanguage = null;
+        var audioSeconds = samples.Length / (double)WhisperSampleRate;
+        var listed = Helpers.LanguageSet.Normalize(language);
+        var listProcessor = Helpers.LanguageSet.IsSet(listed)
+            ? await BuildProcessorForListAsync(samples, Helpers.LanguageSet.Codes(listed), ct).ConfigureAwait(false)
+            : null;
+        try
+        {
+            await foreach (var segment in (listProcessor ?? _processor!).ProcessAsync(samples, ct))
+            {
+                progress?.Report(Math.Clamp(segment.End.TotalSeconds / audioSeconds, 0, 1));
+                segments.Add(segment.Text);
+                noSpeechProbabilities.Add(segment.NoSpeechProbability);
+                detectedLanguage ??= segment.Language;
+            }
+        }
+        finally
+        {
+            // Awaited in full under the lock: a cancelled decode's native worker still uses the factory.
+            if (listProcessor is not null)
+                await listProcessor.DisposeAsync().ConfigureAwait(false);
+            else if (ct.IsCancellationRequested)
+            {
+                var busy = _processor;
+                _processor = null;
+                await DrainAndRebuildProcessorAsync(busy).ConfigureAwait(false);
+            }
+        }
+
+        ct.ThrowIfCancellationRequested(); // TRN-130: nobody waits for this result, so nothing of it is logged or traced
+        var result = string.Join(" ", segments).Trim();
+        Logger.Information("Transcription complete: {Length} chars", result.Length);
+        // Observability only (numbers, never text): real-world data for a future
+        // decoder-side no-speech corroboration decision. Deliberately NOT a gate —
+        // confident hallucinations carry deceptively low values (2026-07-23 research).
+        var noSpeechStats = Helpers.WhisperSegmentStats.Format(noSpeechProbabilities);
+        if (noSpeechStats != null)
+        {
+            Logger.Information("Local no-speech probability: {Stats}", noSpeechStats);
+        }
+        // Detected-language observability (owner request 2026-07-26), auto mode only —
+        // with a pinned language the segment value just echoes the request, and
+        // labeling it "detected" would mislead (same rule as the cloud clients).
+        if (IsAutoLanguage(requestedLanguage) && !string.IsNullOrEmpty(detectedLanguage))
+        {
+            Helpers.UsedLanguage.Report(detectedLanguage); // LNG-5
+            Logger.Information("Local Whisper detected language: {DetectedLanguage}", detectedLanguage);
+            Helpers.PromptTraceLog.Write(Helpers.PromptTraceOp.DetectedLanguage,
+                new Helpers.TraceMeta(Provider: "LocalWhisper",
+                    Model: _loadedModelPath is null ? null : Path.GetFileNameWithoutExtension(_loadedModelPath),
+                    Language: detectedLanguage),
+                $"whisper (local) detected language · {(_loadedModelPath is null ? "unknown" : Path.GetFileNameWithoutExtension(_loadedModelPath))}",
+                detectedLanguage);
+        }
+        return result;
     }
 
     /// <summary>LNG-1: detects which of <paramref name="codes"/> is spoken and returns a processor pinned to it, for the caller to
@@ -701,7 +763,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         var detector = BuildProcessor(_factory!, _language, _prompt, modelPath, trace: false);
         _processor = detector;
 
-        // shortcut: a cancel waits for this one encoder pass (whisper.net cannot abort it), revisit if whisper.net takes a token here.
+        // Always awaited to its end: whisper.net cannot abort this encoder pass, and a cancelled caller has already left (RunHeldAsync).
         // Only the first 30 s: whisper.cpp detects on that window, but would prepare a whole file first.
         var (detected, probability) = await Task.Run(() => detector.DetectLanguageWithProbability(
             samples.AsSpan(0, Math.Min(samples.Length, 30 * WhisperSampleRate)), codes.ToArray())).ConfigureAwait(false);
@@ -787,9 +849,6 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
     public bool IsReady => _processor != null;
 
     // TRN-11: NO hints — the initial prompt is always empty (see TranscribeAsync).
-    // GenerativeModelId is deliberately not overridden: the interface default is null,
-    // which is what the contract specifies for a non-generative transport, and nothing
-    // needs the loaded ggml path once no prompt is budgeted against a tokenizer.
     public HintTransportKind HintTransport => HintTransportKind.None;
 
     internal static string NormalizeLanguage(string? language)
@@ -855,7 +914,7 @@ public sealed class WhisperTranscriptionService : IProgressReportingTranscriber,
         }
         try
         {
-            // TRN-112: a cancelled decode releases the lock before the native worker stops, and the sync Dispose throws on a busy processor.
+            // TRN-112: a cancelled self-test releases the lock before the native worker stops, and the sync Dispose throws on a busy processor.
             if (_processor != null && !Helpers.BoundedDispose.TryDispose(_processor, DisposeLockTimeout))
             {
                 Logger.Warning("WhisperTranscriptionService.Dispose: the processor did not dispose within {Timeout}s (still busy, or its disposal failed); " +

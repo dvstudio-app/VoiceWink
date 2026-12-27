@@ -33,17 +33,22 @@ internal static class DataRouteTag
     }
 
     /// <summary>Where the AI text goes; null while the prompt that will run cannot clean a dictation.</summary>
+    /// <param name="model">The model that will run, the prompt's own before the provider's.</param>
     /// <param name="localServerRemoteHost">The Local server's host when it is not this PC, else null.</param>
     // shortcut: an image prompt reads as undecided, upgrade when the tag should name image providers.
-    internal static Route? Text(PromptRoute route, TextReadiness readiness, AIProvider globalProvider, string? localServerRemoteHost)
+    internal static Route? Text(PromptRoute route, TextReadiness readiness, AIProvider globalProvider, string? model, string? localServerRemoteHost)
     {
         if (route.IsImage || readiness != TextReadiness.Ready)
             return null;
         return (route.ProviderOverride ?? globalProvider) switch
         {
             AIProvider.OnThisPc => Route.ThisPc,
-            AIProvider.LocalServer => new Route(localServerRemoteHost),
+            AIProvider.LocalServer => new Route(LocalServerSentTo(model, localServerRemoteHost)),
             var provider => new Route(AIProviderDisplay.Label(provider)),
         };
     }
+
+    /// <summary>UI-71: where the Local server's text goes, null for this PC; Ollama on this PC runs a cloud model on its own servers.</summary>
+    internal static string? LocalServerSentTo(string? model, string? remoteHost)
+        => remoteHost ?? (LocalOnlyMode.IsForwardedName(model ?? "") ? "Ollama's cloud" : null);
 }

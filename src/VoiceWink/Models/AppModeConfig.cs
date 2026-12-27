@@ -32,6 +32,9 @@ public class AppModeConfig : IJsonOnDeserializing, IJsonOnDeserialized
     /// </summary>
     public string? LinkedEnhancementId { get; set; }
 
+    /// <summary>APM-7: no text enhancement for this app, trigger words included; wins over a linked enhancement.</summary>
+    public bool NoEnhancement { get; set; }
+
     public bool IsEnabled { get; set; } = true;
     public DateTime DateCreated { get; set; } = DateTime.UtcNow;
 
@@ -50,6 +53,8 @@ public class AppModeConfig : IJsonOnDeserializing, IJsonOnDeserialized
         if (string.IsNullOrWhiteSpace(Id))
             MintId();
         Name ??= string.Empty;
+        if (NoEnhancement)
+            LinkedEnhancementId = null; // APM-7: the default re-seed can write a link onto such a rule
     }
 
     /// <summary>TRN-118: a detached copy, so an edit during a recording cannot change the rule that recording uses.</summary>

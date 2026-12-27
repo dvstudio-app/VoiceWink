@@ -17,7 +17,7 @@ namespace VoiceWink.Views.Dialogs;
 /// sibling.</para>
 ///
 /// <para><b>A dialog CLASS, not another inline builder in <c>App.xaml.cs</c>.</b> AGENTS.md forbids
-/// growing a hub, and <c>ShowEnhancementOptionsDialogAsync</c> is the counter-example: 1,146 lines,
+/// growing a hub, and <see cref="EnhancementOptionsDialog"/>, inline there until UI-50, is the counter-example: 1,146 lines,
 /// five late-bound <c>Action?</c> fields, three lifecycle fences. Everything here arrives as data on
 /// the request, so this type resolves no services and locates nothing.</para>
 ///

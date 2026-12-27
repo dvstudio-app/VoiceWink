@@ -99,6 +99,8 @@ public partial class LicenseViewModel : ObservableObject
     /// <see cref="Announce"/>, so the page reads the right kind when the message notifies.
     /// </summary>
     [ObservableProperty] private LicenseActivityKind _activityKind;
+    /// <summary>True while the activity line reports an activation the user just did; the page then shows its thank-you (LIC-50).</summary>
+    [ObservableProperty] private bool _justActivated;
     [ObservableProperty] private bool _isBusy;
     [ObservableProperty] private int? _activationLimit;
     [ObservableProperty] private int? _activationUsage;
@@ -633,11 +635,11 @@ public partial class LicenseViewModel : ObservableObject
                 // Released server-side but the clear didn't land: this install can come back
                 // thinking it is licensed, on a seat that is now free.
                 (true, LicenseClearOutcome.PersistenceFailed) =>
-                    "The license was released, but this device's licence state couldn't be saved — " +
+                    "The license was released, but this device's license state couldn't be saved — " +
                     "it may reappear as activated after a restart. Deactivate again once the app " +
                     "can write its settings.",
                 (false, LicenseClearOutcome.PersistenceFailed) =>
-                    "The license server didn't confirm the release AND this device's licence state " +
+                    "The license server didn't confirm the release AND this device's license state " +
                     "couldn't be saved, so the activation may still count toward your device limit and " +
                     $"may reappear here after a restart. Contact {VoiceWinkUrls.SupportEmail}.",
 
@@ -746,6 +748,9 @@ public partial class LicenseViewModel : ObservableObject
         // "Dictation is unlocked" must not outlive the status it was said about (LIC-55).
         if (ActivityMessage == ActivationSuccessMessage) ActivityMessage = null;
     }
+
+    // One lifetime for the thank-you and the success line, so no refresh or later visit can show it again (LIC-50).
+    partial void OnActivityMessageChanged(string? value) => JustActivated = value == ActivationSuccessMessage;
 
     /// <summary>
     /// Leave the key form and return to the tryout card. A COMMAND behind the busy gate, not a page
